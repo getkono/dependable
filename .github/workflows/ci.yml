@@ -62,7 +62,7 @@ jobs:
   # officially supported. Format/lint are platform-agnostic and stay on the Linux
   # `check` job (CRLF checkouts would otherwise false-fail `fmt:check`). No mise
   # here — the test task is just `cargo test`, so we skip installing the auxiliary
-  # tools and run the toolchain (pinned by rust-toolchain.toml) directly.
+  # tools and run the toolchain (set by rust-toolchain.toml) directly.
   test-os:
     name: Test (${{ matrix.os }})
     strategy:
@@ -77,6 +77,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
+
+  # The published crates' `rust-version`, checked on every pull request so the
+  # change that raises the floor is the one that fails. The task reads the MSRV
+  # from Cargo.toml and runs `cargo +<msrv>`; the stable materialized here
+  # resolves its fresh MSRV-aware lockfile.
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Materialize Rust toolchain
+        run: rustup show active-toolchain || rustup show
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - uses: jdx/mise-action@v2
+      - name: Check on the MSRV
+        run: mise run msrv:check
 
   coverage:
     name: Coverage
