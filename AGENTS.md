@@ -41,6 +41,7 @@ mise run test:color   # the same suite with terminal color forced on
 mise run fmt:check    # formatting
 mise run lint         # clippy -D warnings
 mise run coverage     # coverage (informational, no threshold)
+mise run msrv:check   # builds on the declared MSRV (`rust-version`)
 ```
 
 ## Tooling

@@ -82,6 +82,31 @@ run = "cargo clippy --workspace --all-targets -- -D warnings"
 description = "Type-check the whole workspace"
 run = "cargo check --workspace --all-targets"
 
+# The published crates promise `rust-version` (root Cargo.toml), so this
+# builds the workspace on exactly that toolchain, read from the manifest
+# rather than restated here. `cargo +<msrv>` because rust-toolchain.toml
+# (stable) outranks any other installed toolchain; only `+toolchain` or
+# RUSTUP_TOOLCHAIN beat it. Two resolutions: the committed Cargo.lock, which
+# `--locked` holds to staying installable on the MSRV, and a fresh one from
+# `cargo +stable generate-lockfile`, which resolver 3 makes MSRV-aware: what
+# a downstream `cargo install` or a dependent library resolves. The committed
+# lock is put back however the task exits.
+[tasks."msrv:check"]
+description = "Check the workspace on its MSRV, against Cargo.lock and a fresh MSRV-aware resolution"
+run = '''
+set -eu
+msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+test -n "$msrv" || { echo "Cargo.toml declares no rust-version" >&2; exit 1; }
+rustup toolchain install "$msrv" --profile minimal --no-self-update
+cargo +"$msrv" check --locked --workspace --all-targets --all-features
+
+lock="$(mktemp)"
+cp Cargo.lock "$lock"
+trap 'cp "$lock" Cargo.lock; rm -f "$lock"' EXIT
+cargo +stable generate-lockfile
+cargo +"$msrv" check --locked --workspace --all-targets --all-features
+'''
+
 [tasks.coverage]
 description = "Generate a coverage report (informational, no threshold)"
 run = "cargo llvm-cov --workspace"
