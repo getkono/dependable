@@ -22,7 +22,7 @@ jobs:
       # rust-toolchain.toml drives the toolchain; rustup lets the mise cargo backend
       # build convco on first run (mise-action caches it for subsequent runs).
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: jdx/mise-action@v2
       # Range mode skips merge commits by default (no --merges), so merges pass through.
       - name: Check conventional commits
@@ -36,7 +36,7 @@ jobs:
       # rust-toolchain.toml is the canonical toolchain source; rustup (preinstalled
       # on the runner) installs the pinned channel + components on first use.
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       # mise installs hk + cargo-llvm-cov and exposes the `mise run` tasks.
       - uses: jdx/mise-action@v2
@@ -73,7 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
@@ -88,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv
@@ -102,7 +102,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: jdx/mise-action@v2
       - name: Generate coverage report
