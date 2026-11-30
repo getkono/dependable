@@ -30,7 +30,7 @@ jobs:
           fetch-depth: 0
       # rust-toolchain.toml sets the toolchain; rustup installs it on first use.
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - name: Run release-plz release-pr
         uses: release-plz/action@v0.5
         with:
@@ -52,7 +52,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       # release-plz performs the crates.io OIDC token exchange itself (the same API
       # calls as rust-lang/crates-io-auth-action) using the `id-token: write`
       # permission above — so we deliberately pass NO CARGO_REGISTRY_TOKEN. crates.io
