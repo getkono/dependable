@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Materialize Rust toolchain
-        run: rustup show active-toolchain || rustup show
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - uses: jdx/mise-action@v2
       - name: Run the live tests

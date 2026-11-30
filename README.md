@@ -181,7 +181,9 @@ both V1 and V2 (decision D9 in [`docs/SCOPE.md`](docs/SCOPE.md)).
 
 ## Prerequisites
 
-- [rustup](https://rustup.rs) — the Rust toolchain is pinned by `rust-toolchain.toml`.
+- [rustup](https://rustup.rs) — `rust-toolchain.toml` builds on the latest stable. The
+  published crates' MSRV is `rust-version` in `Cargo.toml`, which `mise run msrv:check`
+  (CI's `MSRV` job) builds on.
 - [mise](https://mise.jdx.dev) — task runner; also installs `hk` and `cargo-llvm-cov`.
 
 ```bash
