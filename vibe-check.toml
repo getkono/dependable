@@ -1,0 +1,31 @@
+# vibe-check configuration. Every key is documented by `vibe-check schema`.
+#
+# Side-by-side trial of vibe-check v0.2.0-rc.1. This file mirrors what
+# .github/workflows/ci.yml checks today; it does not add new gates.
+version = 1
+
+# Test fixtures carry their own Cargo.toml, package.json, pyproject.toml and
+# go.mod. They are parsed as data by the test suite and never built.
+ignore-paths = ["crates/dependable/tests/fixtures"]
+
+[rust]
+fmt = true            # mise run fmt:check
+clippy = true         # mise run lint
+test = "cargo"        # mise run test (cargo test --workspace)
+features = "default"  # CI builds clippy and tests with default features
+docs = false          # CI does not run rustdoc
+deny = false          # CI does not run cargo-deny; there is no deny.toml
+advisories = false    # CI does not run cargo-deny; repo.dependable covers advisories
+msrv = false
+semver = false
+powerset = false
+unused-deps = false
+coverage = 0          # coverage job: cargo llvm-cov, informational, no threshold
+
+[repo]
+commits = "conventional"  # commits job: convco check base..head
+actions = []              # CI does not lint workflows
+shell = []                # no shell scripts tracked
+toml = "none"             # CI does not check TOML formatting
+typos = false             # CI does not spell check
+deps = "dependable"       # dogfood: dependable scans itself (baselined)
