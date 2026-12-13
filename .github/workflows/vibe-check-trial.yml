@@ -1,4 +1,4 @@
-# Non-required, side-by-side trial of vibe-check v0.2.0-rc.1. It runs next to
+# Non-required, side-by-side trial of vibe-check v0.2.0-rc.3. It runs next to
 # ci.yml and gates nothing; the "Replace existing CI with vibe-check" issue
 # tracks whether it eventually replaces ci.yml.
 name: vibe-check trial
@@ -20,4 +20,4 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: getkono/vibe-check@decf322ee2615905e007f62b74ebf421f0c61968 # v0.2.0-rc.1
+      - uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
