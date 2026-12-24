@@ -90,6 +90,15 @@ pub struct CheckArgs {
     /// though it had no dependencies at all.
     #[arg(long)]
     pub no_lock_file: bool,
+
+    /// Write the advisory data this run used to FILE, to check against again later.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["snapshot", "no_vuln"])]
+    pub save_snapshot: Option<PathBuf>,
+
+    /// Take advisories from a saved snapshot instead of OSV. Anything the snapshot does
+    /// not cover is reported as not verified.
+    #[arg(long, value_name = "FILE", conflicts_with = "no_vuln")]
+    pub snapshot: Option<PathBuf>,
     /// Skip vulnerability scanning.
     #[arg(long)]
     pub no_vuln: bool,
@@ -356,7 +365,8 @@ pub enum FailOn {
     Outdated,
     /// Fail only on a known advisory.
     Vulnerable,
-    /// Fail unless every dependency was checked and is current. A dependency
+    /// Fail unless every dependency was checked, is current, and has no notice such as
+    /// "unmaintained" against it. A dependency
     /// whose version could not be read counts against this: nothing was
     /// established about it, so exiting 0 would claim more than the run knows.
     Any,

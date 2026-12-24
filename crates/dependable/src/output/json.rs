@@ -1,16 +1,20 @@
 //! JSON output.
 
 use dependable_fetch::PackageSource;
+use dependable_fetch::osv::Advisory;
 use serde::Serialize;
 
 use super::{ManifestReport, Summary, current_display};
-use crate::gate::{Accepted, Verdict};
+use crate::gate::{Accepted, AdvisoryData, Verdict};
 use dependable_fetch::core::Gap;
 
 #[derive(Serialize)]
 struct Output<'a> {
     summary: SummaryDto,
     coverage: CoverageDto<'a>,
+    /// Which advisory data was used; the same hash means the same data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advisory_data: Option<&'a AdvisoryData>,
     /// Findings an `[[accept]]` entry covers. They are still in `results`.
     accepted: &'a [Accepted],
     /// Every lockfile scanned, and how many packages it installs. `results` holds the
@@ -107,6 +111,10 @@ struct ResultDto<'a> {
     status: &'static str,
     kind: &'static str,
     vulnerabilities: &'a [String],
+    /// Everything known about the version in use, notices such as "unmaintained"
+    /// included. `vulnerabilities` names the ones that make it vulnerable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    advisories: Vec<AdvisoryDto<'a>>,
     locked_at: Option<&'a str>,
     /// For a package no manifest declares: what pulls it in, outermost first.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -118,6 +126,34 @@ struct ResultDto<'a> {
     /// constraint it never supplied would be worse than saying nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     inherited_from: Option<String>,
+}
+
+#[derive(Serialize)]
+struct AdvisoryDto<'a> {
+    id: &'a str,
+    category: &'static str,
+    aliases: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    severity: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cvss: Option<f64>,
+    fixed_versions: &'a [String],
+}
+
+impl<'a> From<&'a Advisory> for AdvisoryDto<'a> {
+    fn from(advisory: &'a Advisory) -> Self {
+        Self {
+            id: &advisory.id,
+            category: advisory.category.token(),
+            aliases: &advisory.aliases,
+            summary: advisory.summary.as_deref(),
+            severity: advisory.severity.band.map(|band| band.label()),
+            cvss: advisory.severity.score,
+            fixed_versions: &advisory.fixed_versions,
+        }
+    }
 }
 
 /// Serialize all reports as a single pretty JSON document to stdout.
@@ -144,6 +180,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 status: result.status.token(),
                 kind: result.item.kind.token(),
                 vulnerabilities: &result.current_vulnerabilities,
+                advisories: result.advisories.iter().map(AdvisoryDto::from).collect(),
                 locked_at: result.item.locked_version.as_deref(),
                 via: &result.via,
                 // `Inherited` only. A `PackageSource::Locked` entry has no position
@@ -188,6 +225,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 .map(|(gap, reason)| gap_dto(gap, Some(reason)))
                 .collect(),
         },
+        advisory_data: verdict.advisory_data.as_ref(),
         accepted: &verdict.accepted,
         lockfiles: reports
             .iter()

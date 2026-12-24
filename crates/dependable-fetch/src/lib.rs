@@ -72,7 +72,7 @@ pub use tree::{
 
 // Low-level building blocks (compose-it-yourself).
 pub use error::FetchError;
-pub use osv::{OsvClient, OsvQuery};
+pub use osv::{Answer, OsvClient, OsvQuery, Snapshot};
 pub use registries::npm::ScopedRegistry;
 pub use registries::{
     CratesIoFetcher, FetchedVersions, GoProxyFetcher, HexFetcher, JsrFetcher, MavenCentralFetcher,

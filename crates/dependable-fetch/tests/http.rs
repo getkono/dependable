@@ -3,8 +3,8 @@
 
 use dependable_fetch::registries::fetch_features;
 use dependable_fetch::{
-    CratesIoFetcher, GoProxyFetcher, HexFetcher, JsrFetcher, MavenCentralFetcher, NpmFetcher,
-    NuGetFetcher, OsvClient, OsvQuery, PackagistFetcher, PubDevFetcher, PyPiFetcher,
+    CratesIoFetcher, Ecosystem, GoProxyFetcher, HexFetcher, JsrFetcher, MavenCentralFetcher,
+    NpmFetcher, NuGetFetcher, OsvClient, OsvQuery, PackagistFetcher, PubDevFetcher, PyPiFetcher,
     RegistryFetcher, ScopedRegistry, build_client,
 };
 use wiremock::matchers::{header, method, path};
@@ -87,38 +87,6 @@ async fn crates_io_alt_registry_strips_sparse_prefix_and_sends_auth() {
     );
     let fetched = fetcher.fetch_versions("private-crate").await.unwrap();
     assert_eq!(fetched.versions, vec!["0.1.0"]);
-}
-
-#[tokio::test]
-async fn osv_querybatch_aligns_results_and_keeps_every_source() {
-    let server = MockServer::start().await;
-    let resp =
-        r#"{"results":[{"vulns":[{"id":"RUSTSEC-2020-0001"},{"id":"GHSA-aaaa-bbbb-cccc"}]},{}]}"#;
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(resp))
-        .mount(&server)
-        .await;
-
-    let osv = OsvClient::with_url(
-        build_client().unwrap(),
-        format!("{}/v1/querybatch", server.uri()),
-    );
-    let queries = vec![
-        OsvQuery {
-            ecosystem: "crates.io".into(),
-            name: "openssl".into(),
-            version: "0.10.0".into(),
-        },
-        OsvQuery {
-            ecosystem: "crates.io".into(),
-            name: "serde".into(),
-            version: "1.0.0".into(),
-        },
-    ];
-    let out = osv.query_batch(&queries).await.unwrap();
-    assert_eq!(out[0], vec!["RUSTSEC-2020-0001", "GHSA-aaaa-bbbb-cccc"]);
-    assert!(out[1].is_empty());
 }
 
 #[tokio::test]
@@ -572,13 +540,13 @@ async fn live_osv_known_vulnerable_crate() {
     let osv = OsvClient::new(build_client().unwrap());
     // `time` 0.2.7 has a well-known advisory (RUSTSEC-2020-0071).
     let queries = vec![OsvQuery {
-        ecosystem: "crates.io".into(),
+        ecosystem: Ecosystem::Rust,
         name: "time".into(),
         version: "0.2.7".into(),
     }];
-    let out = osv.query_batch(&queries).await.unwrap();
+    let out = osv.check(&queries).await.unwrap();
     assert!(
-        !out[0].is_empty(),
+        !out[0].advisories.is_empty(),
         "expected at least one advisory for time 0.2.7"
     );
 }

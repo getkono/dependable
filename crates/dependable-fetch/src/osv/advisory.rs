@@ -7,26 +7,29 @@
 //! ranges: an advisory describes every package it affects, so the ranges are
 //! filtered down to the one package that was queried.
 
+use std::collections::BTreeSet;
+
+use dependable_core::Ecosystem;
 use dependable_core::result::{
-    Advisory, AdvisoryReference, AdvisorySeverity, AffectedRange, CvssVersion, ReferenceKind,
-    Severity,
+    Advisory, AdvisoryCategory, AdvisoryReference, AdvisorySeverity, AffectedRange, CvssVersion,
+    ReferenceKind, Severity,
 };
 use serde_json::Value;
 
 use super::cvss;
+use super::matching::entries;
 use super::types;
 
-/// Convert one OSV record into an [`Advisory`] describing `(ecosystem, name)`.
+/// Convert one OSV record into an [`Advisory`] describing one package.
 ///
 /// Version data for every other package the advisory affects is discarded: a
 /// consumer is looking at one dependency, and a range for a different package
 /// would be actively misleading next to it.
-pub(super) fn advisory_from_wire(vuln: types::Vuln, ecosystem: &str, name: &str) -> Advisory {
-    let matched = matched_affected(&vuln.affected, ecosystem, name);
+pub(super) fn advisory_from_wire(vuln: &types::Vuln, ecosystem: Ecosystem, name: &str) -> Advisory {
+    let matched: Vec<&types::Affected> = entries(vuln, ecosystem, name).collect();
     let ranges = ranges_of(&matched);
     let fixed_versions = fixed_versions_of(&ranges);
-    let severity = severity_of(&vuln, &matched);
-    let cwe_ids = cwe_ids_of(&vuln.database_specific);
+    let severity = severity_of(vuln, &matched);
     let references = vuln
         .references
         .iter()
@@ -34,47 +37,116 @@ pub(super) fn advisory_from_wire(vuln: types::Vuln, ecosystem: &str, name: &str)
         .map(|r| AdvisoryReference::new(reference_kind(&r.kind), r.url.clone()))
         .collect();
 
-    let mut advisory = Advisory::new(vuln.id)
-        .with_aliases(vuln.aliases)
+    let mut advisory = Advisory::new(&vuln.id)
+        .with_aliases(vuln.aliases.clone())
         .with_severity(severity)
         .with_ranges(ranges)
         .with_fixed_versions(fixed_versions)
         .with_references(references);
-    advisory.summary = vuln.summary.filter(|s| !s.is_empty());
-    advisory.details = vuln.details.filter(|s| !s.is_empty());
-    advisory.cwe_ids = cwe_ids;
-    advisory.published = vuln.published;
-    advisory.modified = vuln.modified;
-    advisory.withdrawn = vuln.withdrawn;
+    let text = |field: &Option<String>| field.clone().filter(|s| !s.is_empty());
+    advisory.summary = text(&vuln.summary);
+    advisory.details = text(&vuln.details);
+    advisory.cwe_ids = cwe_ids_of(&vuln.database_specific);
+    advisory.category = category_of(&advisory, &matched);
+    advisory.published.clone_from(&vuln.published);
+    advisory.modified.clone_from(&vuln.modified);
+    advisory.withdrawn.clone_from(&vuln.withdrawn);
     advisory
 }
 
-/// The `affected` entries describing the queried package.
-///
-/// Matched on name *and* ecosystem, comparing the ecosystem up to its first
-/// `':'` because OSV qualifies some ecosystems with a distribution (`Debian:11`).
-/// If nothing matches on both, the name alone is used — an advisory that names
-/// the right package under an ecosystem spelling we do not recognize is still
-/// about that package. If nothing matches at all, no version data is reported
-/// rather than another package's.
-fn matched_affected<'a>(
-    affected: &'a [types::Affected],
-    ecosystem: &str,
-    name: &str,
-) -> Vec<&'a types::Affected> {
-    let exact: Vec<&types::Affected> = affected
-        .iter()
-        .filter(|a| a.package.name == name && base_ecosystem(&a.package.ecosystem) == ecosystem)
-        .collect();
-    if !exact.is_empty() {
-        return exact;
+/// OSV files malicious packages under `MAL-`, GitHub files them as CWE-506 (embedded
+/// malicious code), and RustSec marks what is not a vulnerability `informational`.
+fn category_of(advisory: &Advisory, matched: &[&types::Affected]) -> AdvisoryCategory {
+    if advisory.id.starts_with("MAL-") || advisory.cwe_ids.iter().any(|cwe| cwe == "CWE-506") {
+        return AdvisoryCategory::Malicious;
     }
-    affected.iter().filter(|a| a.package.name == name).collect()
+    let informational = matched
+        .iter()
+        .find_map(|entry| entry.database_specific.get("informational")?.as_str());
+    match informational {
+        None => AdvisoryCategory::Vulnerability,
+        Some("unmaintained") => AdvisoryCategory::Unmaintained,
+        Some("unsound") => AdvisoryCategory::Unsound,
+        Some(_) => AdvisoryCategory::Notice,
+    }
 }
 
-/// An OSV ecosystem name with any distribution suffix removed.
-fn base_ecosystem(ecosystem: &str) -> &str {
-    ecosystem.split(':').next().unwrap_or(ecosystem)
+/// Fold the records several databases keep for one vulnerability into one advisory.
+///
+/// Two records are the same vulnerability when they share an ID or an alias. The result
+/// keeps the ecosystem's own database's ID, with every other ID as an alias, and the
+/// highest severity anyone gave it.
+pub(super) fn merge_aliases(advisories: Vec<Advisory>, ecosystem: Ecosystem) -> Vec<Advisory> {
+    let mut groups: Vec<(BTreeSet<String>, Vec<Advisory>)> = Vec::new();
+    for advisory in advisories {
+        let mut ids: BTreeSet<String> = advisory.aliases.iter().cloned().collect();
+        ids.insert(advisory.id.clone());
+        let mut members = vec![advisory];
+        groups.retain_mut(|(held, group)| {
+            let same = !held.is_disjoint(&ids);
+            if same {
+                ids.append(held);
+                members.append(group);
+            }
+            !same
+        });
+        groups.push((ids, members));
+    }
+    let own = match ecosystem {
+        Ecosystem::Rust => "RUSTSEC-",
+        Ecosystem::Go => "GO-",
+        _ => "GHSA-",
+    };
+    let mut merged: Vec<Advisory> = groups
+        .into_iter()
+        .filter_map(|(ids, mut members)| {
+            members.sort_by(|a, b| {
+                let rank = |a: &Advisory| (!a.id.starts_with(own), !a.id.starts_with("GHSA-"));
+                (rank(a), &a.id).cmp(&(rank(b), &b.id))
+            });
+            let mut members = members.into_iter();
+            let mut first = members.next()?;
+            for other in members {
+                fold(&mut first, other);
+            }
+            first.aliases = ids.into_iter().filter(|id| *id != first.id).collect();
+            Some(first)
+        })
+        .collect();
+    merged.sort_by(|a, b| a.id.cmp(&b.id));
+    merged
+}
+
+/// Add to `into` what `other` knows and it does not.
+fn fold(into: &mut Advisory, other: Advisory) {
+    into.category = match (into.category, other.category) {
+        // Only one database says more than "a vulnerability", so it is the one to heed.
+        (AdvisoryCategory::Vulnerability, more) | (more, AdvisoryCategory::Vulnerability) => more,
+        (a, b) => a.max(b),
+    };
+    let rating = |s: &AdvisorySeverity| (s.band, s.score.map(|score| (score * 10.0) as i64));
+    if rating(&other.severity) > rating(&into.severity) {
+        into.severity = other.severity;
+    }
+    into.summary = into.summary.take().or(other.summary);
+    into.details = into.details.take().or(other.details);
+    into.published = into.published.take().or(other.published);
+    if into.ranges.is_empty() {
+        into.ranges = other.ranges;
+    }
+    if into.fixed_versions.is_empty() {
+        into.fixed_versions = other.fixed_versions;
+    }
+    for cwe in other.cwe_ids {
+        if !into.cwe_ids.contains(&cwe) {
+            into.cwe_ids.push(cwe);
+        }
+    }
+    for link in other.references {
+        if !into.references.iter().any(|held| held.url == link.url) {
+            into.references.push(link);
+        }
+    }
 }
 
 /// Fold each range's ordered events into closed [`AffectedRange`]s.
@@ -268,7 +340,7 @@ mod tests {
               }]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert_eq!(
             advisory.ranges,
             vec![
@@ -302,7 +374,7 @@ mod tests {
               }]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert_eq!(advisory.fixed_versions, vec!["2.0.0", "1.0.0"]);
     }
 
@@ -321,7 +393,7 @@ mod tests {
               ]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert_eq!(advisory.fixed_versions, vec!["1.0.0"]);
     }
 
@@ -331,27 +403,12 @@ mod tests {
             r#"{
               "id": "X",
               "affected": [{
-                "package": {"name": "foo", "ecosystem": "Debian:11"},
+                "package": {"name": "foo", "ecosystem": "Packagist:https://example.com"},
                 "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.2.3"}]}]
               }]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "Debian", "foo");
-        assert_eq!(advisory.fixed_versions, vec!["1.2.3"]);
-    }
-
-    #[test]
-    fn falls_back_to_a_name_only_match() {
-        let record = vuln(
-            r#"{
-              "id": "X",
-              "affected": [{
-                "package": {"name": "foo", "ecosystem": "SomethingElse"},
-                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "1.2.3"}]}]
-              }]
-            }"#,
-        );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Php, "foo");
         assert_eq!(advisory.fixed_versions, vec!["1.2.3"]);
     }
 
@@ -366,7 +423,7 @@ mod tests {
               }]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert!(advisory.ranges.is_empty());
         assert!(advisory.fixed_versions.is_empty());
     }
@@ -379,7 +436,7 @@ mod tests {
               "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "time");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "time");
         assert_eq!(advisory.severity.score, Some(6.2));
         assert_eq!(advisory.severity.band, Some(Severity::Medium));
         assert_eq!(advisory.severity.cvss_version, Some(CvssVersion::V3));
@@ -398,7 +455,7 @@ mod tests {
               ]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "x");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "x");
         assert_eq!(advisory.severity.score, Some(9.8));
         assert_eq!(
             advisory.severity.vector.as_deref(),
@@ -414,7 +471,7 @@ mod tests {
               "severity": [{"type": "CVSS_V4", "score": "CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H"}]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "x");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "x");
         assert_eq!(advisory.severity.score, None);
         assert_eq!(advisory.severity.cvss_version, Some(CvssVersion::V4));
         assert!(advisory.severity.vector.is_some());
@@ -424,7 +481,7 @@ mod tests {
     #[test]
     fn a_label_supplies_the_band_when_there_is_no_vector() {
         let record = vuln(r#"{"id": "GHSA-x", "database_specific": {"severity": "MODERATE"}}"#);
-        let advisory = advisory_from_wire(record, "crates.io", "x");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "x");
         assert_eq!(advisory.severity.score, None);
         assert_eq!(advisory.severity.band, Some(Severity::Medium));
         assert_eq!(advisory.severity.label.as_deref(), Some("MODERATE"));
@@ -439,7 +496,7 @@ mod tests {
               "database_specific": {"severity": "MODERATE"}
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "x");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "x");
         assert_eq!(advisory.severity.band, Some(Severity::Critical));
         assert_eq!(advisory.severity.label.as_deref(), Some("MODERATE"));
     }
@@ -457,7 +514,7 @@ mod tests {
               ]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert_eq!(advisory.severity.band, Some(Severity::Low));
     }
 
@@ -471,14 +528,14 @@ mod tests {
                             "database_specific": {"severity": "HIGH"}}]
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "foo");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "foo");
         assert_eq!(advisory.severity.band, Some(Severity::High));
         assert_eq!(advisory.severity.label.as_deref(), Some("HIGH"));
     }
 
     #[test]
     fn an_advisory_with_no_rating_at_all_is_unrated() {
-        let advisory = advisory_from_wire(vuln(r#"{"id": "X"}"#), "crates.io", "x");
+        let advisory = advisory_from_wire(&vuln(r#"{"id": "X"}"#), Ecosystem::Rust, "x");
         assert!(advisory.severity.is_unrated());
         assert_eq!(advisory.severity.score, None);
         assert_eq!(advisory.severity.band, None);
@@ -505,7 +562,7 @@ mod tests {
               "database_specific": {"cwe_ids": ["CWE-416", "CWE-400"]}
             }"#,
         );
-        let advisory = advisory_from_wire(record, "crates.io", "x");
+        let advisory = advisory_from_wire(&record, Ecosystem::Rust, "x");
         assert_eq!(advisory.title(), "A summary");
         assert_eq!(advisory.details.as_deref(), Some("Long **markdown**."));
         assert_eq!(advisory.aliases, vec!["CVE-2021-1", "RUSTSEC-2021-0001"]);

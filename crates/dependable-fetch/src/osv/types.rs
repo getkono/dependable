@@ -1,9 +1,8 @@
-//! Serde types for the OSV `querybatch` and `query` APIs.
+//! Serde types for the OSV `querybatch` API and for one advisory record.
 //!
-//! `querybatch` answers "is this version affected?" with bare IDs; `query`
-//! returns the full advisory records for one exact package version. Every field
-//! of a record is `#[serde(default)]` and unknown fields are ignored, so one
-//! malformed record can never fail a whole response.
+//! A record's optional fields default, because publishers fill in different ones. A
+//! field of the wrong type is an error: a record that cannot be read may be the one
+//! that matters.
 
 use serde::{Deserialize, Serialize};
 
@@ -14,12 +13,13 @@ pub struct BatchRequest {
     pub queries: Vec<Query>,
 }
 
-/// One lookup in a [`BatchRequest`]: is this exact version of a package affected?
+/// One lookup in a [`BatchRequest`].
 #[derive(Debug, Serialize)]
 pub struct Query {
-    /// The exact version to look up.
-    pub version: String,
-    /// The package to look it up for.
+    /// The exact version, or `None` for every advisory filed under the package.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// The package.
     pub package: Package,
     /// The continuation token from a previous page, omitted on the first page.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -54,42 +54,33 @@ pub struct QueryResult {
     pub next_page_token: Option<String>,
 }
 
-/// An advisory as `querybatch` reports it: its ID alone.
-#[derive(Debug, Deserialize)]
+/// An advisory as `querybatch` reports it.
+#[derive(Debug, Clone, Deserialize)]
 pub struct VulnRef {
     /// The advisory's ID.
     pub id: String,
+    /// When it last changed, RFC 3339 to the microsecond.
+    #[serde(default)]
+    pub modified: String,
 }
 
-/// A `POST /v1/query` body: the full advisory records for one exact version.
-///
-#[derive(Debug, Serialize)]
-pub struct DetailRequest {
-    /// The exact version to look up.
-    pub version: String,
-    /// The package to look it up for.
-    pub package: Package,
-    /// The continuation token from a previous page, omitted on the first page.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub page_token: Option<String>,
-}
-
-/// One page of a `query` response.
-#[derive(Debug, Default, Deserialize)]
-pub struct DetailResponse {
-    /// The advisory records on this page.
-    #[serde(default)]
-    pub vulns: Vec<Vuln>,
-    /// A token for the next page, if the result set was truncated.
-    #[serde(default)]
-    pub next_page_token: Option<String>,
+impl VulnRef {
+    /// Whether `vuln` is the revision this refers to. A record states its time to the
+    /// nanosecond, so the shorter form is a prefix of the longer.
+    pub(crate) fn describes(&self, vuln: &Vuln) -> bool {
+        let modified = self.modified.trim_end_matches('Z');
+        !modified.is_empty()
+            && vuln
+                .modified
+                .as_deref()
+                .is_some_and(|held| held.trim_end_matches('Z').starts_with(modified))
+    }
 }
 
 /// One full OSV advisory record.
 #[derive(Debug, Default, Deserialize)]
 pub struct Vuln {
     /// The advisory's own ID.
-    #[serde(default)]
     pub id: String,
     /// Other IDs naming the same vulnerability.
     #[serde(default)]
@@ -145,6 +136,9 @@ pub struct Affected {
     /// Which package this entry is about.
     #[serde(default)]
     pub package: AffectedPackage,
+    /// Affected versions listed one by one.
+    #[serde(default)]
+    pub versions: Vec<String>,
     /// The affected version ranges.
     #[serde(default)]
     pub ranges: Vec<Range>,

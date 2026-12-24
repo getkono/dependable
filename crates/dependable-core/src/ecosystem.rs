@@ -96,6 +96,25 @@ impl Ecosystem {
         Ecosystem::Swift,
     ];
 
+    /// The ecosystem [`osv_name`](Self::osv_name) gives this name for.
+    #[must_use]
+    pub fn from_osv_name(name: &str) -> Option<Self> {
+        [
+            Ecosystem::Rust,
+            Ecosystem::Go,
+            Ecosystem::Npm,
+            Ecosystem::Python,
+            Ecosystem::Php,
+            Ecosystem::Dart,
+            Ecosystem::CSharp,
+            Ecosystem::Elixir,
+            Ecosystem::Jvm,
+            Ecosystem::Swift,
+        ]
+        .into_iter()
+        .find(|ecosystem| ecosystem.osv_name() == name)
+    }
+
     /// The `package.ecosystem` string used in OSV vulnerability queries.
     #[must_use]
     pub fn osv_name(self) -> &'static str {

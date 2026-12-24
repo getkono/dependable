@@ -1,210 +1,407 @@
-//! The OSV client: a batched "is this version affected?" query and a detailed
-//! "tell me everything about it" query, each with its own in-process cache.
+//! Which advisories apply to which package versions.
 //!
-//! The two endpoints answer different questions at very different costs, so they
-//! are kept separate. `querybatch` returns bare IDs for up to 500 versions in one
-//! request and is what every check runs. `query` returns the *full* records for
-//! one exact version — one request per package version, not per advisory — and is
-//! only issued when a caller asks for enriched advisories.
+//! For each package this asks OSV which advisories are filed under its name, fetches
+//! those records, and matches the version against them locally. It also asks OSV the
+//! direct question, "is this version affected?", and reports any difference between the
+//! two answers: one of them is wrong, and neither is a safe thing to hide.
+//!
+//! Records are cached on disk by ID and reused only while OSV still reports the same
+//! modification time, so the index is always fetched and a record never goes stale.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use dependable_core::result::Advisory;
+use dependable_core::semver::has_version_order;
+use dependable_core::{Ecosystem, GapKind, result::Advisory};
+use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use moka::future::Cache;
 
-use super::advisory::advisory_from_wire;
-use super::types::{BatchRequest, BatchResponse, DetailRequest, DetailResponse, Package, Query};
-use crate::cache::{OsvCache, osv_cache};
+use super::advisory::{advisory_from_wire, merge_aliases};
+use super::matching::{Match, affects, canonical_name};
+use super::snapshot::{Record, Snapshot};
+use super::types::{BatchRequest, BatchResponse, Package, Query, VulnRef};
+use crate::cache::now_secs;
 use crate::error::FetchError;
 
 const DEFAULT_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 
-/// Default OSV detail endpoint, used when the client is built with defaults.
-const DEFAULT_QUERY_URL: &str = "https://api.osv.dev/v1/query";
-
-/// Maximum version-entries per batch request (PRD §5.6).
+/// Entries per batch request. OSV accepts 1000.
 const MAX_BATCH: usize = 500;
 
-/// Maximum pages followed for one batch. Reaching it is an error, never a partial
-/// answer.
+/// Pages followed for one batch. Reaching it is an error, never a partial answer.
 const MAX_PAGES: usize = 100;
 
-/// Maximum detail pages followed for one package version. OSV has never paginated
-/// a single-version query in practice; the bound exists so a server that starts
-/// doing so cannot spin a check indefinitely.
-const MAX_DETAIL_PAGES: usize = 10;
+/// Batches, and records, in flight at once.
+const BATCHES: usize = 4;
+const RECORDS: usize = 32;
 
-/// Caches full advisory records, keyed exactly like [`OsvCache`] by
-/// `(ecosystem, name, version)` so the two stay aligned.
-///
-/// Declared here rather than beside the other caches because it is the detail
-/// query's own concern. The value is behind an [`Arc`] because a record carries
-/// multi-kilobyte Markdown and the cache clones on every read, and the capacity
-/// is two orders of magnitude below the ID cache's for the same reason.
-type OsvDetailCache = Cache<(String, String, String), Arc<Vec<Advisory>>>;
-
-/// A fresh advisory-detail cache with a 10-minute TTL, matching the ID cache.
-fn osv_detail_cache() -> OsvDetailCache {
-    Cache::builder()
-        .time_to_live(Duration::from_secs(600))
-        .max_capacity(1_000)
-        .build()
-}
-
-/// Derive the detail endpoint from a batch endpoint.
-///
-/// The two differ by a suffix (`/v1/querybatch` vs `/v1/query`), so a caller that
-/// has already pointed the client at a batch URL — every test, and the CLI's
-/// `--osv-url` — gets a working detail URL without configuring a second one.
-fn derive_query_url(batch_url: &str) -> String {
-    if let Some(stripped) = batch_url.strip_suffix("batch") {
-        return stripped.to_string();
-    }
-    match batch_url.rfind('/') {
-        Some(index) => format!("{}/query", &batch_url[..index]),
-        None => DEFAULT_QUERY_URL.to_string(),
-    }
-}
-
-/// A single OSV query: does `(ecosystem, name, version)` have known vulns?
-#[derive(Debug, Clone)]
+/// One package version to look up.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OsvQuery {
-    /// OSV's name for the ecosystem, as [`Ecosystem::osv_name`] gives it
-    /// (`crates.io`, `PyPI`, ...).
-    ///
-    /// [`Ecosystem::osv_name`]: dependable_core::Ecosystem::osv_name
-    pub ecosystem: String,
-    /// The package name, as OSV keys the ecosystem's advisories.
+    /// The package's ecosystem.
+    pub ecosystem: Ecosystem,
+    /// The package name.
     pub name: String,
-    /// The exact version to check.
+    /// The exact version.
     pub version: String,
 }
 
-/// Queries the OSV `querybatch` and `query` endpoints, caching results in-process.
+/// What is known about one [`OsvQuery`].
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Answer {
+    /// The advisories that apply, one per vulnerability however many databases list it.
+    pub advisories: Vec<Advisory>,
+    /// Why the list above cannot be relied on to be complete.
+    pub problem: Option<(GapKind, String)>,
+}
+
+/// A package, and a version or `None` for every advisory under its name.
+type Ask = (Ecosystem, String, Option<String>);
+
+/// Looks advisories up at OSV, or in a [`Snapshot`].
 pub struct OsvClient {
+    source: Source,
+    /// Everything used so far, which is what [`OsvClient::snapshot`] returns.
+    used: Mutex<Snapshot>,
+}
+
+enum Source {
+    Live(Live),
+    Replay(Snapshot),
+}
+
+struct Live {
     client: reqwest::Client,
     batch_url: String,
-    query_url: String,
-    cache: OsvCache,
-    detail_cache: OsvDetailCache,
+    answers: Cache<Ask, Arc<Vec<VulnRef>>>,
+    disk: Option<PathBuf>,
+}
+
+/// What a source holds about one query. `None` is "it was never asked".
+struct Evidence {
+    by_name: Option<Vec<Arc<Record>>>,
+    by_version: Option<Vec<Arc<Record>>>,
 }
 
 impl OsvClient {
     /// A client against the public OSV API.
     #[must_use]
     pub fn new(client: reqwest::Client) -> Self {
-        Self {
-            client,
-            batch_url: DEFAULT_BATCH_URL.to_string(),
-            query_url: DEFAULT_QUERY_URL.to_string(),
-            cache: osv_cache(),
-            detail_cache: osv_detail_cache(),
-        }
+        Self::with_url(client, DEFAULT_BATCH_URL)
     }
 
-    /// A client against a custom batch URL (used in tests).
-    ///
-    /// The detail endpoint is derived from `batch_url`, so pointing the client at
-    /// a mock or a mirror configures both queries at once. Override it with
-    /// [`OsvClient::with_query_url`] if the two do not sit side by side.
+    /// A client against another batch URL. Records are fetched from `vulns/<id>` beside it.
     #[must_use]
     pub fn with_url(client: reqwest::Client, batch_url: impl Into<String>) -> Self {
-        let batch_url = batch_url.into();
-        let query_url = derive_query_url(&batch_url);
-        Self {
+        Self::from_source(Source::Live(Live {
             client,
-            batch_url,
-            query_url,
-            cache: osv_cache(),
-            detail_cache: osv_detail_cache(),
+            batch_url: batch_url.into(),
+            answers: Cache::builder()
+                .time_to_live(Duration::from_secs(600))
+                .max_capacity(100_000)
+                .build(),
+            disk: None,
+        }))
+    }
+
+    /// A client that answers from `snapshot` and never makes a request.
+    #[must_use]
+    pub fn replay(snapshot: Snapshot) -> Self {
+        Self::from_source(Source::Replay(snapshot))
+    }
+
+    fn from_source(source: Source) -> Self {
+        Self {
+            source,
+            used: Mutex::default(),
         }
     }
 
-    /// Override the detail endpoint, replacing the one derived from the batch URL.
+    /// Keep fetched records in `dir` between runs.
     #[must_use]
-    pub fn with_query_url(mut self, url: impl Into<String>) -> Self {
-        self.query_url = url.into();
+    pub fn with_disk_cache(mut self, dir: PathBuf) -> Self {
+        if let Source::Live(live) = &mut self.source {
+            live.disk = Some(dir);
+        }
         self
     }
 
-    /// Query OSV for each input, returning vulnerability IDs index-aligned to
-    /// `queries`. Cache hits are served first; misses are chunked (≤500) and
-    /// POSTed, then cached.
-    ///
-    /// # Errors
-    /// Returns [`FetchError::Osv`] / [`FetchError::Http`] on request failure.
-    pub async fn query_batch(&self, queries: &[OsvQuery]) -> Result<Vec<Vec<String>>, FetchError> {
-        let mut results = vec![Vec::new(); queries.len()];
-        let mut pending: Vec<usize> = Vec::new();
-
-        for (i, q) in queries.iter().enumerate() {
-            let key = (q.ecosystem.clone(), q.name.clone(), q.version.clone());
-            if let Some(hit) = self.cache.get(&key).await {
-                results[i] = hit;
-            } else {
-                pending.push(i);
-            }
+    /// The data every answer so far came from. For a replay, the snapshot itself.
+    #[must_use]
+    pub fn snapshot(&self) -> Snapshot {
+        match &self.source {
+            Source::Live(_) => self.used().clone(),
+            Source::Replay(snapshot) => snapshot.clone(),
         }
-
-        for chunk in pending.chunks(MAX_BATCH) {
-            // Every slot starts on its first page. A slot OSV truncated comes round
-            // again with the token it was given, until none is left: a list cut short
-            // is a list with advisories missing, not a shorter list.
-            let mut open: Vec<(usize, Option<String>)> = chunk.iter().map(|&i| (i, None)).collect();
-            let mut ids: HashMap<usize, Vec<String>> = HashMap::new();
-            let mut rounds = 0usize;
-            while !open.is_empty() {
-                rounds += 1;
-                if rounds > MAX_PAGES {
-                    return Err(FetchError::Osv(format!(
-                        "querybatch still had more results after {MAX_PAGES} pages"
-                    )));
-                }
-                let parsed = self.post_batch(queries, &open).await?;
-                let mut next = Vec::new();
-                for ((i, _), result) in open.into_iter().zip(parsed.results) {
-                    let found = ids.entry(i).or_default();
-                    for vuln in result.vulns {
-                        if !found.contains(&vuln.id) {
-                            found.push(vuln.id);
-                        }
-                    }
-                    if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
-                        next.push((i, Some(token)));
-                    }
-                }
-                open = next;
-            }
-            for (i, ids) in ids {
-                let q = &queries[i];
-                let key = (q.ecosystem.clone(), q.name.clone(), q.version.clone());
-                self.cache.insert(key, ids.clone()).await;
-                results[i] = ids;
-            }
-        }
-
-        Ok(results)
     }
 
-    /// POST one page of a batch: each entry is an index into `queries` and the token
-    /// its previous page ended on.
-    async fn post_batch(
+    fn used(&self) -> MutexGuard<'_, Snapshot> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The advisories that apply to each query, in order.
+    ///
+    /// # Errors
+    /// Returns a [`FetchError`] when any part of the data could not be fetched. There are
+    /// no partial answers.
+    pub async fn check(&self, queries: &[OsvQuery]) -> Result<Vec<Answer>, FetchError> {
+        let queries: Vec<OsvQuery> = queries
+            .iter()
+            .map(|q| OsvQuery {
+                name: canonical_name(q.ecosystem, &q.name),
+                ..q.clone()
+            })
+            .collect();
+        let evidence = match &self.source {
+            Source::Live(live) => self.fetch(live, &queries).await?,
+            Source::Replay(snapshot) => queries.iter().map(|q| recall(snapshot, q)).collect(),
+        };
+        Ok(queries
+            .iter()
+            .zip(evidence)
+            .map(|(query, evidence)| judge(query, evidence))
+            .collect())
+    }
+
+    async fn fetch(&self, live: &Live, queries: &[OsvQuery]) -> Result<Vec<Evidence>, FetchError> {
+        let asks: BTreeSet<(&str, usize, bool)> = queries
+            .iter()
+            .enumerate()
+            .flat_map(|(i, q)| {
+                [
+                    (q.ecosystem.osv_name(), i, false),
+                    (q.ecosystem.osv_name(), i, true),
+                ]
+            })
+            .collect();
+        let mut wanted: HashMap<Ask, Arc<Vec<VulnRef>>> = HashMap::new();
+        let mut open: BTreeMap<(&str, String, Option<String>), Ask> = BTreeMap::new();
+        for (ecosystem, i, exact) in asks {
+            let q = &queries[i];
+            let ask: Ask = (
+                q.ecosystem,
+                q.name.clone(),
+                exact.then(|| q.version.clone()),
+            );
+            match live.answers.get(&ask).await {
+                Some(hit) => {
+                    wanted.insert(ask, hit);
+                }
+                None => {
+                    open.insert((ecosystem, ask.1.clone(), ask.2.clone()), ask);
+                }
+            }
+        }
+        let open: Vec<Ask> = open.into_values().collect();
+        let chunks: Vec<Vec<Ask>> = open.chunks(MAX_BATCH).map(<[Ask]>::to_vec).collect();
+        let answered: Vec<Vec<Vec<VulnRef>>> = stream::iter(chunks)
+            .map(|chunk| live.post(chunk))
+            .buffered(BATCHES)
+            .try_collect()
+            .await?;
+        for (ask, refs) in open.into_iter().zip(answered.into_iter().flatten()) {
+            let refs = Arc::new(refs);
+            live.answers.insert(ask.clone(), refs.clone()).await;
+            wanted.insert(ask, refs);
+        }
+
+        let missing: BTreeMap<String, VulnRef> = {
+            let used = self.used();
+            wanted
+                .values()
+                .flat_map(|refs| refs.iter())
+                .filter(|r| {
+                    !used
+                        .records
+                        .get(&r.id)
+                        .is_some_and(|held| r.describes(&held.vuln))
+                })
+                .map(|r| (r.id.clone(), r.clone()))
+                .collect()
+        };
+        let fetched: Vec<Arc<Record>> = stream::iter(missing.into_values())
+            .map(|r| live.record(r))
+            .buffer_unordered(RECORDS)
+            .try_collect()
+            .await?;
+
+        let mut used = self.used();
+        if used.fetched_at == 0 {
+            used.fetched_at = now_secs();
+        }
+        for record in fetched {
+            used.records.insert(record.vuln.id.clone(), record);
+        }
+        for ((ecosystem, name, version), refs) in &wanted {
+            let entry = used
+                .packages
+                .entry((ecosystem.osv_name(), name.clone()))
+                .or_default();
+            let ids: Vec<String> = refs.iter().map(|r| r.id.clone()).collect();
+            match version {
+                Some(version) => {
+                    entry.versions.insert(version.clone(), ids);
+                }
+                None => entry.advisories = ids,
+            }
+        }
+        Ok(queries.iter().map(|q| recall(&used, q)).collect())
+    }
+}
+
+/// What `snapshot` holds about `query`.
+fn recall(snapshot: &Snapshot, query: &OsvQuery) -> Evidence {
+    let entry = snapshot
+        .packages
+        .get(&(query.ecosystem.osv_name(), query.name.clone()));
+    let records = |ids: &Vec<String>| {
+        ids.iter()
+            .filter_map(|id| snapshot.records.get(id).cloned())
+            .collect()
+    };
+    Evidence {
+        by_name: entry.map(|entry| records(&entry.advisories)),
+        by_version: entry
+            .and_then(|entry| entry.versions.get(&query.version))
+            .map(records),
+    }
+}
+
+/// Match locally, and compare with what OSV itself said.
+fn judge(query: &OsvQuery, evidence: Evidence) -> Answer {
+    let OsvQuery {
+        ecosystem,
+        name,
+        version,
+    } = query;
+    let Some(by_name) = evidence.by_name else {
+        return Answer {
+            problem: Some((
+                GapKind::NotInSnapshot,
+                "the snapshot does not cover this package".to_owned(),
+            )),
+            ..Answer::default()
+        };
+    };
+    let stated: Option<BTreeMap<&str, &Arc<Record>>> =
+        evidence.by_version.as_ref().map(|records| {
+            records
+                .iter()
+                .filter(|r| r.vuln.withdrawn.is_none())
+                .map(|r| (r.vuln.id.as_str(), r))
+                .collect()
+        });
+    let mut problem = None;
+    let mut applies: BTreeMap<&str, &Arc<Record>> = stated.clone().unwrap_or_default();
+    if has_version_order(*ecosystem) {
+        let mut extra = Vec::new();
+        let mut unknown = Vec::new();
+        for record in &by_name {
+            let id = record.vuln.id.as_str();
+            match affects(&record.vuln, *ecosystem, name, version) {
+                Match::Yes => {
+                    if stated.as_ref().is_some_and(|s| !s.contains_key(id)) {
+                        extra.push(id);
+                    }
+                    applies.insert(id, record);
+                }
+                Match::No => {}
+                Match::Unknown => unknown.push(id),
+            }
+        }
+        let lacking: Vec<&str> = stated
+            .iter()
+            .flat_map(BTreeMap::keys)
+            .copied()
+            .filter(|id| {
+                !unknown.contains(id)
+                    && !by_name.iter().any(|r| {
+                        r.vuln.id == *id
+                            && affects(&r.vuln, *ecosystem, name, version) == Match::Yes
+                    })
+            })
+            .collect();
+        let mut differences = Vec::new();
+        if !extra.is_empty() {
+            differences.push(format!("OSV does not report {}", extra.join(", ")));
+        }
+        if !lacking.is_empty() {
+            differences.push(format!("only OSV reports {}", lacking.join(", ")));
+        }
+        // Without OSV's own answer there is nothing to fall back on.
+        if stated.is_none() && !unknown.is_empty() {
+            differences.push(format!("cannot compare it with {}", unknown.join(", ")));
+        }
+        if !differences.is_empty() {
+            problem = Some((
+                GapKind::AdvisoryDisagreement,
+                format!("the local match and OSV differ: {}", differences.join("; ")),
+            ));
+        }
+    } else if stated.is_none() {
+        problem = Some((
+            GapKind::NotInSnapshot,
+            "the snapshot does not cover this version".to_owned(),
+        ));
+    }
+    let advisories = applies
+        .into_values()
+        .map(|record| advisory_from_wire(&record.vuln, *ecosystem, name))
+        .collect();
+    Answer {
+        advisories: merge_aliases(advisories, *ecosystem),
+        problem,
+    }
+}
+
+impl Live {
+    /// Ask one batch, following every page, and return the answers in order.
+    async fn post(&self, asks: Vec<Ask>) -> Result<Vec<Vec<VulnRef>>, FetchError> {
+        let mut out: Vec<Vec<VulnRef>> = asks.iter().map(|_| Vec::new()).collect();
+        // A list OSV cut short comes round again with the token it was given: a short
+        // list is one with advisories missing.
+        let mut open: Vec<(usize, Option<String>)> = (0..asks.len()).map(|i| (i, None)).collect();
+        for _ in 0..MAX_PAGES {
+            let parsed = self.page(&asks, &open).await?;
+            let mut next = Vec::new();
+            for ((i, _), result) in open.into_iter().zip(parsed.results) {
+                for found in result.vulns {
+                    if !out[i].iter().any(|held| held.id == found.id) {
+                        out[i].push(found);
+                    }
+                }
+                if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
+                    next.push((i, Some(token)));
+                }
+            }
+            if next.is_empty() {
+                return Ok(out);
+            }
+            open = next;
+        }
+        Err(FetchError::Osv(format!(
+            "querybatch still had more results after {MAX_PAGES} pages"
+        )))
+    }
+
+    async fn page(
         &self,
-        queries: &[OsvQuery],
+        asks: &[Ask],
         open: &[(usize, Option<String>)],
     ) -> Result<BatchResponse, FetchError> {
         let body = BatchRequest {
             queries: open
                 .iter()
                 .map(|(i, page_token)| {
-                    let q = &queries[*i];
+                    let (ecosystem, name, version) = &asks[*i];
                     Query {
-                        version: q.version.clone(),
+                        version: version.clone(),
                         package: Package {
-                            name: q.name.clone(),
-                            ecosystem: q.ecosystem.clone(),
+                            name: name.clone(),
+                            ecosystem: ecosystem.osv_name().to_owned(),
                         },
                         page_token: page_token.clone(),
                     }
@@ -212,20 +409,13 @@ impl OsvClient {
                 .collect(),
         };
         let parsed: BatchResponse = crate::retry::with_retry(|| async {
-            let resp = self.client.post(&self.batch_url).json(&body).send().await?;
-            if !resp.status().is_success() {
-                return Err(FetchError::OsvStatus {
-                    code: resp.status().as_u16(),
-                });
-            }
-            resp.json::<BatchResponse>()
-                .await
-                .map_err(|e| FetchError::Osv(e.to_string()))
+            let response = self.client.post(&self.batch_url).json(&body).send().await?;
+            let text = body_of(response).await?;
+            serde_json::from_str(&text).map_err(|e| FetchError::Osv(e.to_string()))
         })
         .await?;
         // One result per query, in order, is the API's contract. Any other count means
-        // the answers cannot be matched to the questions, which is an error and not a
-        // clean bill.
+        // the answers cannot be matched to the questions.
         if parsed.results.len() != open.len() {
             return Err(FetchError::Osv(format!(
                 "querybatch answered {} of {} queries",
@@ -236,118 +426,59 @@ impl OsvClient {
         Ok(parsed)
     }
 
-    /// Fetch the full advisory records for one exact package version.
-    ///
-    /// One HTTP request per uncached `(ecosystem, name, version)` — OSV returns
-    /// every advisory affecting that version in a single response, so this does
-    /// not scale with the advisory count. Two cheaper paths come first: an entry
-    /// in the detail cache, and an *empty* entry in the ID cache, which already
-    /// proves the version is clean and so needs no request at all.
-    ///
-    /// # Errors
-    /// Returns [`FetchError::Osv`] / [`FetchError::Http`] on request failure.
-    pub async fn query_detail(&self, query: &OsvQuery) -> Result<Vec<Advisory>, FetchError> {
-        let key = (
-            query.ecosystem.clone(),
-            query.name.clone(),
-            query.version.clone(),
-        );
-        if let Some(hit) = self.detail_cache.get(&key).await {
-            return Ok(hit.as_ref().clone());
+    /// One full record, from disk when what is there is the version OSV lists.
+    async fn record(&self, wanted: VulnRef) -> Result<Arc<Record>, FetchError> {
+        let id = &wanted.id;
+        // The ID becomes a file name and part of a URL, and it came from a server.
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':');
+        if id.is_empty() || id.starts_with('.') || !id.chars().all(plain) {
+            return Err(FetchError::Osv(format!("{id:?} is not an advisory ID")));
         }
-        if let Some(ids) = self.cache.get(&key).await
-            && ids.is_empty()
+        let file = self
+            .disk
+            .as_ref()
+            .map(|dir| dir.join(format!("{}.json", id.replace(':', "_"))));
+        if let Some(file) = &file
+            && let Ok(text) = tokio::fs::read_to_string(file).await
+            && let Ok(record) = Record::parse(text, id)
+            && wanted.describes(&record.vuln)
         {
-            return Ok(Vec::new());
+            return Ok(Arc::new(record));
         }
-
-        let mut advisories: Vec<Advisory> = Vec::new();
-        let mut page_token: Option<String> = None;
-        let mut pages = 0usize;
-        let mut complete = true;
-        loop {
-            let body = DetailRequest {
-                version: query.version.clone(),
-                package: Package {
-                    name: query.name.clone(),
-                    ecosystem: query.ecosystem.clone(),
-                },
-                page_token: page_token.clone(),
-            };
-            let resp = self.client.post(&self.query_url).json(&body).send().await?;
-            if !resp.status().is_success() {
-                return Err(FetchError::OsvStatus {
-                    code: resp.status().as_u16(),
-                });
-            }
-            let parsed: DetailResponse = resp
-                .json()
-                .await
-                .map_err(|e| FetchError::Osv(e.to_string()))?;
-
-            for vuln in parsed.vulns {
-                advisories.push(advisory_from_wire(vuln, &query.ecosystem, &query.name));
-            }
-
-            pages += 1;
-            page_token = parsed.next_page_token.filter(|token| !token.is_empty());
-            if page_token.is_none() {
-                break;
-            }
-            if pages >= MAX_DETAIL_PAGES {
-                tracing::debug!(
-                    package = %query.name,
-                    version = %query.version,
-                    "OSV advisory detail pagination bound reached; returning a partial list"
-                );
-                complete = false;
-                break;
-            }
+        let base = self
+            .batch_url
+            .rsplit_once('/')
+            .map_or(self.batch_url.as_str(), |(base, _)| base);
+        let url = format!("{base}/vulns/{id}");
+        let text = crate::retry::with_retry(|| async {
+            body_of(self.client.get(&url).send().await?).await
+        })
+        .await?;
+        let record = Record::parse(text, id)?;
+        if let Some(file) = file {
+            store(&file, record.raw.get()).await;
         }
-
-        let cached = Arc::new(advisories);
-        self.detail_cache.insert(key.clone(), cached.clone()).await;
-        // Back-fill the ID cache so a later batch query costs nothing — but only
-        // from a complete list, since a truncated one would cache away advisories.
-        if complete {
-            let ids: Vec<String> = cached.iter().map(|a| a.id.clone()).collect();
-            self.cache.insert(key, ids).await;
-        }
-        Ok(cached.as_ref().clone())
+        Ok(Arc::new(record))
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn derives_the_detail_url_from_a_batch_url() {
-        assert_eq!(
-            derive_query_url("https://api.osv.dev/v1/querybatch"),
-            "https://api.osv.dev/v1/query"
-        );
-        assert_eq!(
-            derive_query_url("http://127.0.0.1:8080/v1/querybatch"),
-            "http://127.0.0.1:8080/v1/query"
-        );
+async fn body_of(response: reqwest::Response) -> Result<String, FetchError> {
+    if !response.status().is_success() {
+        return Err(FetchError::OsvStatus {
+            code: response.status().as_u16(),
+        });
     }
+    Ok(response.text().await?)
+}
 
-    #[test]
-    fn replaces_the_final_segment_when_there_is_no_batch_suffix() {
-        assert_eq!(
-            derive_query_url("https://mirror.test/osv/lookup"),
-            "https://mirror.test/osv/query"
-        );
-    }
-
-    #[test]
-    fn an_explicit_detail_url_overrides_the_derived_one() {
-        let client =
-            OsvClient::with_url(reqwest::Client::new(), "https://api.osv.dev/v1/querybatch");
-        assert_eq!(client.query_url, "https://api.osv.dev/v1/query");
-        let client = client.with_query_url("https://elsewhere.test/lookup");
-        assert_eq!(client.query_url, "https://elsewhere.test/lookup");
-        assert_eq!(client.batch_url, "https://api.osv.dev/v1/querybatch");
+/// Write `text` to `file` whole or not at all. Failing costs a request next time.
+async fn store(file: &std::path::Path, text: &str) {
+    let Some(dir) = file.parent() else { return };
+    let partial = file.with_extension(format!("{}.tmp", std::process::id()));
+    if tokio::fs::create_dir_all(dir).await.is_ok()
+        && tokio::fs::write(&partial, text).await.is_ok()
+        && tokio::fs::rename(&partial, file).await.is_err()
+    {
+        let _ = tokio::fs::remove_file(&partial).await;
     }
 }

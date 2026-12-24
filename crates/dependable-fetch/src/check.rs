@@ -30,7 +30,7 @@ use crate::cache::{
 use crate::discover::label;
 use crate::error::FetchError;
 use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
-use crate::osv::{Advisory, OsvClient, OsvQuery};
+use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
 use crate::registries::{CratesIoFetcher, PackageMetadata, RegistryFetcher};
 
 /// Default OSV `querybatch` endpoint.
@@ -379,7 +379,6 @@ pub struct Checker {
     /// Whether `check_*` runs the advisory-enrichment post-pass. Off by default:
     /// enrichment costs one extra OSV request per vulnerable package version, so
     /// a plain check must not pay for data nothing asked for.
-    advisory_details: bool,
     /// Whether `check_*` runs the license-collection post-pass. Off by default:
     /// it costs one metadata request per distinct dependency.
     licenses: bool,
@@ -461,6 +460,7 @@ fn account_for(
     manifest: &str,
     scanned: bool,
     standing: &Standing,
+    problems: &HashMap<usize, (GapKind, String)>,
     coverage: &mut Coverage,
 ) {
     for (i, result) in results.iter().enumerate() {
@@ -522,6 +522,10 @@ fn account_for(
                     item.version_constraint
                 ),
             ),
+            Some(_) if problems.contains_key(&i) => {
+                let (kind, why) = &problems[&i];
+                gap(*kind, why.clone());
+            }
             Some(version) if scanned => coverage.verify(ecosystem, &item.name, version),
             Some(_) => {}
         }
@@ -715,131 +719,35 @@ impl Checker {
         Ok(versions)
     }
 
-    /// Query OSV for advisories affecting one exact package version.
+    /// The advisories affecting one exact package version.
     ///
-    /// `check_*` scans a whole manifest in one batch; this exists for a UI asking
-    /// about the single package it is displaying. Results share the OSV cache.
+    /// `check_*` scans a whole file at once; this exists for a UI asking about the single
+    /// package it is displaying. `None` when vulnerability scanning is disabled.
     ///
     /// # Errors
-    /// Returns [`CheckError::Fetch`] if the query fails. Returns an empty list —
-    /// not an error — when vulnerability scanning is disabled.
+    /// Returns [`CheckError::Fetch`] if the lookup fails.
     pub async fn scan_package(
         &self,
         ecosystem: Ecosystem,
         name: &str,
         version: &str,
-    ) -> Result<Vec<String>, CheckError> {
+    ) -> Result<Option<Answer>, CheckError> {
         let Some(osv) = &self.osv else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         let query = OsvQuery {
-            ecosystem: ecosystem.osv_name().to_owned(),
+            ecosystem,
             name: name.to_owned(),
             version: version.to_owned(),
         };
-        let mut results = osv.query_batch(std::slice::from_ref(&query)).await?;
-        Ok(results.pop().unwrap_or_default())
+        Ok(osv.check(&[query]).await?.pop())
     }
 
-    /// Fetch full advisory records for one exact package version.
-    ///
-    /// Where [`Checker::scan_package`] answers "is this version affected?" with
-    /// bare IDs, this answers "what exactly is wrong with it?" — severity, fixed
-    /// versions, summary, and references. It exists for a UI displaying a single
-    /// package it never ran a check over; a checked manifest gets the same records
-    /// through [`Checker::enrich_advisories`]. Routing through the checker's
-    /// shared OSV client means it inherits both warm caches.
-    ///
-    /// # Errors
-    /// Returns [`CheckError::Fetch`] if the query fails. Returns an empty list —
-    /// not an error — when vulnerability scanning is disabled.
-    pub async fn fetch_advisories(
-        &self,
-        ecosystem: Ecosystem,
-        name: &str,
-        version: &str,
-    ) -> Result<Vec<Advisory>, CheckError> {
-        let Some(osv) = &self.osv else {
-            return Ok(Vec::new());
-        };
-        let query = OsvQuery {
-            ecosystem: ecosystem.osv_name().to_owned(),
-            name: name.to_owned(),
-            version: version.to_owned(),
-        };
-        Ok(osv.query_detail(&query).await?)
-    }
-
-    /// Attach full advisory records to every result that has vulnerability IDs.
-    ///
-    /// Costs one OSV request per distinct vulnerable package version, run at the
-    /// checker's configured concurrency; clean packages are never queried, so a
-    /// typical repository pays for the handful of dependencies that are actually
-    /// affected. Enrichment never adds, removes, or reorders
-    /// `current_vulnerabilities` and never changes a status — it only fills in
-    /// [`CheckResult::advisories`], which stays keyed by those IDs.
-    ///
-    /// A version that fails to fetch is left unenriched rather than discarding the
-    /// ones that succeeded; the first failure is still reported.
-    ///
-    /// [`CheckerBuilder::advisory_details`] runs this automatically at the end of
-    /// each check. Calling it by hand is for a caller who wants the details only
-    /// sometimes, or only for a check it already has.
-    ///
-    /// # Errors
-    /// Returns [`CheckError::Fetch`] if an OSV request fails. Returns `Ok(())`
-    /// with nothing enriched when vulnerability scanning is disabled.
-    pub async fn enrich_advisories(&self, check: &mut ManifestCheck) -> Result<(), CheckError> {
-        let Some(osv) = &self.osv else {
-            return Ok(());
-        };
-        let ecosystem = check.ecosystem;
-        let pending: Vec<(usize, OsvQuery)> = check
-            .results
-            .iter()
-            .enumerate()
-            .filter(|(_, result)| !result.current_vulnerabilities.is_empty())
-            .flat_map(|(i, result)| {
-                osv_queries_for(result, ecosystem)
-                    .into_iter()
-                    .map(move |query| (i, query))
-            })
-            .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        let fetched: Vec<(usize, Result<Vec<Advisory>, FetchError>)> = stream::iter(pending)
-            .map(|(index, query)| {
-                let osv = osv.clone();
-                async move { (index, osv.query_detail(&query).await) }
-            })
-            .buffer_unordered(self.concurrency)
-            .collect()
-            .await;
-
-        let mut failure: Option<FetchError> = None;
-        for (index, outcome) in fetched {
-            match outcome {
-                // Appended and deduplicated by ID rather than assigned: a result
-                // asked about under two spellings of its name is enriched from
-                // both, and re-enriching a check that already holds its
-                // advisories stays a no-op.
-                Ok(advisories) => {
-                    let slot = &mut check.results[index].advisories;
-                    for advisory in advisories {
-                        if !slot.iter().any(|held| held.id == advisory.id) {
-                            slot.push(advisory);
-                        }
-                    }
-                }
-                Err(e) => failure = failure.or(Some(e)),
-            }
-        }
-        match failure {
-            Some(e) => Err(CheckError::Fetch(e)),
-            None => Ok(()),
-        }
+    /// The advisory data every check so far relied on, to print its hash or save it.
+    /// `None` when vulnerability scanning is disabled.
+    #[must_use]
+    pub fn advisory_snapshot(&self) -> Option<Snapshot> {
+        self.osv.as_ref().map(|osv| osv.snapshot())
     }
 
     /// Attach each dependency's registry-declared license to its result.
@@ -1208,39 +1116,44 @@ impl Checker {
             }
         }
         check.locked_packages = Some(seen.len());
-        if let Err(e) =
-            scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashMap::new()).await
-        {
-            check.vulnerability_scan_failed = true;
-            check.results.clear();
-            check.coverage.record(
-                Gap::new(
-                    GapKind::AdvisoriesUnavailable,
-                    place,
-                    format!("the vulnerability scan did not complete: {e}"),
-                )
-                .in_ecosystem(ecosystem),
-            );
-            return Ok(check);
-        }
+        let scan = scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashMap::new()).await;
+        let problems = match scan {
+            Ok(problems) => problems,
+            Err(e) => {
+                check.vulnerability_scan_failed = true;
+                check.results.clear();
+                check.coverage.record(
+                    Gap::new(
+                        GapKind::AdvisoriesUnavailable,
+                        place.as_str(),
+                        format!("the vulnerability scan did not complete: {e}"),
+                    )
+                    .in_ecosystem(ecosystem),
+                );
+                return Ok(check);
+            }
+        };
         let chains = lock.chains();
-        for (result, &i) in check.results.iter_mut().zip(&at) {
+        for (row, (result, &i)) in check.results.iter_mut().zip(&at).enumerate() {
+            let name = &result.item.name;
             let version = result.item.locked_version.as_deref().unwrap_or_default();
-            check.coverage.verify(ecosystem, &result.item.name, version);
-            if result.status == DependencyStatus::Vulnerable {
-                result.via = chains.to(&lock, i);
+            match problems.get(&row) {
+                Some((kind, why)) => check.coverage.record(
+                    Gap::new(*kind, place.as_str(), why)
+                        .in_ecosystem(ecosystem)
+                        .for_package(name, Some(version.to_owned())),
+                ),
+                None => check.coverage.verify(ecosystem, name, version),
+            }
+            if result.advisories.is_empty() {
+                continue;
+            }
+            result.via = chains.to(&lock, i);
+            if result.status != DependencyStatus::Vulnerable {
+                result.status = DependencyStatus::Notice;
             }
         }
-        check
-            .results
-            .retain(|result| result.status == DependencyStatus::Vulnerable);
-        if self.advisory_details
-            && let Err(e) = self.enrich_advisories(&mut check).await
-        {
-            check
-                .warnings
-                .push(format!("advisory enrichment skipped: {e}"));
-        }
+        check.results.retain(|result| !result.advisories.is_empty());
         Ok(check)
     }
 
@@ -1417,10 +1330,13 @@ impl Checker {
             };
 
         let mut vulnerability_scan_failed = false;
-        if let Some(osv) = &self.osv
-            && let Err(e) =
+        let scan = match &self.osv {
+            Some(osv) => {
                 scan_vulnerabilities(osv, ecosystem, &mut results, &standing.unpublished).await
-        {
+            }
+            None => Ok(HashMap::new()),
+        };
+        let problems = scan.unwrap_or_else(|e| {
             warnings.push(format!("vulnerability scan skipped: {e}"));
             vulnerability_scan_failed = true;
             coverage.record(
@@ -1431,7 +1347,8 @@ impl Checker {
                 )
                 .in_ecosystem(ecosystem),
             );
-        }
+            HashMap::new()
+        });
         for registry in &unreachable_registries {
             coverage.record(
                 Gap::new(
@@ -1452,6 +1369,7 @@ impl Checker {
                 &manifest_label,
                 scanned,
                 &standing,
+                &problems,
                 &mut coverage,
             );
         }
@@ -1470,7 +1388,7 @@ impl Checker {
             warnings.push(format!("license collection skipped: {e}"));
         }
 
-        let mut check = ManifestCheck {
+        Ok(ManifestCheck {
             kind,
             ecosystem,
             results,
@@ -1484,23 +1402,7 @@ impl Checker {
             lockfile: lockfile_path,
             locked_packages: None,
             coverage,
-        };
-
-        // Enrichment is a post-pass over the finished results, so it can equally
-        // be driven by hand ([`Checker::enrich_advisories`]) on a check the caller
-        // already holds. It degrades exactly as the vulnerability scan does: an
-        // OSV failure leaves a warning rather than failing the check, because the
-        // version data is still correct and useful without it.
-        if self.advisory_details {
-            let enrichment = self.enrich_advisories(&mut check).await;
-            if let Err(e) = enrichment {
-                check
-                    .warnings
-                    .push(format!("advisory enrichment skipped: {e}"));
-            }
-        }
-
-        Ok(check)
+        })
     }
 
     /// Choose the fetcher and cache namespace for one checkable item. JSR items go
@@ -2227,7 +2129,7 @@ fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> 
         return Vec::new();
     };
     let query = |name: String| OsvQuery {
-        ecosystem: ecosystem.osv_name().to_string(),
+        ecosystem,
         name,
         version: version.clone(),
     };
@@ -2257,15 +2159,17 @@ fn direct(lock: &ResolvedLockfile, package: usize) -> bool {
         .any(|importer| importer.dependencies.iter().any(|(_, to)| *to == package))
 }
 
-/// Query OSV for the current version of each checkable dependency and flip its
-/// status to `Vulnerable` when advisories are found. OSV chunking (≤500 per
-/// request) is handled inside [`OsvClient::query_batch`].
+/// Look every result up and record the advisories that apply. Returns, by index, why an
+/// answer cannot be relied on.
+///
+/// # Errors
+/// A [`FetchError`] when the lookup did not complete, in which case nothing is recorded.
 async fn scan_vulnerabilities(
     osv: &OsvClient,
     ecosystem: Ecosystem,
     results: &mut [CheckResult],
     withheld: &HashMap<usize, String>,
-) -> Result<(), FetchError> {
+) -> Result<HashMap<usize, (GapKind, String)>, FetchError> {
     let mut queries = Vec::new();
     let mut index_for = Vec::new();
     for (i, result) in results.iter().enumerate() {
@@ -2277,34 +2181,27 @@ async fn scan_vulnerabilities(
             index_for.push(i);
         }
     }
-    if queries.is_empty() {
-        return Ok(());
-    }
-
-    let osv_results = osv.query_batch(&queries).await?;
-    for (query_idx, &result_idx) in index_for.iter().enumerate() {
-        if let Some(ids) = osv_results.get(query_idx)
-            && !ids.is_empty()
-        {
-            let result = &mut results[result_idx];
-            // Appended rather than assigned, because one result may have been
-            // asked about under more than one spelling of its name. Every
-            // ecosystem but Swift sends exactly one query per result, so this
-            // still ends up as that query's ID list, in its order.
-            for id in ids {
-                if !result.current_vulnerabilities.contains(id) {
-                    result.current_vulnerabilities.push(id.clone());
-                }
+    let mut problems = HashMap::new();
+    for (answer, &i) in osv.check(&queries).await?.into_iter().zip(&index_for) {
+        if let Some(problem) = answer.problem {
+            problems.insert(i, problem);
+        }
+        let result = &mut results[i];
+        for advisory in answer.advisories {
+            // One result may have been asked about under two spellings of its name.
+            if result.advisories.iter().any(|held| held.id == advisory.id) {
+                continue;
             }
-            result.status = DependencyStatus::Vulnerable;
-            // `Vulnerable` is a real status, established from the lockfile even where
-            // the registry fetch failed. Keeping the fetch's origin made the gate read
-            // the result as still errored — a not-found it ignores, or an unevaluated
-            // dependency that turned exit 1 into exit 2.
-            result.error_origin = ErrorOrigin::None;
+            if advisory.category.is_vulnerable() {
+                result.current_vulnerabilities.push(advisory.id.clone());
+                result.status = DependencyStatus::Vulnerable;
+                // Established from the lockfile even where the registry fetch failed.
+                result.error_origin = ErrorOrigin::None;
+            }
+            result.advisories.push(advisory);
         }
     }
-    Ok(())
+    Ok(problems)
 }
 
 /// Builder for [`Checker`]. Defaults target the public crates.io index with OSV
@@ -2320,9 +2217,9 @@ pub struct CheckerBuilder {
     jsr: Option<Arc<dyn RegistryFetcher>>,
     registryless: Vec<Ecosystem>,
     vulnerabilities: bool,
-    advisory_details: bool,
     licenses: bool,
     osv_url: String,
+    snapshot: Option<Snapshot>,
     concurrency: usize,
     read_lockfiles: bool,
     unstable: UnstableFilter,
@@ -2343,9 +2240,9 @@ impl Default for CheckerBuilder {
             jsr: None,
             registryless: Vec::new(),
             vulnerabilities: true,
-            advisory_details: false,
             licenses: false,
             osv_url: DEFAULT_OSV_BATCH_URL.to_string(),
+            snapshot: None,
             concurrency: DEFAULT_CONCURRENCY,
             read_lockfiles: true,
             unstable: UnstableFilter::default(),
@@ -2427,17 +2324,10 @@ impl CheckerBuilder {
         self
     }
 
-    /// Fetch full advisory records for vulnerable dependencies (default: false).
-    ///
-    /// Off by default because it is not free: enrichment costs one extra OSV
-    /// request per distinct vulnerable package version, so a plain check makes no
-    /// additional requests at all. Turn it on when something is going to *show*
-    /// the advisories — a severity gate, a SARIF report, a detail pane.
-    ///
-    /// Harmless and silent when combined with `vulnerabilities(false)`: with no
-    /// OSV client there is nothing to enrich.
-    pub fn advisory_details(mut self, enabled: bool) -> Self {
-        self.advisory_details = enabled;
+    /// Answer vulnerability questions from `snapshot` instead of OSV. No advisory request
+    /// is made, and a package the snapshot does not cover is a gap.
+    pub fn advisory_snapshot(mut self, snapshot: Snapshot) -> Self {
+        self.snapshot = Some(snapshot);
         self
     }
 
@@ -2556,19 +2446,23 @@ impl CheckerBuilder {
             );
         }
 
-        let osv = self
-            .vulnerabilities
-            .then(|| Arc::new(OsvClient::with_url(client.clone(), self.osv_url)));
-
         // Resolve the disk cache: enabled + a usable directory (explicit override
         // or the OS default). If no directory resolves, the disk cache is simply off.
         // An explicit choice wins; otherwise the cache is on only when a directory was
         // named. Nothing falls back to the shared OS cache root without being asked.
         let enabled = self.disk_cache.unwrap_or(self.disk_cache_dir.is_some());
-        let disk_cache = enabled
+        let cache_dir = enabled
             .then(|| self.disk_cache_dir.or_else(DiskCache::default_root))
-            .flatten()
-            .map(|dir| Arc::new(DiskCache::new(dir, DISK_CACHE_TTL)));
+            .flatten();
+        let osv = self.vulnerabilities.then(|| {
+            Arc::new(match (self.snapshot, &cache_dir) {
+                (Some(snapshot), _) => OsvClient::replay(snapshot),
+                (None, None) => OsvClient::with_url(client.clone(), self.osv_url),
+                (None, Some(dir)) => OsvClient::with_url(client.clone(), self.osv_url)
+                    .with_disk_cache(dir.join("osv")),
+            })
+        });
+        let disk_cache = cache_dir.map(|dir| Arc::new(DiskCache::new(dir, DISK_CACHE_TTL)));
 
         Ok(Checker {
             registries,
@@ -2576,7 +2470,6 @@ impl CheckerBuilder {
             jsr: self.jsr,
             registryless: self.registryless.into_iter().collect(),
             osv,
-            advisory_details: self.advisory_details,
             licenses: self.licenses,
             concurrency: self.concurrency,
             read_lockfiles: self.read_lockfiles,
@@ -3225,7 +3118,7 @@ mod tests {
         result.latest_compatible = Some("0.2.9".to_string());
 
         let query = only_query(&result, Ecosystem::Rust);
-        assert_eq!(query.ecosystem, "crates.io");
+        assert_eq!(query.ecosystem, Ecosystem::Rust);
         assert_eq!(query.name, "time");
         assert_eq!(query.version, "0.2.7");
     }
@@ -3253,7 +3146,7 @@ mod tests {
             UnstableFilter::Exclude,
         );
         let query = only_query(&result, Ecosystem::CSharp);
-        assert_eq!(query.ecosystem, "NuGet");
+        assert_eq!(query.ecosystem, Ecosystem::CSharp);
         assert_eq!(query.name, "Newtonsoft.Json");
         assert_eq!(query.version, "13.0.1");
     }

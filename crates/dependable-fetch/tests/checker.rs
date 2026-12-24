@@ -2,14 +2,15 @@
 //! parse → fetch → evaluate → OSV scan over inline manifest content against a
 //! local wiremock server that mocks both the crates.io sparse index and OSV.
 
+mod support;
+
 use std::sync::Arc;
 
-use dependable_fetch::osv::Severity;
 use dependable_fetch::{
     Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, JsrFetcher, ManifestKind,
     NpmFetcher, PackageSource, PackagistFetcher, PyPiFetcher, ScopedRegistry, build_client,
 };
-use wiremock::matchers::{body_string_contains, method, path, path_regex};
+use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const MANIFEST: &str = r#"
@@ -72,15 +73,7 @@ async fn mount_index(server: &MockServer) {
 async fn check_manifest_classifies_and_scans() {
     let server = MockServer::start().await;
     mount_index(&server).await;
-    // Queries are built in declaration order over checkable deps: serde, then time.
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(r#"{"results":[{},{"vulns":[{"id":"RUSTSEC-2020-0071"}]}]}"#),
-        )
-        .mount(&server)
-        .await;
+    support::mount(&server, &[time_advisory()]).await;
 
     let checker = Checker::builder()
         .http_client(build_client().unwrap())
@@ -124,14 +117,7 @@ async fn check_manifest_classifies_and_scans() {
 async fn a_vulnerable_result_drops_the_error_origin_of_its_failed_fetch() {
     let server = MockServer::start().await;
     // No index route for `time`: the fetch is a 404, which records `NotFound`.
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(r#"{"results":[{"vulns":[{"id":"RUSTSEC-2020-0071"}]}]}"#),
-        )
-        .mount(&server)
-        .await;
+    support::mount(&server, &[time_advisory()]).await;
     let checker = Checker::builder()
         .http_client(build_client().unwrap())
         .rust_registry(server.uri(), None)
@@ -558,197 +544,63 @@ async fn no_cache_forces_a_refetch() {
     );
 }
 
-/// The OSV batch response that flags `time` (slot 1) and clears `serde` (slot 0).
-const BATCH_FLAGS_TIME: &str = r#"{"results":[{},{"vulns":[{"id":"RUSTSEC-2020-0071"}]}]}"#;
-
-/// A trimmed `/v1/query` response: the full record behind `RUSTSEC-2020-0071`.
-const DETAIL_RUSTSEC: &str = r#"{"vulns":[{
-  "id": "RUSTSEC-2020-0071",
-  "summary": "Potential segfault in the time crate",
-  "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}],
-  "affected": [{
-    "package": {"name": "time", "ecosystem": "crates.io"},
-    "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.2.23"}]}]
-  }],
-  "references": [{"type": "ADVISORY", "url": "https://rustsec.org/advisories/RUSTSEC-2020-0071.html"}]
-}]}"#;
-
-/// The same, plus a GHSA record for the same crate.
-const DETAIL_RUSTSEC_AND_GHSA: &str = r#"{"vulns":[
-  {
-    "id": "RUSTSEC-2020-0071",
-    "summary": "Potential segfault in the time crate",
-    "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"}]
-  },
-  {
-    "id": "GHSA-3gxf-9r58-2ghg",
-    "summary": "Segmentation fault in time",
-    "database_specific": {"severity": "MODERATE"}
-  }
-]}"#;
-
-/// Mount the crates.io index plus the OSV batch response flagging `time`.
-async fn mount_index_and_batch(server: &MockServer) {
-    mount_index(server).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(BATCH_FLAGS_TIME))
-        .mount(server)
-        .await;
+/// RustSec's record for `time`, which OSV itself reports for 0.2.7.
+fn time_advisory() -> support::Advisory {
+    support::ranged(
+        "RUSTSEC-2020-0071",
+        "crates.io",
+        "time",
+        "0.2.23",
+        &["0.2.7"],
+    )
 }
 
 #[tokio::test]
-async fn advisory_details_are_off_by_default() {
+async fn a_vulnerable_result_carries_the_full_advisory() {
     let server = MockServer::start().await;
-    mount_index_and_batch(&server).await;
-    // No /v1/query mock is mounted: a detail request would 404 and surface as a
-    // warning, so a clean, empty result proves the default check makes none.
-
+    mount_index(&server).await;
+    support::mount(&server, &[time_advisory()]).await;
     let checker = Checker::builder()
         .http_client(build_client().unwrap())
         .rust_registry(server.uri(), None)
         .osv_url(format!("{}/v1/querybatch", server.uri()))
         .build()
         .unwrap();
-
-    let check = checker
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    let time = check
-        .results
-        .iter()
-        .find(|r| r.item.name == "time")
-        .unwrap();
-
-    assert!(check.warnings.is_empty());
-    assert_eq!(time.status, DependencyStatus::Vulnerable);
-    assert_eq!(
-        time.current_vulnerabilities,
-        vec!["RUSTSEC-2020-0071".to_string()]
-    );
-    assert!(time.advisories.is_empty());
-}
-
-#[tokio::test]
-async fn advisory_details_enriches_only_vulnerable_results() {
-    let server = MockServer::start().await;
-    mount_index_and_batch(&server).await;
-    // `.expect(1)`: only `time` is vulnerable, so only `time` is looked up.
-    Mock::given(method("POST"))
-        .and(path("/v1/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL_RUSTSEC))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let checker = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .advisory_details(true)
-        .build()
-        .unwrap();
-
     let check = checker
         .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
         .await
         .unwrap();
     let by_name = |n: &str| check.results.iter().find(|r| r.item.name == n).unwrap();
-    let time = by_name("time");
-
-    assert!(check.warnings.is_empty());
-    assert_eq!(time.advisories.len(), 1);
-    assert_eq!(time.max_cvss(), Some(6.2));
-    assert_eq!(time.max_severity(), Some(Severity::Medium));
-    let advisory = time.advisory("RUSTSEC-2020-0071").expect("the record");
-    assert_eq!(advisory.title(), "Potential segfault in the time crate");
-    assert_eq!(advisory.fixed_versions, vec!["0.2.23"]);
-    assert!(advisory.advisory_url().is_some());
-    // The IDs are untouched, and a clean dependency is never queried.
-    assert_eq!(
-        time.current_vulnerabilities,
-        vec!["RUSTSEC-2020-0071".to_string()]
-    );
+    let found = by_name("time").advisory("RUSTSEC-2020-0071").unwrap();
+    assert_eq!(found.fixed_versions, ["0.2.23"]);
     assert!(by_name("serde").advisories.is_empty());
+
+    // A UI asking about one package gets the same record, without another request.
+    let asked = support::requests(&server).await;
+    let answer = checker
+        .scan_package(Ecosystem::Rust, "time", "0.2.7")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&answer.advisories[0], found);
+    assert_eq!(support::requests(&server).await, asked);
 }
 
+/// Nobody maintaining a crate does not make it vulnerable, and is worth saying.
 #[tokio::test]
-async fn advisory_details_describe_every_id_the_scan_reported() {
+async fn an_unmaintained_package_is_reported_and_is_not_vulnerable() {
     let server = MockServer::start().await;
     mount_index(&server).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"{"results":[{},{"vulns":[{"id":"RUSTSEC-2020-0071"},{"id":"GHSA-3gxf-9r58-2ghg"}]}]}"#,
-        ))
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/v1/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL_RUSTSEC_AND_GHSA))
-        .mount(&server)
-        .await;
-
-    let osv_url = format!("{}/v1/querybatch", server.uri());
-    let checker = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(osv_url.clone())
-        .advisory_details(true)
-        .build()
-        .unwrap();
-    let ids = |check: &dependable_fetch::ManifestCheck| {
-        let time = check
-            .results
-            .iter()
-            .find(|r| r.item.name == "time")
-            .unwrap();
-        (
-            time.current_vulnerabilities.clone(),
-            time.advisories
-                .iter()
-                .map(|a| a.id.clone())
-                .collect::<Vec<_>>(),
-        )
-    };
-
-    let check = checker
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    let (vulnerabilities, advisories) = ids(&check);
-    assert_eq!(
-        vulnerabilities,
-        vec![
-            "RUSTSEC-2020-0071".to_string(),
-            "GHSA-3gxf-9r58-2ghg".to_string()
-        ]
-    );
-    assert_eq!(advisories, vulnerabilities);
-}
-
-#[tokio::test]
-async fn advisory_details_degrade_to_a_warning() {
-    let server = MockServer::start().await;
-    mount_index_and_batch(&server).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/query"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&server)
-        .await;
-
-    let checker = Checker::builder()
+    let mut notice = time_advisory();
+    notice.record["affected"][0]["database_specific"] =
+        serde_json::json!({"informational": "unmaintained"});
+    support::mount(&server, &[notice]).await;
+    let check = Checker::builder()
         .http_client(build_client().unwrap())
         .rust_registry(server.uri(), None)
         .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .advisory_details(true)
         .build()
-        .unwrap();
-
-    // The check still succeeds: the version and vulnerability data are correct
-    // and useful without the enrichment.
-    let check = checker
+        .unwrap()
         .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
         .await
         .unwrap();
@@ -757,113 +609,9 @@ async fn advisory_details_degrade_to_a_warning() {
         .iter()
         .find(|r| r.item.name == "time")
         .unwrap();
-
-    assert_eq!(time.status, DependencyStatus::Vulnerable);
-    assert_eq!(
-        time.current_vulnerabilities,
-        vec!["RUSTSEC-2020-0071".to_string()]
-    );
-    assert!(time.advisories.is_empty());
-    assert!(
-        check
-            .warnings
-            .iter()
-            .any(|w| w.contains("advisory enrichment skipped")),
-        "expected an enrichment warning, got {:?}",
-        check.warnings
-    );
-}
-
-#[tokio::test]
-async fn advisory_details_are_a_no_op_without_vulnerability_scanning() {
-    let server = MockServer::start().await;
-    mount_index(&server).await;
-    // No OSV mocks at all: any OSV request would 404.
-
-    let checker = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .vulnerabilities(false)
-        .advisory_details(true)
-        .build()
-        .unwrap();
-
-    let check = checker
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    assert!(check.warnings.is_empty());
-    assert!(check.results.iter().all(|r| r.advisories.is_empty()));
-}
-
-#[tokio::test]
-async fn enrich_advisories_can_be_called_explicitly() {
-    let server = MockServer::start().await;
-    mount_index_and_batch(&server).await;
-    Mock::given(method("POST"))
-        .and(path("/v1/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL_RUSTSEC))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    // Built *without* the flag: nothing is enriched until the caller asks.
-    let checker = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .build()
-        .unwrap();
-
-    let mut check = checker
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    assert!(check.results.iter().all(|r| r.advisories.is_empty()));
-
-    checker.enrich_advisories(&mut check).await.unwrap();
-    let time = check
-        .results
-        .iter()
-        .find(|r| r.item.name == "time")
-        .unwrap();
+    assert_eq!(time.status, DependencyStatus::UpToDate);
+    assert!(time.current_vulnerabilities.is_empty());
     assert_eq!(time.advisories.len(), 1);
-    assert_eq!(time.max_cvss(), Some(6.2));
-    assert_eq!(time.max_severity(), Some(Severity::Medium));
-    assert!(time.advisory("RUSTSEC-2020-0071").is_some());
-}
-
-#[tokio::test]
-async fn fetch_advisories_returns_records_for_one_package() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/query"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(DETAIL_RUSTSEC))
-        .expect(1)
-        .mount(&server)
-        .await;
-
-    let checker = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .build()
-        .unwrap();
-
-    let advisories = checker
-        .fetch_advisories(Ecosystem::Rust, "time", "0.2.7")
-        .await
-        .unwrap();
-    assert_eq!(advisories.len(), 1);
-    assert_eq!(advisories[0].id, "RUSTSEC-2020-0071");
-    assert_eq!(advisories[0].severity.score, Some(6.2));
-
-    // The second call is served from the checker's shared detail cache.
-    let again = checker
-        .fetch_advisories(Ecosystem::Rust, "time", "0.2.7")
-        .await
-        .unwrap();
-    assert_eq!(again, advisories);
 }
 
 /// PyPI's single JSON endpoint serves both the version list and the metadata, so
@@ -1155,15 +903,6 @@ const MIXED_CASE_PACKAGE_RESOLVED: &str = r#"{
   "version" : 2
 }"#;
 
-/// The detail record for one advisory ID, as `/v1/query` returns it.
-fn swift_detail(ids: &[&str]) -> String {
-    let vulns: Vec<String> = ids
-        .iter()
-        .map(|id| format!(r#"{{"id":"{id}","summary":"advisory {id}"}}"#))
-        .collect();
-    format!(r#"{{"vulns":[{}]}}"#, vulns.join(","))
-}
-
 /// A Swift pin whose path is not lowercase is queried under both spellings, and the
 /// two answers are folded into one result. The spellings overlap here on purpose —
 /// `GHSA-bbbb` comes back under both — so the union has to deduplicate as it
@@ -1175,37 +914,33 @@ async fn a_mixed_case_swift_pin_unions_both_spellings_without_duplicates() {
     const LOWERCASE: &str = "github.com/weichsel/zipfoundation";
 
     let server = MockServer::start().await;
-    // Slot 0 is the spelling as written, slot 1 the lowercase variant.
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"{"results":[
-                {"vulns":[{"id":"GHSA-aaaa-aaaa-aaaa"},{"id":"GHSA-bbbb-bbbb-bbbb"}]},
-                {"vulns":[{"id":"GHSA-bbbb-bbbb-bbbb"},{"id":"GHSA-cccc-cccc-cccc"}]}
-            ]}"#,
-        ))
-        .expect(1)
-        .mount(&server)
-        .await;
-    for (name, ids) in [
-        (AS_WRITTEN, ["GHSA-aaaa-aaaa-aaaa", "GHSA-bbbb-bbbb-bbbb"]),
-        (LOWERCASE, ["GHSA-bbbb-bbbb-bbbb", "GHSA-cccc-cccc-cccc"]),
-    ] {
-        Mock::given(method("POST"))
-            .and(path("/v1/query"))
-            .and(body_string_contains(format!("\"name\":\"{name}\"")))
-            .respond_with(ResponseTemplate::new(200).set_body_string(swift_detail(&ids)))
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
+    let both = |id: &str, names: &[&str]| {
+        let mut advisory = support::ranged(id, "SwiftURL", names[0], "99.0.0", &["0.9.0"]);
+        if let Some(second) = names.get(1) {
+            let mut entry = advisory.record["affected"][0].clone();
+            entry["package"]["name"] = (*second).into();
+            advisory.record["affected"]
+                .as_array_mut()
+                .unwrap()
+                .push(entry);
+        }
+        advisory
+    };
+    support::mount(
+        &server,
+        &[
+            both("GHSA-aaaa-aaaa-aaaa", &[AS_WRITTEN]),
+            both("GHSA-bbbb-bbbb-bbbb", &[AS_WRITTEN, LOWERCASE]),
+            both("GHSA-cccc-cccc-cccc", &[LOWERCASE]),
+        ],
+    )
+    .await;
 
     let checker = Checker::builder()
         .http_client(build_client().unwrap())
         .rust_registry("http://127.0.0.1:1".to_string(), None)
         .registryless(Ecosystem::Swift)
         .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .advisory_details(true)
         .disk_cache(false)
         .build()
         .unwrap();
@@ -1218,17 +953,6 @@ async fn a_mixed_case_swift_pin_unions_both_spellings_without_duplicates() {
         )
         .await
         .unwrap();
-
-    // Both spellings went out in the one batch, as written first.
-    let requests = server.received_requests().await.unwrap();
-    let batch = requests
-        .iter()
-        .find(|request| request.url.path() == "/v1/querybatch")
-        .expect("one batch request");
-    let body = String::from_utf8_lossy(&batch.body);
-    let written_at = body.find(AS_WRITTEN).expect("the spelling as written");
-    let lower_at = body.find(LOWERCASE).expect("the lowercase spelling");
-    assert!(written_at < lower_at, "{body}");
 
     assert_eq!(check.results.len(), 1, "two queries, one result");
     let pin = &check.results[0];

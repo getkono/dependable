@@ -1,5 +1,7 @@
 //! A package nobody declared is still installed, so it is still scanned.
 
+mod support;
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -7,33 +9,14 @@ use dependable_fetch::core::GapKind;
 use dependable_fetch::{
     Checker, DependencyKind, Ecosystem, ManifestCheck, NpmFetcher, build_client,
 };
-use wiremock::matchers::{method, path};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+use wiremock::MockServer;
 
 /// An advisory source that knows one thing: `deep` 1.0.0 is vulnerable.
 async fn server() -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(|request: &Request| {
-            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-            let answers: Vec<&str> = body["queries"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|q| {
-                    if q["package"]["name"] == "deep" && q["version"] == "1.0.0" {
-                        r#"{"vulns":[{"id":"GHSA-deep"}]}"#
-                    } else {
-                        "{}"
-                    }
-                })
-                .collect();
-            ResponseTemplate::new(200)
-                .set_body_string(format!("{{\"results\":[{}]}}", answers.join(",")))
-        })
-        .mount(&server)
-        .await;
+    let deep = |id, ecosystem| support::ranged(id, ecosystem, "deep", "1.0.1", &["1.0.0"]);
+    let known = [deep("GHSA-deep", "crates.io"), deep("GHSA-npm-deep", "npm")];
+    support::mount(&server, &known).await;
     server
 }
 

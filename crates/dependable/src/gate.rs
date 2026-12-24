@@ -122,6 +122,38 @@ pub struct Verdict {
     pub accepted: Vec<Accepted>,
     /// Exceptions that did not apply, in words: stale, or expired.
     pub notes: Vec<String>,
+    /// The advisory data the run relied on. `None` when scanning was off.
+    pub advisory_data: Option<AdvisoryData>,
+}
+
+/// Which advisory data a run used: the same hash means the same data.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdvisoryData {
+    pub sha256: String,
+    /// RFC 3339, UTC.
+    pub fetched_at: String,
+    /// Whether it came from `--snapshot`.
+    pub replayed: bool,
+}
+
+impl AdvisoryData {
+    /// Describe `snapshot`, or `None` when nothing was looked up.
+    #[must_use]
+    pub fn of(snapshot: &dependable_fetch::Snapshot, replayed: bool) -> Option<Self> {
+        if snapshot.package_count() == 0 {
+            return None;
+        }
+        let fetched_at = i64::try_from(snapshot.fetched_at)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())?
+            .format(&time::format_description::well_known::Rfc3339)
+            .ok()?;
+        Some(Self {
+            sha256: snapshot.sha256(),
+            fetched_at,
+            replayed,
+        })
+    }
 }
 
 impl Verdict {
@@ -197,6 +229,7 @@ impl Verdict {
             coverage,
             accepted,
             notes,
+            advisory_data: None,
         }
     }
 
@@ -228,7 +261,7 @@ impl Verdict {
                 let clean = matches!(
                     result.status,
                     DependencyStatus::UpToDate | DependencyStatus::Local | DependencyStatus::Git
-                );
+                ) && result.advisories.is_empty();
                 match fail_on {
                     FailOn::None => false,
                     FailOn::Vulnerable => self.is_vulnerable(result),

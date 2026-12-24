@@ -19,7 +19,7 @@ use dependable_fetch::{
     CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
     Item, JsrFetcher, LockfileKind, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher,
     PackageSource, PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher,
-    ScopedRegistry, TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client,
+    ScopedRegistry, Snapshot, TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client,
     build_workspace_graph, workspace_root_of, workspace_source,
 };
 use dependable_tui::TuiOptions;
@@ -33,7 +33,7 @@ use crate::config::{Config, load_config};
 #[cfg(feature = "report")]
 use crate::config::{PolicySource, load_policy};
 use crate::fix;
-use crate::gate::{Base, Exceptions, Verdict};
+use crate::gate::{AdvisoryData, Base, Exceptions, Verdict};
 use crate::output::list::ProjectReport;
 use crate::output::{self, ManifestReport, printable};
 
@@ -51,6 +51,8 @@ struct Settings {
     unstable: UnstableFilter,
     registry: String,
     osv_url: String,
+    /// Advisories come from this file instead of OSV.
+    snapshot: Option<PathBuf>,
 }
 
 /// Read a `DEPENDABLE_*` switch by its **value**, not merely by its presence.
@@ -138,6 +140,7 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
             .map_or_else(|| cfg.global.unstable.into(), Into::into),
         registry: cfg.rust.registry.clone(),
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: args.snapshot.clone(),
     })
 }
 
@@ -184,10 +187,6 @@ impl Engine {
             .http_client(client.clone())
             .rust_registry(settings.registry.clone(), None)
             .vulnerabilities(settings.check_vuln)
-            // Enrichment rides on the vulnerability scan: it costs one extra OSV
-            // lookup per distinct vulnerable package version (a clean run pays
-            // nothing) and is what gives the CVSS policy gate a score to compare.
-            .advisory_details(settings.check_vuln)
             // License collection costs one metadata request per dependency, so
             // it rides on a `[policy] allowed_licenses` that will consume it.
             .licenses(settings.licenses)
@@ -196,6 +195,13 @@ impl Engine {
             .read_lockfiles(settings.check_lockfile)
             .unstable(settings.unstable)
             .disk_cache(settings.cache);
+        if let Some(path) = &settings.snapshot {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let snapshot = Snapshot::from_json(&text)
+                .with_context(|| format!("reading {}", path.display()))?;
+            builder = builder.advisory_snapshot(snapshot);
+        }
         // Wire alternate Cargo registries (private index + auth token) resolved
         // from `$CARGO_HOME`, so a `registry = "..."` dependency is fetched from
         // and authenticated against its own index. Registries without an index URL
@@ -702,6 +708,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     }
     let mut coverage = coverage.map_paths(|path| base.label(path));
     let mut reports = Vec::new();
+    let mut used = None;
     let nothing = found.manifests.is_empty() && found.lockfiles.is_empty();
     if nothing {
         report_no_manifests(&ecosystems);
@@ -710,8 +717,18 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         let checked = engine.check_all(&found, &base).await;
         coverage.merge(checked.coverage);
         reports = checked.reports;
+        used = engine.checker.advisory_snapshot();
     }
-    let verdict = Verdict::new(&reports, coverage, &exceptions);
+    let mut verdict = Verdict::new(&reports, coverage, &exceptions);
+    if let Some(used) = &used {
+        verdict.advisory_data = AdvisoryData::of(used, args.snapshot.is_some());
+        if let Some(path) = &args.save_snapshot {
+            std::fs::write(path, used.to_json()?)
+                .with_context(|| format!("writing {}", path.display()))?;
+        }
+    } else if args.save_snapshot.is_some() {
+        eprintln!("warning: nothing was looked up, so no snapshot was saved");
+    }
 
     // An empty selection still owes a machine-readable format a document. A person
     // wants the line `report_no_manifests` just printed instead.
@@ -1286,6 +1303,7 @@ fn tui_settings(cfg: &Config) -> Settings {
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: None,
     }
 }
 
@@ -1344,6 +1362,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: None,
     };
     let ecosystems = requested_ecosystems(&args.ecosystem);
     let Selection {
@@ -1560,6 +1579,7 @@ fn resolve_report_settings(
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: None,
     })
 }
 

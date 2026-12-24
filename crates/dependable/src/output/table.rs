@@ -1,10 +1,12 @@
 //! Colored, TTY-aware table output (the default).
 
+use dependable_fetch::osv::AdvisoryCategory;
 use dependable_fetch::{CheckResult, DependencyStatus, Item};
 use owo_colors::{OwoColorize, Stream, Style};
 
 use super::{
-    ManifestReport, Summary, current_display, kind_annotation, latest_display, printable, via_note,
+    ManifestReport, Summary, current_display, kind_annotation, latest_display, notices, printable,
+    via_note,
 };
 use crate::gate::Verdict;
 
@@ -55,6 +57,18 @@ fn coverage_line(verdict: &Verdict) -> String {
     let acknowledged = coverage.acknowledged().len();
     if acknowledged > 0 {
         line.push_str(&format!("; {acknowledged} acknowledged as unverified"));
+    }
+    if let Some(data) = &verdict.advisory_data {
+        line.push_str(&format!(
+            "\nAdvisory data {} {}, sha256 {}",
+            if data.replayed {
+                "replayed from a snapshot of"
+            } else {
+                "fetched"
+            },
+            data.fetched_at,
+            data.sha256
+        ));
     }
     line
 }
@@ -159,21 +173,52 @@ fn width(lengths: impl Iterator<Item = usize>, header: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// How many advisory IDs a row lists before it counts the rest.
+const LISTED: usize = 4;
+
+/// `MALICIOUS package`, or how many vulnerabilities, and the IDs to look up.
+fn vulnerable_text(result: &CheckResult) -> String {
+    let ids = &result.current_vulnerabilities;
+    let malicious = result
+        .advisories
+        .iter()
+        .any(|advisory| advisory.category == AdvisoryCategory::Malicious);
+    let what = if malicious {
+        "MALICIOUS package".to_owned()
+    } else {
+        counted(ids.len(), "vulnerability", "vulnerabilities")
+    };
+    if ids.is_empty() {
+        return what;
+    }
+    let shown: Vec<String> = ids.iter().take(LISTED).map(|id| printable(id)).collect();
+    let more = match ids.len().saturating_sub(LISTED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{what}: {}{more}", shown.join(", "))
+}
+
 /// The status text, colored when stdout supports it.
 fn status_cell(result: &CheckResult) -> String {
     let text = match &result.status {
-        DependencyStatus::Vulnerable => {
-            let n = result.current_vulnerabilities.len();
-            format!("{n} vulnerabilit{}", if n == 1 { "y" } else { "ies" })
-        }
+        DependencyStatus::Vulnerable => vulnerable_text(result),
         DependencyStatus::Error(msg) => format!("error: {}", printable(msg)),
+        // The advisory below says it.
+        DependencyStatus::Notice => String::new(),
         other => other.label().to_string(),
+    };
+    let notes = notices(result).join(", ");
+    let text = match (text.is_empty(), notes.is_empty()) {
+        (true, _) => notes,
+        (false, true) => text,
+        (false, false) => format!("{text}, {notes}"),
     };
     let style = match &result.status {
         DependencyStatus::UpToDate => Style::new().green(),
-        DependencyStatus::PatchAvailable | DependencyStatus::UpdateAvailable => {
-            Style::new().yellow()
-        }
+        DependencyStatus::PatchAvailable
+        | DependencyStatus::UpdateAvailable
+        | DependencyStatus::Notice => Style::new().yellow(),
         DependencyStatus::Outdated | DependencyStatus::Error(_) => Style::new().red(),
         DependencyStatus::Vulnerable => Style::new().red().bold(),
         DependencyStatus::Local | DependencyStatus::Git => Style::new().dimmed(),
@@ -212,6 +257,9 @@ fn print_totals(summary: &Summary) {
     }
     if summary.vulnerable > 0 {
         parts.push(format!("{} vulnerable", summary.vulnerable));
+    }
+    if summary.notices > 0 {
+        parts.push(counted(summary.notices, "notice", "notices"));
     }
     if summary.error > 0 {
         parts.push(format!("{} error", summary.error));

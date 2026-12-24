@@ -36,11 +36,9 @@ pub struct CheckResult {
     pub current_vulnerabilities: Vec<String>,
     /// All vulnerabilities by version, for "upgrading fixes N issues" reporting.
     pub all_vulnerabilities: HashMap<String, Vec<String>>,
-    /// Enriched advisory records for [`Self::current_vulnerabilities`].
-    ///
-    /// Empty unless advisory enrichment was requested — a plain check leaves it
-    /// so. `current_vulnerabilities` stays the authoritative ID list; this is its
-    /// enrichment, and an ID with no matching record here simply was not enriched.
+    /// Every advisory that applies to the version in use: the ones named in
+    /// [`Self::current_vulnerabilities`], and notices such as "unmaintained" that do
+    /// not make it vulnerable.
     pub advisories: Vec<Advisory>,
     /// The license expression the registry declared, verbatim.
     ///
@@ -203,6 +201,10 @@ pub enum DependencyStatus {
     Outdated,
     /// A known advisory affects the version in use.
     Vulnerable,
+    /// Not vulnerable, and there is something to know about it, such as that nobody
+    /// maintains it: see [`CheckResult::advisories`]. Only a package read from a
+    /// lockfile has this status, since nothing asks whether those are current.
+    Notice,
     /// The registry was asked and the request failed; the text is what it said.
     Error(String),
     /// There is no registry behind this dependency: a `path` entry, a Maven
@@ -259,6 +261,7 @@ impl DependencyStatus {
             DependencyStatus::UpdateAvailable => "update available",
             DependencyStatus::Outdated => "outdated",
             DependencyStatus::Vulnerable => "vulnerable",
+            DependencyStatus::Notice => "notice",
             DependencyStatus::Error(_) => "error",
             DependencyStatus::Undetermined => "undetermined",
             DependencyStatus::Local => "local",
@@ -293,6 +296,7 @@ impl DependencyStatus {
             DependencyStatus::UpdateAvailable => "UPDATE",
             DependencyStatus::Outdated => "OUTDATED",
             DependencyStatus::Vulnerable => "VULN",
+            DependencyStatus::Notice => "NOTICE",
             DependencyStatus::Error(_) => "ERROR",
             DependencyStatus::Undetermined => "UNDETERMINED",
             DependencyStatus::Local => "LOCAL",
@@ -610,6 +614,43 @@ impl AdvisoryReference {
     }
 }
 
+/// What kind of problem an advisory reports.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[non_exhaustive]
+pub enum AdvisoryCategory {
+    /// Something worth knowing that is not a defect.
+    Notice,
+    /// Nobody maintains the package, so a defect found later will not be fixed.
+    Unmaintained,
+    /// A security vulnerability.
+    #[default]
+    Vulnerability,
+    /// Safe Rust code can cause undefined behaviour through it.
+    Unsound,
+    /// The package itself is an attack.
+    Malicious,
+}
+
+impl AdvisoryCategory {
+    /// A stable lowercase token for machine-readable output.
+    #[must_use]
+    pub fn token(self) -> &'static str {
+        match self {
+            AdvisoryCategory::Notice => "notice",
+            AdvisoryCategory::Unmaintained => "unmaintained",
+            AdvisoryCategory::Vulnerability => "vulnerability",
+            AdvisoryCategory::Unsound => "unsound",
+            AdvisoryCategory::Malicious => "malicious",
+        }
+    }
+
+    /// Whether the version in use is itself unsafe, as opposed to worth a look.
+    #[must_use]
+    pub fn is_vulnerable(self) -> bool {
+        self >= AdvisoryCategory::Vulnerability
+    }
+}
+
 /// A full advisory record for one vulnerability affecting one package version.
 ///
 /// This is the enriched form of an ID in [`CheckResult::current_vulnerabilities`]:
@@ -626,6 +667,8 @@ pub struct Advisory {
     pub id: String,
     /// Other IDs naming the same vulnerability (CVE, GHSA, …).
     pub aliases: Vec<String>,
+    /// What kind of problem this is.
+    pub category: AdvisoryCategory,
     /// One-line summary.
     pub summary: Option<String>,
     /// Long-form description, as published (Markdown).
@@ -656,6 +699,7 @@ impl Advisory {
         Self {
             id: id.into(),
             aliases: Vec::new(),
+            category: AdvisoryCategory::default(),
             summary: None,
             details: None,
             severity: AdvisorySeverity::unrated(),

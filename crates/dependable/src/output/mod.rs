@@ -77,6 +77,9 @@ pub struct Summary {
     /// an unresolved inheritance, an untranslatable constraint, or a reference to
     /// something never declared.
     pub undetermined: usize,
+    /// Results carrying an advisory that is not a vulnerability, such as "unmaintained".
+    /// They are counted under their own status too.
+    pub notices: usize,
     /// How many of the [`manifests`](Self::manifests) had their dependency list go
     /// unread — [`ManifestReport::dependencies_unread`].
     ///
@@ -100,6 +103,7 @@ impl Summary {
                     unique.insert((report.ecosystem, result.item.name.as_str()));
                 }
                 s.total += 1;
+                s.notices += usize::from(!notices(result).is_empty());
                 match result.status {
                     DependencyStatus::UpToDate => s.up_to_date += 1,
                     DependencyStatus::PatchAvailable => s.patch_available += 1,
@@ -122,6 +126,23 @@ impl Summary {
         s.unique_packages = unique.len();
         s
     }
+}
+
+/// What an advisory says that is not a vulnerability: `unmaintained (RUSTSEC-…)`.
+#[must_use]
+pub fn notices(result: &CheckResult) -> Vec<String> {
+    result
+        .advisories
+        .iter()
+        .filter(|advisory| !advisory.category.is_vulnerable())
+        .map(|advisory| {
+            format!(
+                "{} ({})",
+                advisory.category.token(),
+                printable(&advisory.id)
+            )
+        })
+        .collect()
 }
 
 /// Render `reports` in the requested `format`.

@@ -119,7 +119,9 @@ fn level_of(status: &DependencyStatus) -> Option<Level> {
         // fetch failed, one because the declared version could not be read. A plain
         // `Error` got a notice and `Undetermined` got nothing at all, so the status made
         // honest elsewhere was the one status a pull request never heard about.
-        DependencyStatus::Error(_) | DependencyStatus::Undetermined => Some(Level::Notice),
+        DependencyStatus::Error(_) | DependencyStatus::Undetermined | DependencyStatus::Notice => {
+            Some(Level::Notice)
+        }
         _ => None,
     }
 }
@@ -410,6 +412,11 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
         ),
         Level::Notice => match &result.status {
             DependencyStatus::Error(why) => format!("{name} could not be checked: {why}"),
+            DependencyStatus::Notice => format!(
+                "{name} {current}: {}{}",
+                super::notices(result).join(", "),
+                via_note(result)
+            ),
             // The version was read (a Swift pin's comes from `Package.resolved`), so
             // "could not be read" would be false: what is missing is a registry.
             DependencyStatus::Undetermined if finding.is_registryless() => format!(

@@ -14,18 +14,6 @@ use moka::future::Cache;
 use crate::registries::PackageMetadata;
 use serde::{Deserialize, Serialize};
 
-/// Caches OSV results, keyed by `(ecosystem, name, version)` → vulnerability IDs.
-pub type OsvCache = Cache<(String, String, String), Vec<String>>;
-
-/// A fresh OSV cache with a 10-minute TTL.
-#[must_use]
-pub fn osv_cache() -> OsvCache {
-    Cache::builder()
-        .time_to_live(Duration::from_secs(600))
-        .max_capacity(10_000)
-        .build()
-}
-
 /// Caches available versions, keyed by `(ecosystem, name)` → versions.
 pub type VersionsCache = Cache<(String, String), Vec<String>>;
 
@@ -230,7 +218,7 @@ fn home_dir() -> Option<PathBuf> {
 }
 
 /// Wall-clock Unix seconds, saturating to 0 before the epoch (never panics).
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

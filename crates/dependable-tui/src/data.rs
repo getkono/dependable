@@ -178,7 +178,21 @@ async fn lookup(
     }
 
     match checker.scan_package(ecosystem, name, version).await {
-        Ok(ids) => facts.vulnerabilities = ids,
+        Ok(Some(answer)) => {
+            facts.vulnerabilities = answer
+                .advisories
+                .into_iter()
+                .map(|advisory| advisory.id)
+                .collect();
+            facts.warnings.extend(
+                answer
+                    .problem
+                    .map(|(_, why)| format!("not verified: {why}")),
+            );
+        }
+        Ok(None) => facts
+            .warnings
+            .push("vulnerability scanning is switched off".to_owned()),
         Err(error) => facts
             .warnings
             .push(format!("vulnerability scan unavailable: {error}")),

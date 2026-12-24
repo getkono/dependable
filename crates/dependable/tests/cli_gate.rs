@@ -94,6 +94,8 @@ fn registry(routes: Vec<(String, Response)>) -> String {
                 let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
                 let (code, content_type, body) = if path == OSV_BATCH_PATH {
                     advisory_batch(&String::from_utf8_lossy(&sent))
+                } else if let Some(id) = path.strip_prefix("/v1/vulns/") {
+                    advisory_record(id)
                 } else {
                     routes
                         .iter()
@@ -123,7 +125,22 @@ fn registry(routes: Vec<(String, Response)>) -> String {
 /// Where the fixture serves OSV's `querybatch`.
 const OSV_BATCH_PATH: &str = "/v1/querybatch";
 
-/// A `querybatch` answer in which only the package named `deep` is affected.
+/// The record behind each ID [`advisory_batch`] answers with.
+fn advisory_record(id: &str) -> Response {
+    let (name, extra) = match id {
+        "GHSA-deep" => ("deep", ""),
+        "RUSTSEC-stale" => (
+            "stale",
+            r#","database_specific":{"informational":"unmaintained"}"#,
+        ),
+        _ => return status(404),
+    };
+    json(format!(
+        r#"{{"id":"{id}","modified":"2024-01-01T00:00:00Z","affected":[{{"package":{{"name":"{name}","ecosystem":"npm"}},"versions":["1.0.0"]{extra}}}]}}"#
+    ))
+}
+
+/// A `querybatch` answer in which only the packages named `deep` and `stale` are affected.
 ///
 /// The scan has to actually *run* here: `--fail-on vulnerable` is unenforceable with
 /// scanning off. `querybatch` promises exactly one result per query, and the client
@@ -135,7 +152,10 @@ fn advisory_batch(request: &str) -> Response {
         .expect("a list of queries")
         .iter()
         .map(|query| match query["package"]["name"].as_str() {
-            Some("deep") => r#"{"vulns":[{"id":"GHSA-deep"}]}"#,
+            Some("deep") => r#"{"vulns":[{"id":"GHSA-deep","modified":"2024-01-01T00:00:00Z"}]}"#,
+            Some("stale") => {
+                r#"{"vulns":[{"id":"RUSTSEC-stale","modified":"2024-01-01T00:00:00Z"}]}"#
+            }
             _ => "{}",
         })
         .collect();
@@ -962,4 +982,65 @@ fn an_accepted_advisory_is_printed_and_stops_failing_until_it_expires() {
     let (_, stderr, code) = accept("2020-01-01");
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("expired on 2020-01-01"), "{stderr}");
+}
+
+/// Nobody maintaining a package is worth printing, and is not a vulnerability.
+#[test]
+fn an_unmaintained_package_is_printed_and_does_not_fail() {
+    let (_tmp, dir, config) = nested_project("gate_notice");
+    let lock = NESTED_LOCK.replace("deep", "stale");
+    fs::write(dir.join("package-lock.json"), lock).unwrap();
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("unmaintained (RUSTSEC-stale)"), "{stdout}");
+    let (stdout, _, code) = outcome(&check(&dir, &config, &["--fail-on", "any"]));
+    assert_eq!(code, 1, "{stdout}");
+}
+
+#[test]
+fn a_saved_snapshot_replays_without_the_advisory_source() {
+    let (_tmp, dir, config) = nested_project("gate_snapshot");
+    let saved = dir.join("advisories.json");
+    let saved = saved.to_str().unwrap();
+    let run = |args: &[&str]| {
+        let (stdout, stderr, code) = outcome(&check(
+            &dir,
+            &config,
+            &[&["--format", "json"], args].concat(),
+        ));
+        let document: serde_json::Value =
+            serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("{e}: {stdout}{stderr}"));
+        (document, code)
+    };
+    let (live, code) = run(&["--save-snapshot", saved]);
+    assert_eq!(code, 1);
+    assert_eq!(live["advisory_data"]["replayed"], false);
+
+    // Nothing answers here any more.
+    let working = fs::read_to_string(&config).unwrap();
+    let broken = working.replace(OSV_BATCH_PATH, "/gone");
+    fs::write(&config, &broken).unwrap();
+    let (replayed, code) = run(&["--snapshot", saved]);
+    assert_eq!(code, 1);
+    assert_eq!(replayed["results"], live["results"]);
+    assert_eq!(replayed["coverage"], live["coverage"]);
+    assert_eq!(
+        replayed["advisory_data"]["sha256"],
+        live["advisory_data"]["sha256"]
+    );
+
+    // A package added since is not covered, and is not clean.
+    let lock = NESTED_LOCK.replace("deep", "added");
+    fs::write(dir.join("package-lock.json"), lock).unwrap();
+    let (document, code) = run(&["--snapshot", saved]);
+    assert_eq!(code, 2);
+    assert_eq!(
+        document["coverage"]["unverified"][0]["reason"],
+        "not-in-snapshot"
+    );
+
+    fs::write(saved, "{}").unwrap();
+    let (_, stderr, code) = outcome(&check(&dir, &config, &["--snapshot", saved]));
+    assert_eq!(code, 2);
+    assert!(stderr.contains("snapshot"), "{stderr}");
 }
