@@ -9,6 +9,8 @@
 //! Paths are plain strings here because this crate performs no IO: a path is a label
 //! the caller chose, compared exactly and never opened.
 
+use std::collections::BTreeSet;
+
 use crate::ecosystem::Ecosystem;
 
 /// Why something was not verified.
@@ -206,7 +208,8 @@ fn normalized(path: &str) -> &str {
 /// What a run verified, and what it did not.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Coverage {
-    verified: usize,
+    /// `(ecosystem, name, version)`, so a package reached twice counts once.
+    verified: BTreeSet<(&'static str, String, String)>,
     gaps: Vec<Gap>,
     acknowledged: Vec<(Gap, String)>,
 }
@@ -218,10 +221,11 @@ impl Coverage {
         Self::default()
     }
 
-    /// Count `packages` as identified, given an exact version, and compared with
-    /// advisory data.
-    pub fn verify(&mut self, packages: usize) {
-        self.verified += packages;
+    /// Record one package version as identified and compared with advisory data. The
+    /// same one recorded twice counts once.
+    pub fn verify(&mut self, ecosystem: Ecosystem, name: &str, version: &str) {
+        self.verified
+            .insert((ecosystem.osv_name(), name.to_owned(), version.to_owned()));
     }
 
     /// Record something that was not verified. An identical gap is recorded once.
@@ -231,9 +235,14 @@ impl Coverage {
         }
     }
 
+    /// Drop every gap `keep` says no to: one that another gap already reports.
+    pub fn retain_gaps(&mut self, keep: impl FnMut(&Gap) -> bool) {
+        self.gaps.retain(keep);
+    }
+
     /// Fold another ledger into this one.
     pub fn merge(&mut self, other: Self) {
-        self.verified += other.verified;
+        self.verified.extend(other.verified);
         for gap in other.gaps {
             self.record(gap);
         }
@@ -279,10 +288,10 @@ impl Coverage {
         self
     }
 
-    /// How many packages were verified.
+    /// How many distinct package versions were verified.
     #[must_use]
     pub fn verified(&self) -> usize {
-        self.verified
+        self.verified.len()
     }
 
     /// The gaps nobody acknowledged, in the order they were found.
@@ -319,11 +328,11 @@ mod tests {
     #[test]
     fn a_gap_makes_the_run_incomplete_however_much_was_verified() {
         let mut coverage = Coverage::new();
-        coverage.verify(500);
+        coverage.verify(Ecosystem::Npm, "a", "1.0.0");
         assert!(coverage.is_complete());
         coverage.record(unsupported("yarn.lock"));
         assert!(!coverage.is_complete());
-        assert_eq!(coverage.verified(), 500);
+        assert_eq!(coverage.verified(), 1);
     }
 
     #[test]
@@ -381,16 +390,17 @@ mod tests {
     }
 
     #[test]
-    fn merging_adds_counts_and_keeps_every_distinct_gap_once() {
+    fn merging_counts_each_package_once_and_keeps_every_distinct_gap_once() {
         let mut a = Coverage::new();
-        a.verify(2);
+        a.verify(Ecosystem::Npm, "a", "1.0.0");
         a.record(unsupported("yarn.lock"));
         let mut b = Coverage::new();
-        b.verify(3);
+        b.verify(Ecosystem::Npm, "a", "1.0.0");
+        b.verify(Ecosystem::Npm, "a", "2.0.0");
         b.record(unsupported("yarn.lock"));
         b.record(unsupported("web/yarn.lock"));
         a.merge(b);
-        assert_eq!(a.verified(), 5);
+        assert_eq!(a.verified(), 2);
         assert_eq!(a.gaps().len(), 2);
     }
 }

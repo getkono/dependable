@@ -1,187 +1,304 @@
-//! Parser for Bun's text lockfile (`bun.lock`), collapsed to `name → versions`.
+//! Parser for Bun's text lockfile, `bun.lock`.
 //!
-//! `bun.lock` is JSONC, so it may carry comments and trailing commas; the shared
-//! [`scan_strings`] scanner already tolerates both.
-//!
-//! Its `packages` map is nothing like npm's. Where `package-lock.json` gives
-//! each entry an object with a `version` field, Bun gives an **array** whose
-//! first element is a `name@version` descriptor:
-//!
-//! ```jsonc
-//! "packages": {
-//!   "react": ["react@19.0.0", "", { "dependencies": { … } }, "sha512-…"],
-//!   "@acme/lib": ["@acme/lib@workspace:packages/lib"],
-//! }
-//! ```
-//!
-//! There is no `version` key to read and no `node_modules/` prefix to strip,
-//! which is why the npm parser cannot be pointed at this file: it would find
-//! nothing and report success, leaving every dependency unlocked with no
-//! indication that a lockfile had been read at all.
+//! Bun keys its `packages` map the way npm keys install paths, without the
+//! `node_modules/` segments: a package at the top level is keyed by its bare name, and
+//! one installed under another is keyed `parent/name`. Projects live in a separate
+//! `workspaces` object, keyed by directory.
 
 use std::collections::HashMap;
 
-use crate::error::ParseError;
-use crate::lockfiles::cargo_lock::LockfileData;
-use crate::parsers::json_scan::scan_strings;
+use serde_json::Value;
 
-/// Parse `bun.lock` into a `name → versions` map.
+use crate::error::ParseError;
+use crate::lockfiles::json::{NPM_SOURCE, entries, object, strip_jsonc, tarball_source, text};
+use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile};
+
+/// The tables whose union forms the graph's edges.
+const DEP_TABLES: &[&str] = &[
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+];
+
+/// The newest `lockfileVersion` this reads.
+const NEWEST: i64 = 1;
+
+/// Parse `bun.lock`.
 ///
 /// # Errors
-/// Never fails: a lockfile that does not parse yields no versions, which callers
-/// treat as "no locked versions" rather than an error that hides the project.
-pub fn parse_bun_lock(content: &str) -> Result<LockfileData, ParseError> {
-    let mut versions: HashMap<String, Vec<String>> = HashMap::new();
-
-    for entry in scan_strings(content) {
-        // Only element 0 of each `packages` entry is the descriptor; the rest is
-        // the registry, the dependency tables, and the integrity hash.
-        let [section, _key, index] = entry.path.as_slice() else {
-            continue;
-        };
-        if section != "packages" || index != "0" {
+/// When it is not JSON (comments and trailing commas aside), or is a newer format.
+pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
+    let root = object(&strip_jsonc(content), "bun.lock")?;
+    match root.get("lockfileVersion").map(Value::as_i64) {
+        None | Some(Some(0..=NEWEST)) => {}
+        _ => {
+            return Err(ParseError::Structural(format!(
+                "bun.lock lockfileVersion {} is not one this tool reads",
+                root["lockfileVersion"]
+            )));
+        }
+    }
+    let root = Value::Object(root);
+    let projects: Vec<(&String, &Value)> = entries(&root, "workspaces").collect();
+    // Installed packages, minus the links to projects.
+    let mut keys: HashMap<&str, usize> = HashMap::new();
+    let mut packages: Vec<LockedPackage> = projects
+        .iter()
+        .map(|(dir, project)| {
+            LockedPackage::new(
+                text(project, "name")
+                    .unwrap_or_else(|| dir.rsplit('/').next().unwrap_or_default())
+                    .to_owned(),
+                text(project, "version").map(str::to_owned),
+                None,
+                Vec::new(),
+            )
+        })
+        .collect();
+    let mut wants: Vec<(&str, Vec<&String>)> = projects
+        .iter()
+        .enumerate()
+        .map(|(i, (dir, project))| {
+            // A project's own copies nest under its package name, not its directory.
+            let scope = if dir.is_empty() {
+                ""
+            } else {
+                text(projects[i].1, "name").unwrap_or_default()
+            };
+            (scope, wanted(project))
+        })
+        .collect();
+    for (key, entry) in entries(&root, "packages") {
+        let descriptor = entry.get(0).and_then(Value::as_str).ok_or_else(|| {
+            ParseError::Structural(format!("bun.lock: `{key}` does not say what it is"))
+        })?;
+        let (name, location) = split_descriptor(descriptor).ok_or_else(|| {
+            ParseError::Structural(format!("bun.lock: `{descriptor}` is not name@version"))
+        })?;
+        if let Some(dir) = location.strip_prefix("workspace:")
+            && let Some(project) = projects.iter().position(|(own, _)| own.as_str() == dir)
+        {
+            keys.insert(key, project);
             continue;
         }
-        let Some((name, version)) = split_descriptor(&entry.value) else {
-            continue;
+        let (version, source) = if location.contains(':') || location.contains('/') {
+            (None, Some(tarball_source(location)))
+        } else {
+            let source = match entry.get(1).and_then(Value::as_str) {
+                None | Some("") => NPM_SOURCE.to_owned(),
+                Some(registry) => tarball_source(registry),
+            };
+            (Some(location.to_owned()), Some(source))
         };
-        versions
-            .entry(name.to_owned())
-            .or_default()
-            .push(version.to_owned());
+        keys.insert(key, packages.len());
+        packages.push(LockedPackage::new(
+            name.to_owned(),
+            version,
+            source,
+            Vec::new(),
+        ));
+        let info = entry
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|part| part.is_object())
+            .unwrap_or(&Value::Null);
+        wants.push((key, wanted(info)));
     }
-
-    Ok(LockfileData { versions })
+    let edges: Vec<Vec<usize>> = wants
+        .iter()
+        .map(|(from, deps)| {
+            deps.iter()
+                .filter_map(|d| resolve_key(from, d, &keys))
+                .collect()
+        })
+        .collect();
+    let importers = projects
+        .iter()
+        .enumerate()
+        .map(|(i, (dir, project))| Importer {
+            dir: Some((*dir).clone()),
+            name: text(project, "name").map(str::to_owned),
+            package: Some(i),
+            dependencies: wants[i]
+                .1
+                .iter()
+                .filter_map(|d| Some(((*d).clone(), resolve_key(wants[i].0, d, &keys)?)))
+                .collect(),
+        })
+        .collect();
+    Ok(ResolvedLockfile::with_edges(packages, edges, importers).describe_edges())
 }
 
-/// Split a `name@version` descriptor, tolerating scoped names and aliases.
-///
-/// Returns `None` when the version is a location rather than a released version
-/// — `workspace:packages/lib`, `file:../x`, `link:../x`, `github:owner/repo`.
-/// Those packages are real, but they have no registry version to report, and
-/// answering `workspace:packages/lib` to "what version is installed" would be
-/// worse than answering nothing.
-///
-/// An alias (`a@npm:other@1.0.0`) does resolve to a version, and it is the
-/// version installed *as* `a` — which is the name the manifest declares and the
-/// name a locked version has to be recorded against.
-pub(crate) fn split_descriptor(descriptor: &str) -> Option<(&str, &str)> {
-    // A scoped name begins with `@`, so the separator is the last `@` rather
-    // than the first: `@scope/name@1.0.0` splits after `name`.
-    let at = descriptor.rfind('@').filter(|at| *at > 0)?;
-    let (mut name, version) = (&descriptor[..at], &descriptor[at + 1..]);
-    if version.is_empty() || version.contains(':') {
-        return None;
+/// Every name `entry` asks for.
+fn wanted(entry: &Value) -> Vec<&String> {
+    DEP_TABLES
+        .iter()
+        .flat_map(|table| entries(entry, table).map(|(name, _)| name))
+        .collect()
+}
+
+/// Split `name@location` at the first `@` that is not a scope's.
+fn split_descriptor(descriptor: &str) -> Option<(&str, &str)> {
+    let at = descriptor.get(1..)?.find('@')? + 1;
+    let (name, location) = (&descriptor[..at], &descriptor[at + 1..]);
+    // `a@npm:real@1.0.0` is `real`, installed as `a`.
+    match location.strip_prefix("npm:") {
+        Some(real) => split_descriptor(real),
+        None => (!location.is_empty()).then_some((name, location)),
     }
-    // What remains of an alias is `a@npm:other`; the installed name is `a`.
-    if name.contains(':') {
-        let alias = name
-            .char_indices()
-            .find(|(i, c)| *c == '@' && *i > 0)
-            .map(|(i, _)| i)?;
-        name = &name[..alias];
+}
+
+/// Find the `packages` key a dependency resolves to, innermost scope first.
+fn resolve_key(from: &str, dep: &str, keys: &HashMap<&str, usize>) -> Option<usize> {
+    let mut scope = from;
+    while !scope.is_empty() {
+        if let Some(found) = keys.get(format!("{scope}/{dep}").as_str()) {
+            return Some(*found);
+        }
+        scope = scope.rsplit_once('/').map_or("", |(head, _)| head);
     }
-    if name.is_empty() {
-        return None;
-    }
-    Some((name, version))
+    keys.get(dep).copied()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::item::{DependencyKind, Item, PackageSource};
-    use crate::lockfiles::apply_lockfile;
 
     const LOCK: &str = r#"{
-  // Bun writes JSONC, comments and all.
   "lockfileVersion": 1,
   "workspaces": {
-    "": { "name": "app", "dependencies": { "react": "^19.0.0" } },
+    "": {
+      "name": "app",
+      "version": "1.0.0",
+      "dependencies": { "react": "^19.0.0" },
+      "devDependencies": { "typescript": "^5.0.0" },
+    },
   },
   "packages": {
-    "react": ["react@19.0.0", "", { "dependencies": { "scheduler": "^0.25.0" } }, "sha512-aaa"],
-    "scheduler": ["scheduler@0.25.0", "", {}, "sha512-bbb"],
-    "@acme/ui": ["@acme/ui@2.1.0", "", {}, "sha512-ccc"],
-    "@acme/lib": ["@acme/lib@workspace:packages/lib"],
+    "react": ["react@19.0.0", "", { "dependencies": { "scheduler": "^0.25.0" } }, "sha512-a"],
+    "scheduler": ["scheduler@0.25.0", "", {}, "sha512-b"],
+    "typescript": ["typescript@5.4.0", "", {}, "sha512-c"],
   },
 }"#;
 
-    #[test]
-    fn reads_versions_from_the_descriptor_array() {
-        let data = parse_bun_lock(LOCK).unwrap();
-        assert_eq!(data.versions["react"], ["19.0.0"]);
-        assert_eq!(data.versions["scheduler"], ["0.25.0"]);
+    /// `name@version -> [dependency names]`, for readable assertions.
+    fn flatten(resolved: &ResolvedLockfile) -> Vec<(String, Vec<String>)> {
+        resolved
+            .packages
+            .iter()
+            .map(|p| {
+                (
+                    format!("{} {}", p.name, p.version.as_deref().unwrap_or_default())
+                        .trim()
+                        .to_owned(),
+                    p.dependencies.clone(),
+                )
+            })
+            .collect()
     }
 
     #[test]
-    fn a_scoped_name_splits_at_its_last_at_sign() {
-        let data = parse_bun_lock(LOCK).unwrap();
-        assert_eq!(data.versions["@acme/ui"], ["2.1.0"]);
-    }
-
-    #[test]
-    fn a_workspace_link_reports_no_version() {
-        // `workspace:packages/lib` is a location, not a version, and reporting it
-        // as one would be worse than reporting nothing.
-        let data = parse_bun_lock(LOCK).unwrap();
-        assert!(!data.versions.contains_key("@acme/lib"));
-    }
-
-    #[test]
-    fn a_location_is_not_reported_as_a_version() {
-        for descriptor in [
-            "a@workspace:packages/a",
-            "a@file:../a",
-            "a@link:../a",
-            "a@github:owner/repo",
-        ] {
-            assert_eq!(split_descriptor(descriptor), None, "{descriptor}");
-        }
-    }
-
-    #[test]
-    fn an_alias_is_recorded_against_the_name_it_is_installed_as() {
-        // `"a": "npm:other@^1.0.0"` in the manifest declares `a`, so `a` is the
-        // name a locked version has to be found under.
-        assert_eq!(split_descriptor("a@npm:other@1.0.0"), Some(("a", "1.0.0")));
+    fn the_root_comes_from_the_workspaces_object() {
+        // Bun keeps the project itself out of `packages`, so a parser that only
+        // read `packages` would produce a forest with no root to render from.
+        let resolved = parse_bun_lock(LOCK).unwrap();
+        let root = &resolved.packages[0];
+        assert_eq!(root.name, "app");
+        assert_eq!(root.version.as_deref(), Some("1.0.0"));
+        assert_eq!(root.source, None, "the project is local");
         assert_eq!(
-            split_descriptor("@scope/a@npm:other@2.0.0"),
-            Some(("@scope/a", "2.0.0"))
+            root.dependencies,
+            ["react 19.0.0", "typescript 5.4.0"],
+            "dev dependencies are edges too"
         );
     }
 
     #[test]
-    fn a_descriptor_without_a_version_is_ignored() {
-        assert_eq!(split_descriptor("react"), None);
-        assert_eq!(split_descriptor("@scope/name"), None);
-        assert_eq!(split_descriptor(""), None);
-        assert_eq!(split_descriptor("@"), None);
+    fn the_graph_is_transitive() {
+        let resolved = parse_bun_lock(LOCK).unwrap();
+        let react = flatten(&resolved)
+            .into_iter()
+            .find(|(id, _)| id == "react 19.0.0")
+            .expect("react");
+        assert_eq!(react.1, ["scheduler 0.25.0"]);
     }
 
     #[test]
-    fn applies_locked_versions_to_declared_items() {
-        let mut items = vec![Item {
-            name: "react".to_owned(),
-            version_constraint: "^19.0.0".to_owned(),
-            source: PackageSource::Registry,
-            version_line: 1,
-            version_col_start: 0,
-            version_col_end: 0,
-            registry: None,
-            locked_version: None,
-            kind: DependencyKind::Normal,
-        }];
-        let data = parse_bun_lock(LOCK).unwrap();
-        apply_lockfile(&mut items, &data);
-        assert_eq!(items[0].locked_version.as_deref(), Some("19.0.0"));
+    fn an_installed_package_is_marked_as_external() {
+        let resolved = parse_bun_lock(LOCK).unwrap();
+        let react = resolved
+            .packages
+            .iter()
+            .find(|p| p.name == "react")
+            .expect("react");
+        assert!(
+            react
+                .source
+                .as_deref()
+                .is_some_and(|s| s.contains("registry")),
+            "an installed package came from a registry"
+        );
     }
 
     #[test]
-    fn the_npm_shape_yields_nothing_rather_than_wrong_answers() {
-        // A `package-lock.json` handed to this parser has no descriptor arrays,
-        // so it reports no versions instead of inventing them.
-        let npm = r#"{"packages":{"node_modules/react":{"version":"19.0.0"}}}"#;
-        assert!(parse_bun_lock(npm).unwrap().versions.is_empty());
+    fn a_nested_version_shadows_the_one_above_it() {
+        // Bun nests a conflicting version under its dependent, exactly so that
+        // dependent resolves to it rather than to the top-level copy.
+        const NESTED: &str = r#"{
+  "workspaces": { "": { "name": "app", "dependencies": { "a": "^1", "b": "^1" } } },
+  "packages": {
+    "a": ["a@1.0.0", "", { "dependencies": { "shared": "^2.0.0" } }, "h"],
+    "a/shared": ["shared@2.0.0", "", {}, "h"],
+    "b": ["b@1.0.0", "", { "dependencies": { "shared": "^1.0.0" } }, "h"],
+    "shared": ["shared@1.0.0", "", {}, "h"],
+  },
+}"#;
+        let resolved = parse_bun_lock(NESTED).unwrap();
+        let by = |name: &str| {
+            resolved
+                .packages
+                .iter()
+                .find(|p| p.name == name && p.version.is_some())
+                .cloned()
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert_eq!(
+            by("a").dependencies,
+            ["shared 2.0.0"],
+            "a resolves to the copy nested under it"
+        );
+        assert_eq!(
+            by("b").dependencies,
+            ["shared 1.0.0"],
+            "b falls through to the top-level copy"
+        );
+    }
+
+    #[test]
+    fn a_dependency_with_no_entry_is_dropped_rather_than_invented() {
+        const MISSING: &str = r#"{
+  "workspaces": { "": { "name": "app", "dependencies": { "ghost": "^1" } } },
+  "packages": {},
+}"#;
+        let resolved = parse_bun_lock(MISSING).unwrap();
+        assert_eq!(resolved.packages[0].dependencies, [] as [String; 0]);
+    }
+
+    #[test]
+    fn an_empty_lockfile_is_not_an_error() {
+        let resolved = parse_bun_lock("{}").unwrap();
+        assert!(resolved.packages.is_empty());
+    }
+
+    #[test]
+    fn a_scoped_package_keeps_its_scope() {
+        const SCOPED: &str = r#"{
+  "workspaces": { "": { "name": "app", "dependencies": { "@acme/ui": "^2" } } },
+  "packages": { "@acme/ui": ["@acme/ui@2.1.0", "", {}, "h"] },
+}"#;
+        let resolved = parse_bun_lock(SCOPED).unwrap();
+        assert_eq!(resolved.packages[0].dependencies, ["@acme/ui 2.1.0"]);
     }
 }

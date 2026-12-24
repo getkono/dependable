@@ -46,6 +46,7 @@ impl Parser for MixExsParser {
                 version_col_start,
                 version_col_end: version_col_start + text.len(),
                 registry: None,
+                alias: None,
                 locked_version: None,
                 // `only: :dev` / `only: :test` options live outside the matched tuple
                 // prefix, so the regex cannot tell a dev dependency from a runtime one.

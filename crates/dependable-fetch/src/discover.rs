@@ -10,7 +10,7 @@
 //! still tell the user that a manifest was seen and skipped.
 //!
 //! Locating a workspace root lives here too. It is the same upward walk as
-//! [`find_lockfile`], answering the same shape of question — "which file above this one
+//! [`locate_lockfile`], answering the same shape of question — "which file above this one
 //! governs it" — and, like a lockfile, what it finds has to be read and parsed before it
 //! is useful. Which names to look for and how to recognize one is the manifest kind's
 //! answer ([`ManifestKind::workspace_roots`]), not this module's, so the walk itself is
@@ -20,8 +20,9 @@
 use std::path::{Path, PathBuf};
 
 use dependable_core::{
-    DependencyKind, Ecosystem, Gap, GapKind, Item, LockfileData, LockfileKind, ManifestKind,
-    UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, parse, parse_lockfile_kind,
+    DependencyKind, Ecosystem, Gap, GapKind, Item, LockfileKind, ManifestKind,
+    UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, parse, parse_lockfile,
+    setup_declares_nothing,
 };
 
 /// Directories never descended into during discovery: build output, vendored
@@ -57,6 +58,8 @@ pub fn find_manifests(root: &Path, max_depth: usize) -> Vec<PathBuf> {
 pub struct Discovered {
     /// Every recognized manifest, sorted.
     pub manifests: Vec<PathBuf>,
+    /// Every lockfile of a supported format, sorted.
+    pub lockfiles: Vec<PathBuf>,
     /// Every recognized-but-unreadable manifest, sorted, for the enabled
     /// ecosystems only.
     pub notices: Vec<LockfileNotice>,
@@ -99,6 +102,7 @@ pub fn discover(root: &Path, max_depth: usize, enabled: impl Fn(Ecosystem) -> bo
         ));
     }
     found.manifests.sort();
+    found.lockfiles.sort();
     found.notices.sort_by(|a, b| a.path.cmp(&b.path));
     for notice in &found.notices {
         found.gaps.push(Gap::new(
@@ -186,9 +190,26 @@ fn walk(
                     .gaps
                     .push(too_deep(&path, kind.ecosystem(), max_depth));
             }
+        } else if let Some(kind) = LockfileKind::detect(&path) {
+            let ecosystem = kind.manifest_kind().ecosystem();
+            if depth <= max_depth {
+                found.lockfiles.push(path);
+            } else if enabled(ecosystem) {
+                found.gaps.push(too_deep(&path, ecosystem, max_depth));
+            }
+        } else if let Some((ecosystem, reason)) = unreadable_lockfile(&path) {
+            // Recorded however deep it is: naming it is all that would be done anyway. A
+            // manifest it governs records the same gap, which the ledger keeps once.
+            if enabled(ecosystem) {
+                found.gaps.push(
+                    Gap::new(GapKind::UnsupportedFormat, label(&path), reason)
+                        .in_ecosystem(ecosystem),
+                );
+            }
         } else if let Some(unreadable) = unreadable_manifest(&path)
             && enabled(unreadable.ecosystem)
             && !is_superseded(dir, scan_root, unreadable)
+            && !is_inert_setup(&path)
         {
             if depth <= max_depth {
                 found.notices.push(LockfileNotice {
@@ -244,6 +265,33 @@ pub(crate) fn label(path: &Path) -> String {
     }
 }
 
+/// The ecosystem of a lockfile in a format nothing here reads, and why it is not read.
+fn unreadable_lockfile(path: &Path) -> Option<(Ecosystem, &'static str)> {
+    let name = path.file_name()?.to_str()?;
+    [ManifestKind::PackageJson, ManifestKind::PyprojectToml]
+        .into_iter()
+        .find_map(|kind| {
+            let format = kind
+                .unreadable_lockfiles()
+                .iter()
+                .find(|format| format.file_name == name)?;
+            Some((kind.ecosystem(), format.reason))
+        })
+}
+
+/// Whether `path` is a `setup.py` or `setup.cfg` that leaves no dependency unread. One
+/// that cannot be opened is not.
+fn is_inert_setup(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    if !matches!(name, Some("setup.py" | "setup.cfg")) {
+        return false;
+    }
+    let pyproject = std::fs::read_to_string(path.with_file_name("pyproject.toml")).ok();
+    std::fs::read(path).is_ok_and(|bytes| {
+        setup_declares_nothing(&String::from_utf8_lossy(&bytes), pyproject.as_deref())
+    })
+}
+
 /// The [`UnreadableManifest`] entry `path` names, if any.
 fn unreadable_manifest(path: &Path) -> Option<&'static UnreadableManifest> {
     let name = path.file_name()?.to_str()?;
@@ -263,7 +311,7 @@ fn unreadable_manifest(path: &Path) -> Option<&'static UnreadableManifest> {
 ///
 /// - The first directory holding a build-root marker, having checked that
 ///   directory, so one build never adopts the catalog of another beside it.
-/// - A `.git`, the same repository boundary [`find_lockfile`] uses.
+/// - A `.git`, the same repository boundary [`locate_lockfile`] uses.
 /// - `scan_root`, the canonicalized directory the scan was asked about — but as a
 ///   bound on *stepping out of the scanned tree*, not as a wall. Scanning one
 ///   module of a multi-module build (`dependable list <repo>/app`, or a CI matrix
@@ -353,9 +401,9 @@ fn adoptable_from(lockfile: LockfileKind, dir: &Path, own_dir: &Path) -> bool {
 
 /// Locate the lockfile governing `manifest` without reading it.
 ///
-/// Same upward walk as [`find_lockfile`] — the manifest's own directory first, then
-/// each ancestor, stopping at a `.git` boundary — but it answers only "where is it",
-/// which is what callers that need a different parse of the same file want.
+/// The manifest's own directory first, then each ancestor, stopping at a `.git`
+/// boundary. [`project_lock`](crate::project_lock) also establishes that the lockfile
+/// is about this manifest.
 ///
 /// A lockfile that is a dependency source rather than an annotation is accepted only
 /// from the manifest's own directory; see [`adoptable_from`].
@@ -387,46 +435,6 @@ pub fn locate_lockfile(manifest: &Path, kind: ManifestKind) -> Option<(PathBuf, 
     }
 }
 
-/// Locate and read the lockfile governing `manifest`, searching its own directory
-/// first and then each ancestor.
-///
-/// The search stops at a repository boundary (a directory containing `.git`), so a
-/// project never adopts the lockfile of an unrelated sibling checkout above it. A
-/// candidate that cannot be read or parsed does not end the search — the walk
-/// continues upward, because an unreadable file governs nothing.
-///
-/// Returns the path and the parsed data, or `None` for manifest kinds that have no
-/// lockfile ([`ManifestKind::lockfiles`]) and when none is found.
-///
-/// A lockfile that is a dependency source rather than an annotation is accepted only
-/// from the manifest's own directory; see [`adoptable_from`].
-#[must_use]
-pub fn find_lockfile(manifest: &Path, kind: ManifestKind) -> Option<(PathBuf, LockfileData)> {
-    let candidates = kind.lockfiles();
-    if candidates.is_empty() {
-        return None;
-    }
-    let own_dir = manifest.parent()?;
-    let mut dir = own_dir;
-    loop {
-        for lockfile in candidates {
-            if !adoptable_from(*lockfile, dir, own_dir) {
-                continue;
-            }
-            let candidate = dir.join(lockfile.file_name());
-            if let Ok(content) = std::fs::read_to_string(&candidate)
-                && let Ok(parsed) = parse_lockfile_kind(*lockfile, &content)
-            {
-                return Some((candidate, parsed));
-            }
-        }
-        if dir.join(".git").exists() {
-            return None;
-        }
-        dir = dir.parent()?;
-    }
-}
-
 /// The nearest manifest above `manifest` offering central dependency declarations, with
 /// its path, the kind it is to be parsed as, and its content.
 ///
@@ -434,7 +442,7 @@ pub fn find_lockfile(manifest: &Path, kind: ManifestKind) -> Option<(PathBuf, Lo
 /// `kind` ([`ManifestKind::workspace_roots`]); a kind with no such indirection is
 /// answered without touching the filesystem at all. Each directory is searched for every
 /// candidate name before moving up, so a root beside the manifest always beats one
-/// further away — the same precedence [`find_lockfile`] gives lockfiles.
+/// further away — the same precedence [`locate_lockfile`] gives lockfiles.
 ///
 /// The returned kind is the one the *matched name* is paired with, not `kind`: a member
 /// and the root governing it need not share a file format, and within one ecosystem two
@@ -747,7 +755,7 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
                 format!("could not be read: {error}"),
                 source,
             ),
-            Ok(content) => match parse_lockfile_kind(*lockfile, &content) {
+            Ok(content) => match parse_lockfile(*lockfile, &content) {
                 Err(error) => (
                     GapKind::Malformed,
                     format!("could not be parsed: {error}"),
@@ -756,9 +764,9 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
                 // The file read: it simply pins nothing with a version. The
                 // dependency list is as complete as it was ever going to be, so
                 // this is not the unread case even for a dependency source.
-                Ok(data) if data.versions.is_empty() => (
+                Ok(data) if data.packages.is_empty() => (
                     GapKind::NoExactVersion,
-                    "was read but records no versions".to_owned(),
+                    "was read but records no packages".to_owned(),
                     false,
                 ),
                 Ok(_) => continue,
@@ -894,63 +902,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_lockfile_in_an_ancestor_directory() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        let manifest = root.join("crates/member/Cargo.toml");
-        write(&manifest, "[package]\nname = \"member\"\n");
-        write(
-            &root.join("Cargo.lock"),
-            "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n",
-        );
-
-        let (path, data) = find_lockfile(&manifest, ManifestKind::CargoToml).expect("lockfile");
-
-        assert_eq!(path, root.join("Cargo.lock"));
-        assert!(data.versions.contains_key("serde"), "parsed the lockfile");
-    }
-
-    #[test]
-    fn stops_at_a_repository_boundary() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        // An unrelated checkout above the repo must never supply its lockfile.
-        write(&root.join("Cargo.lock"), "[[package]]\nname = \"x\"\n");
-        let manifest = root.join("repo/Cargo.toml");
-        write(&manifest, "[package]\nname = \"repo\"\n");
-        std::fs::create_dir_all(root.join("repo/.git")).expect("mkdir .git");
-
-        assert!(
-            find_lockfile(&manifest, ManifestKind::CargoToml).is_none(),
-            "the `.git` boundary should end the search"
-        );
-    }
-
-    #[test]
-    fn skips_an_unparseable_lockfile_and_keeps_walking_up() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path();
-        write(
-            &root.join("Cargo.lock"),
-            "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n",
-        );
-        let manifest = root.join("member/Cargo.toml");
-        write(&manifest, "[package]\nname = \"member\"\n");
-        write(
-            &root.join("member/Cargo.lock"),
-            "this is not valid toml {{{",
-        );
-
-        let (path, _) = find_lockfile(&manifest, ManifestKind::CargoToml).expect("lockfile");
-
-        assert_eq!(
-            path,
-            root.join("Cargo.lock"),
-            "the broken one governs nothing"
-        );
-    }
-
-    #[test]
     fn a_located_lockfile_reports_which_format_it_is() {
         // The parser is chosen from this, so locating a file without saying what
         // it is would put us back to guessing from the manifest.
@@ -982,73 +933,6 @@ mod tests {
         assert_eq!(path, nested.join("package-lock.json"));
     }
 
-    /// Restricting the walk to the manifest's own directory is right for the one
-    /// lockfile that *is* the dependency list, and wrong for every other. All five
-    /// annotating formats keep the ancestor walk they have always had: each one
-    /// here sits at a workspace root with the manifest a directory below, which is
-    /// how a monorepo is actually laid out.
-    #[test]
-    fn an_annotating_lockfile_is_still_adopted_from_an_ancestor() {
-        let cases = [
-            (
-                ManifestKind::CargoToml,
-                "Cargo.toml",
-                LockfileKind::CargoLock,
-                "[package]\nname = \"member\"\n",
-                "[[package]]\nname = \"serde\"\nversion = \"1.0.1\"\n",
-            ),
-            (
-                ManifestKind::PackageJson,
-                "package.json",
-                LockfileKind::PackageLockJson,
-                "{}",
-                r#"{"packages":{"node_modules/left-pad":{"version":"1.3.0"}}}"#,
-            ),
-            (
-                ManifestKind::PackageJson,
-                "package.json",
-                LockfileKind::BunLock,
-                "{}",
-                r#"{"packages":{"left-pad":["left-pad@1.3.0","",{},""]}}"#,
-            ),
-            (
-                ManifestKind::ComposerJson,
-                "composer.json",
-                LockfileKind::ComposerLock,
-                "{}",
-                r#"{"packages":[{"name":"monolog/monolog","version":"2.9.1"}]}"#,
-            ),
-            (
-                ManifestKind::MixExs,
-                "mix.exs",
-                LockfileKind::MixLock,
-                "defmodule M do\nend\n",
-                "%{\n  \"jason\": {:hex, :jason, \"1.4.1\", \"abc\", [:mix], [], \"hexpm\", \"def\"},\n}\n",
-            ),
-        ];
-
-        for (manifest_kind, manifest_name, lock_kind, manifest_body, lock_body) in cases {
-            let dir = tempfile::tempdir().expect("tempdir");
-            let root = dir.path();
-            std::fs::create_dir_all(root.join(".git")).expect("mkdir .git");
-            write(&root.join(lock_kind.file_name()), lock_body);
-            let manifest = root.join("packages/app").join(manifest_name);
-            write(&manifest, manifest_body);
-
-            let located = locate_lockfile(&manifest, manifest_kind);
-            assert_eq!(
-                located,
-                Some((root.join(lock_kind.file_name()), lock_kind)),
-                "{lock_kind:?} must still be found in an ancestor"
-            );
-
-            let (path, data) = find_lockfile(&manifest, manifest_kind)
-                .unwrap_or_else(|| panic!("{lock_kind:?} must still be read from an ancestor"));
-            assert_eq!(path, root.join(lock_kind.file_name()));
-            assert!(!data.versions.is_empty(), "{lock_kind:?}: {data:?}");
-        }
-    }
-
     /// The one lockfile that *is* the dependency list is accepted only beside its
     /// own manifest. A nested SwiftPM package that adopted the root's would report
     /// the root's dependencies as its own — and, with scanning on, the root's
@@ -1072,7 +956,6 @@ mod tests {
             None,
             "the ancestor's pins are not this package's dependencies"
         );
-        assert!(find_lockfile(&nested, ManifestKind::PackageSwift).is_none());
 
         // Beside its own manifest it is read exactly as before.
         assert_eq!(
@@ -1102,6 +985,40 @@ mod tests {
             lockfile_notices(&root.join("Cargo.toml"), ManifestKind::CargoToml).is_empty(),
             "a missing Cargo.lock costs a locked version, not a dependency list"
         );
+    }
+
+    #[test]
+    fn python_files_this_tool_cannot_read_are_named_and_stubs_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, content) in [
+            ("old/setup.py", "setup(install_requires=['flask'])"),
+            ("stub/setup.py", "from setuptools import setup; setup()"),
+            ("lint/setup.cfg", "[flake8]\n"),
+            ("pipenv/Pipfile", "[packages]\nflask = \"*\"\n"),
+            ("pipenv/Pipfile.lock", "{}"),
+            ("js/yarn.lock", ""),
+        ] {
+            write(&dir.path().join(name), content);
+        }
+        let found = discover(dir.path(), 8, |_| true);
+        let named: Vec<String> = found
+            .gaps
+            .iter()
+            .map(|gap| {
+                assert_eq!(gap.kind, GapKind::UnsupportedFormat);
+                label(Path::new(&gap.path).strip_prefix(dir.path()).unwrap())
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                "js/yarn.lock",
+                "old/setup.py",
+                "pipenv/Pipfile",
+                "pipenv/Pipfile.lock"
+            ]
+        );
+        assert!(discover(dir.path(), 8, |_| false).gaps.is_empty());
     }
 
     #[test]
@@ -1146,7 +1063,7 @@ mod tests {
 
         let notices = lockfile_notices(&dir.path().join("package.json"), ManifestKind::PackageJson);
         assert_eq!(notices.len(), 1, "{notices:?}");
-        assert!(notices[0].reason.contains("no versions"), "{notices:?}");
+        assert!(notices[0].reason.contains("no packages"), "{notices:?}");
     }
 
     #[test]
@@ -1499,7 +1416,7 @@ mod tests {
         let manifest = dir.path().join("requirements.txt");
         write(&manifest, "requests==2.0.0\n");
 
-        assert!(find_lockfile(&manifest, ManifestKind::RequirementsTxt).is_none());
+        assert!(locate_lockfile(&manifest, ManifestKind::RequirementsTxt).is_none());
     }
 
     /// The failure this prevents: a Gradle project reporting nothing, or a handful

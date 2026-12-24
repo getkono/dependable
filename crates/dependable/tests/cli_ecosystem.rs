@@ -34,6 +34,8 @@ fn workdir(name: &str) -> (TempDir, PathBuf) {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create the scratch directory");
     let dir = tmp.path().to_path_buf();
+    // A repository of its own, or this one's workspace and lockfile would govern it.
+    fs::create_dir(dir.join(".git")).expect("mark the repository root");
     (tmp, dir)
 }
 

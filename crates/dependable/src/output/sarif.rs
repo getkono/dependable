@@ -91,6 +91,8 @@ mod tests {
             results: Vec::new(),
             workspace_root: None,
             dependencies_unread: false,
+            lockfile: None,
+            locked_packages: None,
         }
     }
 

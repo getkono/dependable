@@ -7,8 +7,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::core::{apply_lockfile, parse, parse_bun_lock};
-use dependable_fetch::{LockfileKind, ManifestKind, build_project_graph, find_lockfile};
+use dependable_fetch::core::parse;
+use dependable_fetch::{LockfileKind, ManifestKind, build_project_graph, project_lock};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -19,16 +19,13 @@ fn fixture(rel: &str) -> PathBuf {
 #[test]
 fn discovery_finds_bun_lock_beside_a_package_json() {
     let manifest = fixture("sample-bun/package.json");
-    let (path, data) =
-        find_lockfile(&manifest, ManifestKind::PackageJson).expect("bun.lock is discovered");
+    let content = std::fs::read_to_string(&manifest).unwrap();
+    let found = project_lock(&manifest, ManifestKind::PackageJson, &content)
+        .unwrap()
+        .expect("bun.lock is discovered");
 
-    assert_eq!(path, fixture("sample-bun/bun.lock"));
-    assert_eq!(data.versions["react"], ["19.0.0"]);
-    assert_eq!(
-        data.versions["typescript"],
-        ["5.4.5"],
-        "the lockfile pins a patch the manifest's `^5.4.0` does not name"
-    );
+    assert_eq!(found.path, fixture("sample-bun/bun.lock"));
+    assert_eq!(found.kind, LockfileKind::BunLock);
 }
 
 #[test]
@@ -42,10 +39,16 @@ fn bun_lock_is_recognised_as_its_own_format() {
 #[test]
 fn locked_versions_reach_the_declared_dependencies() {
     let manifest = std::fs::read_to_string(fixture("sample-bun/package.json")).unwrap();
-    let lock = std::fs::read_to_string(fixture("sample-bun/bun.lock")).unwrap();
 
     let mut parsed = parse(ManifestKind::PackageJson, &manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_bun_lock(&lock).unwrap());
+    project_lock(
+        &fixture("sample-bun/package.json"),
+        ManifestKind::PackageJson,
+        &manifest,
+    )
+    .unwrap()
+    .expect("its lockfile governs it")
+    .annotate(&mut parsed.items, ManifestKind::PackageJson.ecosystem());
 
     let by = |name: &str| {
         parsed

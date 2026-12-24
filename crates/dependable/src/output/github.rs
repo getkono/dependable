@@ -38,7 +38,7 @@ use dependable_fetch::core::result::Advisory;
 use dependable_fetch::{CheckResult, DependencyStatus, Ecosystem, PackageSource};
 
 use crate::cli::AnnotationMode;
-use crate::output::{ManifestReport, Summary, current_display, latest_display};
+use crate::output::{ManifestReport, Summary, current_display, latest_display, via_note};
 
 /// How many annotations of one level are emitted before the rest are elided.
 ///
@@ -400,6 +400,7 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
             if let Some(fixed) = fixed_version(result) {
                 text.push_str(&format!("; fixed in {fixed}"));
             }
+            text.push_str(&via_note(result));
             text
         }
         Level::Warning => format!(
@@ -1039,6 +1040,8 @@ mod tests {
             results,
             workspace_root: None,
             dependencies_unread: false,
+            lockfile: None,
+            locked_packages: None,
         }
     }
 

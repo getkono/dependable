@@ -92,6 +92,7 @@ fn parse_entry(line: &str, from: usize, line_idx: usize) -> Option<Item> {
         version_col_start: version.start,
         version_col_end: version.end,
         registry: None,
+        alias: None,
         locked_version: Some(normalize_version(version.text)),
         kind,
     })

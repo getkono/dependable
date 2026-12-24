@@ -3,7 +3,9 @@
 use dependable_fetch::{CheckResult, DependencyStatus, Item};
 use owo_colors::{OwoColorize, Stream, Style};
 
-use super::{ManifestReport, Summary, current_display, kind_annotation, latest_display, printable};
+use super::{
+    ManifestReport, Summary, current_display, kind_annotation, latest_display, printable, via_note,
+};
 use crate::gate::Verdict;
 
 /// Render all reports as tables, with a combined totals line for multi-manifest runs.
@@ -21,9 +23,9 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> any
         }
         render_one(report);
     }
-    if reports.len() > 1 {
+    let summary = Summary::of(reports);
+    if summary.manifests > 1 {
         println!();
-        let summary = Summary::of(reports);
         // The scope of the rollup, said out loud: how many manifests it spans and
         // how many distinct packages they actually depend on. The totals that
         // follow stay per-declaration, because that is what there is to act on.
@@ -58,6 +60,9 @@ fn coverage_line(verdict: &Verdict) -> String {
 }
 
 fn render_one(report: &ManifestReport) {
+    if let Some(packages) = report.locked_packages {
+        return render_lockfile(report, packages);
+    }
     let count = report.results.len();
     // "0 dependencies" is a count, and a count is a claim about the project. Where
     // the file that *is* the dependency list went unread there was nothing to
@@ -110,6 +115,29 @@ fn render_one(report: &ManifestReport) {
     }
     println!();
     print_totals(&Summary::of(std::slice::from_ref(report)));
+}
+
+/// A lockfile's rows are only its vulnerable packages, so the heading says how many
+/// were looked at and each row says what pulls the package in.
+fn render_lockfile(report: &ManifestReport, packages: usize) {
+    println!(
+        "{} — {} ({} installed)",
+        report
+            .path
+            .display()
+            .if_supports_color(Stream::Stdout, OwoColorize::bold),
+        report.ecosystem.display_name(),
+        counted(packages, "package", "packages"),
+    );
+    for result in &report.results {
+        println!(
+            "  {} {}  {}{}",
+            printable(&result.item.name),
+            printable(&current_display(result)),
+            status_cell(result),
+            via_note(result)
+        );
+    }
 }
 
 /// The Package cell: the name, followed by its kind's label.

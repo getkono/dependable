@@ -259,6 +259,7 @@ fn collect_pep508_array(
                 version_col_start: col_start,
                 version_col_end: col_start + constraint.len(),
                 registry: None,
+                alias: None,
                 locked_version: None,
                 kind,
             });
@@ -286,6 +287,7 @@ fn make_item(
         version_col_start: col_start,
         version_col_end: col_start + inner_end.saturating_sub(inner_start),
         registry: None,
+        alias: None,
         locked_version: None,
         kind,
     }
@@ -300,9 +302,49 @@ fn skip_item(name: &str, source: PackageSource, kind: DependencyKind) -> Item {
         version_col_start: 0,
         version_col_end: 0,
         registry: None,
+        alias: None,
         locked_version: None,
         kind,
     }
+}
+
+/// Whether a `setup.py` or `setup.cfg` with this `content` leaves no dependency unread.
+///
+/// Most of either kind hold something else: a compatibility stub calling `setup()`, or
+/// the settings of a linter. And setuptools takes the list from `pyproject`, the
+/// `pyproject.toml` beside it, whenever that has a `[project]` table which does not name
+/// `dependencies` as dynamic.
+#[must_use]
+pub fn setup_declares_nothing(content: &str, pyproject: Option<&str>) -> bool {
+    let is_static = pyproject
+        .and_then(|text| ImDocument::parse(text.to_owned()).ok())
+        .is_some_and(|doc| {
+            let Some(project) = doc.get("project").and_then(TomlItem::as_table_like) else {
+                return false;
+            };
+            !project
+                .get("dynamic")
+                .and_then(TomlItem::as_array)
+                .is_some_and(|fields| {
+                    fields.iter().any(|field| {
+                        matches!(
+                            field.as_str(),
+                            Some("dependencies" | "optional-dependencies")
+                        )
+                    })
+                })
+        });
+    // `**` is how a program passes arguments it computed.
+    is_static
+        || ![
+            "install_requires",
+            "extras_require",
+            "setup_requires",
+            "tests_require",
+            "**",
+        ]
+        .iter()
+        .any(|word| content.contains(word))
 }
 
 #[cfg(test)]
@@ -493,5 +535,26 @@ mod tests {
         let m = PyprojectTomlParser.parse(content).expect("valid TOML");
         let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, ["pytest"]);
+    }
+
+    #[test]
+    fn a_setup_file_is_only_unread_when_it_declares_something() {
+        let static_list = "[project]\nname = \"a\"\ndependencies = []\n";
+        let dynamic = "[project]\nname = \"a\"\ndynamic = [\"version\", \"dependencies\"]\n";
+        let declares = "setup(install_requires=[\"flask\"])";
+        assert!(setup_declares_nothing(
+            "from setuptools import setup\nsetup()\n",
+            None
+        ));
+        assert!(setup_declares_nothing(
+            "[flake8]\nmax-line-length = 100\n",
+            None
+        ));
+        assert!(setup_declares_nothing(declares, Some(static_list)));
+        assert!(!setup_declares_nothing(declares, None));
+        assert!(!setup_declares_nothing(declares, Some(dynamic)));
+        assert!(!setup_declares_nothing(declares, Some("[build-system]\n")));
+        assert!(!setup_declares_nothing(declares, Some("not toml [")));
+        assert!(!setup_declares_nothing("setup(**config)", None));
     }
 }

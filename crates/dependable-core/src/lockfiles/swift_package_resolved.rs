@@ -31,11 +31,11 @@
 //! variant alongside the written one, which covers every direction but this: the
 //! canonical casing is a fact only the forge holds.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
-use crate::lockfiles::LockfileData;
+use crate::lockfiles::resolved::{LockedPackage, ResolvedLockfile};
 use crate::parsers::json_scan::scan_document;
 
 /// URL schemes a Swift package location may carry, longest-prefix first so
@@ -86,32 +86,27 @@ pub fn swift_package_resolved_items(content: &str) -> Option<Vec<Item>> {
     Some(pins(content)?.iter().filter_map(pin_item).collect())
 }
 
-/// Parse `Package.resolved` into a name → resolved-version map.
-///
-/// Keyed by the same name [`swift_package_resolved_items`] gives each pin, so the
-/// two agree about what a package is called.
+/// Parse `Package.resolved`. It records no edges.
 ///
 /// # Errors
-/// Returns [`ParseError::Structural`] when the JSON does not read to its end, for
-/// the reason [`swift_package_resolved_items`] documents: a partial pin set is a
-/// short dependency list, not a partial annotation, and reporting the file as
-/// unreadable is what puts a notice in front of the user.
-pub fn parse_swift_package_resolved(content: &str) -> Result<LockfileData, ParseError> {
+/// When the JSON does not read to its end.
+pub fn parse_swift_package_resolved(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let items = swift_package_resolved_items(content).ok_or_else(|| {
-        ParseError::Structural(
-            "Package.resolved is not well-formed JSON, so the pins it records could not be \
-             read; this file is the whole dependency list of a Swift project, so a partial \
-             read of it is not a shorter answer but a wrong one"
-                .to_owned(),
-        )
+        ParseError::Structural("Package.resolved is not well-formed JSON".to_owned())
     })?;
-    let mut versions: HashMap<String, Vec<String>> = HashMap::new();
-    for item in items {
-        if let Some(version) = item.locked_version {
-            versions.entry(item.name).or_default().push(version);
-        }
-    }
-    Ok(LockfileData { versions })
+    let packages = items
+        .into_iter()
+        .map(|item| {
+            let source = match item.source {
+                PackageSource::Local => None,
+                PackageSource::Git => Some(format!("git+https://{}", item.name)),
+                PackageSource::Unidentified => Some("a Swift package registry".to_owned()),
+                _ => Some(format!("registry+https://{}", item.name)),
+            };
+            LockedPackage::new(item.name, item.locked_version, source, Vec::new())
+        })
+        .collect();
+    Ok(ResolvedLockfile::from_packages(packages))
 }
 
 /// The OSV `SwiftURL` name for a package location.
@@ -376,6 +371,7 @@ fn pin_item(pin: &Pin) -> Option<Item> {
 
     Some(Item {
         name,
+        alias: None,
         version_constraint: constraint,
         source,
         version_line: 0,
@@ -569,7 +565,9 @@ mod tests {
 
         let data = parse_swift_package_resolved(lock).expect("reads");
         assert!(
-            !data.versions.contains_key("mona.linkedlist"),
+            data.packages
+                .iter()
+                .all(|p| p.version.is_none() || p.name != "mona.linkedlist"),
             "no checkable version is recorded for a name OSV cannot key"
         );
     }
@@ -914,9 +912,19 @@ mod tests {
     #[test]
     fn locked_versions_agree_with_the_items() {
         let data = parse_swift_package_resolved(V2).unwrap();
-        assert_eq!(data.versions["github.com/apple/swift-nio"], ["2.65.0"]);
-        assert_eq!(data.versions["github.com/vapor/vapor"], ["4.92.1"]);
-        assert_eq!(data.versions.len(), 2);
+        let versioned: Vec<String> = data
+            .packages
+            .iter()
+            .filter(|p| p.version.is_some())
+            .map(LockedPackage::label)
+            .collect();
+        assert_eq!(
+            versioned,
+            [
+                "github.com/apple/swift-nio 2.65.0",
+                "github.com/vapor/vapor 4.92.1"
+            ]
+        );
     }
 
     /// A `pins` key that is not the pin list must not be read as one.

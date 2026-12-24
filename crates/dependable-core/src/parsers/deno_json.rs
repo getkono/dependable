@@ -79,6 +79,7 @@ fn build_item(entry: &JsonStringValue, starts: &[usize]) -> Option<Item> {
         version_col_start: col_start,
         version_col_end: col_end,
         registry: None,
+        alias: None,
         locked_version: None,
         // `imports`/`scopes` are one flat map with no dev/build distinction to read.
         kind: DependencyKind::Normal,

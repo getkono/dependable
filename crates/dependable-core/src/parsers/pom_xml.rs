@@ -682,6 +682,7 @@ fn item(entry: &Declared, version: &Located, starts: &[usize]) -> Item {
         version_col_start: col_start,
         version_col_end: col_start + span.len(),
         registry: None,
+        alias: None,
         locked_version: None,
         kind: entry.kind,
     }
@@ -707,6 +708,7 @@ fn inherited(entry: &Declared, version: &str) -> Item {
         version_col_start: 0,
         version_col_end: 0,
         registry: None,
+        alias: None,
         locked_version: None,
         kind: entry.kind,
     }

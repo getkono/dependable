@@ -4,8 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::ManifestKind;
-use dependable_fetch::core::{Item, PackageSource, apply_lockfile, parse, parse_package_lock};
+use dependable_fetch::core::{Item, PackageSource, parse};
+use dependable_fetch::{ManifestKind, project_lock};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,9 +21,15 @@ fn slice<'a>(content: &'a str, item: &Item) -> &'a str {
 #[test]
 fn parses_package_json_with_aliases_and_lockfile() {
     let manifest = std::fs::read_to_string(fixture("sample-npm/package.json")).unwrap();
-    let lock = std::fs::read_to_string(fixture("sample-npm/package-lock.json")).unwrap();
     let mut parsed = parse(ManifestKind::PackageJson, &manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_package_lock(&lock).unwrap());
+    project_lock(
+        &fixture("sample-npm/package.json"),
+        ManifestKind::PackageJson,
+        &manifest,
+    )
+    .unwrap()
+    .expect("its lockfile governs it")
+    .annotate(&mut parsed.items, ManifestKind::PackageJson.ecosystem());
 
     let react = parsed.items.iter().find(|i| i.name == "react").unwrap();
     assert_eq!(react.version_constraint, "^18.0.0");

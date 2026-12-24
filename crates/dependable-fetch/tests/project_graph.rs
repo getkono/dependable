@@ -512,12 +512,10 @@ fn a_missing_lockfile_falls_back_to_direct_dependencies() {
     assert_eq!(flatten(&built.graph), vec!["app", "react"]);
 }
 
-/// A lockfile v1 (npm 5/6) keeps its graph under a top-level `dependencies` tree and
-/// has no `packages` map. It must be rejected rather than misread, and the graph must
-/// fall back to the manifest's direct dependencies — not come back empty — with the
-/// caller told a lockfile is sitting there unread.
+/// npm 5 and 6 wrote `lockfileVersion` 1, which keeps its graph under a top-level
+/// `dependencies` tree and has no `packages` map.
 #[test]
-fn a_v1_package_lock_is_rejected_and_falls_back_to_direct_dependencies() {
+fn a_v1_package_lock_is_read_as_a_graph() {
     let dir = TempDir::new().expect("tempdir");
     write(
         &dir.path().join("package.json"),
@@ -535,40 +533,26 @@ fn a_v1_package_lock_is_rejected_and_falls_back_to_direct_dependencies() {
   }
 }"#;
     write(&dir.path().join("package-lock.json"), v1);
-
-    assert!(
-        dependable_fetch::core::parse_package_lock_graph(v1).is_err(),
-        "a v1 lockfile must be rejected, not read as a graph with no packages"
-    );
-
-    let built = build_project_graph(
-        &dir.path().join("package.json"),
-        &WorkspaceGraphOptions::default(),
-    )
-    .expect("an unreadable lockfile is not a reason to fail the command");
-
-    assert_eq!(
-        built.source,
-        GraphSource::UnreadableLockfile,
-        "a lockfile is present, so this is not `Manifests`"
-    );
-    let roots: Vec<&str> = built
-        .graph
-        .roots()
-        .iter()
-        .map(|&i| built.graph.nodes()[i].name.as_str())
-        .collect();
-    assert_eq!(roots, vec!["app"]);
+    let graph = || {
+        build_project_graph(
+            &dir.path().join("package.json"),
+            &WorkspaceGraphOptions::default(),
+        )
+        .expect("graph")
+    };
+    let built = graph();
     assert_eq!(
         flatten(&built.graph),
-        vec!["app", "react"],
-        "the direct-dependency fallback, with nothing transitive read from the v1 tree"
+        vec!["app", "react", "loose-envify", "js-tokens"]
     );
-    assert_eq!(
-        version_of(&built.graph, "react"),
-        None,
-        "the v1 lockfile's resolved version must not leak into the fallback"
-    );
+
+    // A format newer than this tool falls back to the declared dependencies, and says
+    // that a lockfile is there and went unread.
+    let newer = v1.replace("\"lockfileVersion\": 1", "\"lockfileVersion\": 9");
+    write(&dir.path().join("package-lock.json"), &newer);
+    let built = graph();
+    assert_eq!(built.source, GraphSource::UnreadableLockfile);
+    assert_eq!(flatten(&built.graph), vec!["app", "react"]);
 }
 
 /// An `overrides`/`resolutions`/`pnpm.overrides` entry forces a version somewhere in

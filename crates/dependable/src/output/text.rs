@@ -1,6 +1,6 @@
 //! Machine-readable text output: one line per dependency.
 
-use super::{ManifestReport, current_display, latest_display, printable};
+use super::{ManifestReport, current_display, latest_display, printable, via_note};
 use crate::gate::Verdict;
 
 /// Render each dependency as `STATUS name current latest manifest [ids]`, then each thing
@@ -18,13 +18,14 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 format!("  [{}]", result.current_vulnerabilities.join(","))
             };
             println!(
-                "{:<8} {} {} {} {}{}",
+                "{:<8} {} {} {} {}{}{}",
                 result.status.token(),
                 printable(&result.item.name),
                 printable(&current_display(result)),
                 printable(&latest_display(result)),
                 printable(&manifest),
-                ids
+                ids,
+                via_note(result)
             );
         }
     }

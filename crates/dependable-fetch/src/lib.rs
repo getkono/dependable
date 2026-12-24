@@ -44,6 +44,7 @@ pub mod cache;
 pub mod check;
 pub mod discover;
 pub mod error;
+pub mod lock;
 pub mod osv;
 pub mod registries;
 mod retry;
@@ -57,10 +58,11 @@ pub use check::{
 
 // Manifest discovery (filesystem; shared by every frontend).
 pub use discover::{
-    Discovered, LockfileNotice, discover, find_lockfile, find_manifests, locate_lockfile,
-    lockfile_notices, manifest_notices, nearest_workspace_root, workspace_declarations,
-    workspace_root_of, workspace_source,
+    Discovered, LockfileNotice, discover, find_manifests, locate_lockfile, lockfile_notices,
+    manifest_notices, nearest_workspace_root, workspace_declarations, workspace_root_of,
+    workspace_source,
 };
+pub use lock::{ProjectLock, project_lock};
 
 // Workspace dependency graph (offline; reads Cargo.lock / manifests).
 pub use tree::{

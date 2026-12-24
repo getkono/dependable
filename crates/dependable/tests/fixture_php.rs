@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::ManifestKind;
-use dependable_fetch::core::{Item, apply_lockfile, parse, parse_composer_lock};
+use dependable_fetch::core::{Item, parse};
+use dependable_fetch::{ManifestKind, project_lock};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20,9 +20,15 @@ fn slice<'a>(content: &'a str, item: &Item) -> &'a str {
 #[test]
 fn parses_composer_json_and_lockfile() {
     let manifest = std::fs::read_to_string(fixture("sample-php/composer.json")).unwrap();
-    let lock = std::fs::read_to_string(fixture("sample-php/composer.lock")).unwrap();
     let mut parsed = parse(ManifestKind::ComposerJson, &manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_composer_lock(&lock).unwrap());
+    project_lock(
+        &fixture("sample-php/composer.json"),
+        ManifestKind::ComposerJson,
+        &manifest,
+    )
+    .unwrap()
+    .expect("its lockfile governs it")
+    .annotate(&mut parsed.items, ManifestKind::ComposerJson.ecosystem());
 
     // Only vendor/name packages — `php` and `ext-*` are skipped.
     assert_eq!(parsed.items.len(), 2);

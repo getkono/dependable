@@ -66,7 +66,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, Prefix};
 
 use dependable_core::result::{Advisory, Severity};
-use dependable_core::{CheckResult, DependencyStatus, Item};
+use dependable_core::{CheckResult, DependencyStatus, Item, PackageSource};
 use serde::Serialize;
 
 use crate::report::error::ReportError;
@@ -258,6 +258,13 @@ fn vulnerable_finding(
 ) -> Finding {
     let advisory = result.advisory(id);
     let current = current_version(result);
+    // A lockfile can hold the same package at two vulnerable versions, which are two
+    // findings. A manifest cannot, and its fingerprint predates this.
+    let package = if result.item.source == PackageSource::Locked {
+        format!("{}@{current}", result.item.name)
+    } else {
+        result.item.name.clone()
+    };
     Finding {
         rule_id: DEP002,
         rule_index: 1,
@@ -265,7 +272,7 @@ fn vulnerable_finding(
         message: vulnerable_message(&result.item.name, &current, id, advisory, result),
         uri: uri.to_string(),
         start_line,
-        fingerprint: fingerprint(DEP002, ecosystem, &result.item.name, id, uri),
+        fingerprint: fingerprint(DEP002, ecosystem, &package, id, uri),
         properties: ResultProperties {
             package: Some(result.item.name.clone()),
             ecosystem,
@@ -450,8 +457,13 @@ fn vulnerable_message(
     advisory: Option<&Advisory>,
     result: &CheckResult,
 ) -> String {
+    let via = if result.via.is_empty() {
+        String::new()
+    } else {
+        format!(" Pulled in through {}.", result.via.join(" > "))
+    };
     let Some(advisory) = advisory else {
-        return format!("`{package}` {current} is affected by {id}.");
+        return format!("`{package}` {current} is affected by {id}.{via}");
     };
     let mut message = format!(
         "`{package}` {current} is affected by {id}: {}.",
@@ -469,6 +481,7 @@ fn vulnerable_message(
     if let Some(score) = advisory.severity.score {
         message.push_str(&format!(" CVSS {score}."));
     }
+    message.push_str(&via);
     message
 }
 

@@ -1,0 +1,109 @@
+//! Reading YAML into plain values.
+
+use saphyr_parser::{Event, Parser};
+use serde_json::{Map, Value};
+
+use crate::error::ParseError;
+
+/// Deeper than any real lockfile, and shallow enough that nothing walking the result
+/// can exhaust the stack.
+const MAX_DEPTH: usize = 64;
+
+/// Every document in `content`. Scalars are strings exactly as written, so `1.10` is
+/// not rounded to a number.
+///
+/// Aliases are an error: no package manager writes them, and expanding them is how a
+/// small file becomes an enormous one.
+pub(crate) fn documents(content: &str) -> Result<Vec<Value>, ParseError> {
+    let malformed = |why: String| ParseError::Structural(format!("invalid YAML: {why}"));
+    let mut documents = Vec::new();
+    let mut open: Vec<Open> = Vec::new();
+    for event in Parser::new_from_str(content.strip_prefix('\u{feff}').unwrap_or(content)) {
+        let (event, span) = event.map_err(|e| malformed(e.to_string()))?;
+        let value = match event {
+            Event::Scalar(text, ..) => Value::String(text.into_owned()),
+            Event::Alias(_) => {
+                return Err(malformed(format!(
+                    "line {} uses an alias, which is not supported",
+                    span.start.line()
+                )));
+            }
+            Event::SequenceStart(..) | Event::MappingStart(..) => {
+                if open.len() == MAX_DEPTH {
+                    return Err(malformed(format!("nested more than {MAX_DEPTH} levels")));
+                }
+                open.push(match event {
+                    Event::SequenceStart(..) => Open::Sequence(Vec::new()),
+                    _ => Open::Mapping(Map::new(), None),
+                });
+                continue;
+            }
+            Event::SequenceEnd | Event::MappingEnd => match open.pop() {
+                Some(Open::Sequence(items)) => Value::Array(items),
+                Some(Open::Mapping(map, _)) => Value::Object(map),
+                None => continue,
+            },
+            _ => continue,
+        };
+        match open.last_mut() {
+            None => documents.push(value),
+            Some(Open::Sequence(items)) => items.push(value),
+            Some(Open::Mapping(map, key @ None)) => {
+                let Value::String(name) = value else {
+                    return Err(malformed(format!(
+                        "line {} uses a key that is not a string",
+                        span.start.line()
+                    )));
+                };
+                if map.contains_key(&name) {
+                    return Err(malformed(format!(
+                        "line {} repeats the key `{name}`",
+                        span.start.line()
+                    )));
+                }
+                *key = Some(name);
+            }
+            Some(Open::Mapping(map, key)) => {
+                map.insert(key.take().unwrap_or_default(), value);
+            }
+        }
+    }
+    Ok(documents)
+}
+
+enum Open {
+    Sequence(Vec<Value>),
+    /// The entries so far, and the key waiting for its value.
+    Mapping(Map<String, Value>, Option<String>),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn every_document_is_read_and_scalars_stay_as_written() {
+        let read = documents("---\na: 1.10\n---\nb: {c: [x, 'y']}\nd:\n").unwrap();
+        assert_eq!(
+            read,
+            [
+                json!({"a": "1.10"}),
+                json!({"b": {"c": ["x", "y"]}, "d": ""})
+            ]
+        );
+    }
+
+    #[test]
+    fn what_cannot_be_read_faithfully_is_an_error() {
+        for bad in [
+            "a: &x 1\nb: *x\n",
+            "a: 1\na: 2\n",
+            "a: [1\n",
+            "? [a]\n: 1\n",
+        ] {
+            assert!(documents(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(documents(&"[".repeat(100_000)).is_err());
+    }
+}

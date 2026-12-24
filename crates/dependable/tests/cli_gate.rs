@@ -93,7 +93,7 @@ fn registry(routes: Vec<(String, Response)>) -> String {
                 }
                 let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
                 let (code, content_type, body) = if path == OSV_BATCH_PATH {
-                    clean_advisory_batch(&String::from_utf8_lossy(&sent))
+                    advisory_batch(&String::from_utf8_lossy(&sent))
                 } else {
                     routes
                         .iter()
@@ -123,20 +123,23 @@ fn registry(routes: Vec<(String, Response)>) -> String {
 /// Where the fixture serves OSV's `querybatch`.
 const OSV_BATCH_PATH: &str = "/v1/querybatch";
 
-/// A `querybatch` answer in which no version is affected.
+/// A `querybatch` answer in which only the package named `deep` is affected.
 ///
 /// The scan has to actually *run* here: `--fail-on vulnerable` is unenforceable with
-/// scanning off, so a fixture that turned it off could not exercise the gate at all —
-/// and turning it off is precisely the configuration error the guard now rejects.
-///
-/// `querybatch` promises exactly one result per query and the client rejects any other
-/// count, so the answer is sized from the request.
-fn clean_advisory_batch(request: &str) -> Response {
-    let queries = request.matches("\"package\":").count();
-    json(format!(
-        "{{\"results\":[{}]}}",
-        vec!["{}"; queries].join(",")
-    ))
+/// scanning off. `querybatch` promises exactly one result per query, and the client
+/// rejects any other count.
+fn advisory_batch(request: &str) -> Response {
+    let request: serde_json::Value = serde_json::from_str(request).expect("a JSON query");
+    let answers: Vec<&str> = request["queries"]
+        .as_array()
+        .expect("a list of queries")
+        .iter()
+        .map(|query| match query["package"]["name"].as_str() {
+            Some("deep") => r#"{"vulns":[{"id":"GHSA-deep"}]}"#,
+            _ => "{}",
+        })
+        .collect();
+    json(format!("{{\"results\":[{}]}}", answers.join(",")))
 }
 
 /// An npm abbreviated packument: the version keys and the `latest` dist-tag are all the
@@ -844,4 +847,119 @@ fn a_severity_policy_refuses_a_run_whose_registry_never_answered() {
         stderr.contains("gates on advisory severity") && stderr.contains("did not answer"),
         "stderr: {stderr}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// What a lockfile installs and no manifest declares
+// ---------------------------------------------------------------------------
+
+const NESTED_LOCK: &str = r#"{"name":"app","version":"1.0.0","lockfileVersion":3,"packages":{
+  "":{"name":"app","version":"1.0.0","dependencies":{"middle":"^2.0.0"}},
+  "node_modules/middle":{"version":"2.0.0","resolved":"https://registry.npmjs.org/middle/-/middle-2.0.0.tgz","dependencies":{"deep":"^1.0.0"}},
+  "node_modules/deep":{"version":"1.0.0","resolved":"https://registry.npmjs.org/deep/-/deep-1.0.0.tgz"}
+}}"#;
+
+fn nested_project(name: &str) -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, dir) = workdir(name);
+    let base = registry(vec![(
+        "/middle".to_string(),
+        packument("middle", &["2.0.0"], "2.0.0"),
+    )]);
+    let config = write_config(&dir, &base);
+    fs::create_dir(dir.join(".git")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"middle":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("package-lock.json"), NESTED_LOCK).unwrap();
+    (tmp, dir, config)
+}
+
+#[test]
+fn a_vulnerable_package_nobody_declared_fails_the_run_and_names_its_path() {
+    let (_tmp, dir, config) = nested_project("gate_nested");
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.contains("(2 packages installed)"), "{stdout}");
+    assert!(
+        stdout.contains("(via app 1.0.0 > middle 2.0.0)"),
+        "{stdout}"
+    );
+
+    let (stdout, _, _) = outcome(&check(&dir, &config, &["--format", "json"]));
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["coverage"]["verified_packages"], 2);
+    assert_eq!(document["lockfiles"][0]["packages"], 2);
+    let deep = &document["results"][1];
+    assert_eq!(deep["name"], "deep");
+    assert_eq!(
+        deep["via"],
+        serde_json::json!(["app 1.0.0", "middle 2.0.0"])
+    );
+}
+
+/// A lockfile says what is installed whether or not its manifest is there.
+#[test]
+fn a_lockfile_is_scanned_on_its_own() {
+    let (_tmp, dir, config) = nested_project("gate_lock_only");
+    fs::remove_file(dir.join("package.json")).unwrap();
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 1, "{stdout}{stderr}");
+    assert!(stdout.contains("deep 1.0.0"), "{stdout}");
+}
+
+/// A directly declared package is in the lockfile too, and is one finding.
+#[test]
+fn a_declared_package_is_not_reported_again_for_its_lockfile() {
+    let (_tmp, dir, config) = nested_project("gate_once");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"deep":"^1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        NESTED_LOCK.replace(
+            r#""dependencies":{"middle":"^2.0.0"}"#,
+            r#""dependencies":{"deep":"^1.0.0"}"#,
+        ),
+    )
+    .unwrap();
+    let (stdout, _, code) = outcome(&check(&dir, &config, &["--format", "json"]));
+    assert_eq!(code, 1, "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["summary"]["vulnerable"], 1, "{stdout}");
+}
+
+/// Without the lockfile only the declared range is left, which is not a version.
+#[test]
+fn ignoring_the_lockfile_leaves_the_project_unverified() {
+    let (_tmp, dir, config) = nested_project("gate_no_lock");
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &["--no-lock-file"]));
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(stderr.contains("middle"), "{stderr}");
+}
+
+#[test]
+fn an_accepted_advisory_is_printed_and_stops_failing_until_it_expires() {
+    let (_tmp, dir, config) = nested_project("gate_accept");
+    let base = fs::read_to_string(&config).unwrap();
+    let accept = |expires: &str| {
+        fs::write(
+            &config,
+            format!(
+                "{base}\n[[accept]]\nadvisory = \"GHSA-deep\"\npackage = \"deep\"\n\
+                 reason = \"never reached\"\nexpires = \"{expires}\"\n"
+            ),
+        )
+        .unwrap();
+        outcome(&check(&dir, &config, &[]))
+    };
+    let (stdout, stderr, code) = accept("2999-01-01");
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stderr.contains("never reached"), "{stderr}");
+    let (_, stderr, code) = accept("2020-01-01");
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("expired on 2020-01-01"), "{stderr}");
 }

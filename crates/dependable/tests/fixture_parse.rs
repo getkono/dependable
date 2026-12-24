@@ -3,19 +3,19 @@
 
 use std::path::Path;
 
-use dependable_fetch::PackageSource;
-use dependable_fetch::core::{
-    CargoTomlParser, Ecosystem, Parser, apply_lockfile, parse_cargo_lock,
-};
+use dependable_fetch::core::{CargoTomlParser, Ecosystem, Parser};
+use dependable_fetch::{ManifestKind, PackageSource, project_lock};
 
 #[test]
 fn fixture_parses_and_applies_lock() {
     let dir = Path::new("tests/fixtures/sample-rust");
     let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap();
-    let lock = std::fs::read_to_string(dir.join("Cargo.lock")).unwrap();
 
     let mut parsed = CargoTomlParser.parse(&manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_cargo_lock(&lock).unwrap());
+    project_lock(&dir.join("Cargo.toml"), ManifestKind::CargoToml, &manifest)
+        .unwrap()
+        .expect("its lockfile governs it")
+        .annotate(&mut parsed.items, Ecosystem::Rust);
 
     let find = |name: &str| parsed.items.iter().find(|i| i.name == name).unwrap();
 

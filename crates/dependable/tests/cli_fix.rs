@@ -24,6 +24,8 @@ fn workdir(name: &str) -> (TempDir, PathBuf) {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .expect("create the scratch directory");
     let dir = tmp.path().to_path_buf();
+    // A repository of its own, or this one's workspace and lockfile would govern it.
+    fs::create_dir(dir.join(".git")).expect("mark the repository root");
     (tmp, dir)
 }
 
@@ -128,6 +130,7 @@ fn no_temporary_files_are_left_beside_the_manifest() {
     let entries: Vec<String> = fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name != ".git")
         .collect();
     assert_eq!(
         entries,
@@ -384,7 +387,7 @@ fn a_declined_dist_tag_is_reported() {
     .unwrap();
     fs::write(
         dir.join("package-lock.json"),
-        "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/lodash\": {\n      \
+        "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"\": { \"dependencies\": { \"lodash\": \"latest\" } },\n    \"node_modules/lodash\": {\n      \
          \"version\": \"1.0.0\"\n    }\n  }\n}\n",
     )
     .unwrap();

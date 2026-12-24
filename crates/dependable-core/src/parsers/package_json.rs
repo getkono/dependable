@@ -237,6 +237,7 @@ fn build_item(
                 } => {
                     let (line, col) = offset_to_line_col(starts, entry.content_start);
                     Item {
+                        alias: (name != key).then(|| key.to_owned()),
                         name,
                         version_constraint: constraint,
                         source,
@@ -285,6 +286,7 @@ fn build_item(
                 )
             };
             Item {
+                alias: (name != key).then(|| key.to_owned()),
                 name,
                 version_constraint: constraint,
                 source,
@@ -420,6 +422,7 @@ fn skip_item(name: &str, source: PackageSource, kind: DependencyKind) -> Item {
         version_col_start: 0,
         version_col_end: 0,
         registry: None,
+        alias: None,
         locked_version: None,
         kind,
     }

@@ -21,6 +21,9 @@ const DEP_SECTIONS: &[(&str, DependencyKind)] = &[
     ("dependencies", DependencyKind::Normal),
     ("dev-dependencies", DependencyKind::Dev),
     ("build-dependencies", DependencyKind::Build),
+    // Cargo still accepts the older spellings.
+    ("dev_dependencies", DependencyKind::Dev),
+    ("build_dependencies", DependencyKind::Build),
 ];
 
 impl Parser for CargoTomlParser {
@@ -182,8 +185,18 @@ pub(super) fn collect_dependencies(
     starts: &[usize],
     items: &mut Vec<Item>,
 ) {
-    for (name, item) in table.iter() {
-        if let Some(parsed) = parse_dependency(name, item, kind, starts) {
+    for (key, item) in table.iter() {
+        if let Some(mut parsed) = parse_dependency(key, item, kind, starts) {
+            // `key = { package = "published" }` is a crate used under another name.
+            let published = item
+                .as_table_like()
+                .and_then(|t| t.get("package"))
+                .and_then(TomlItem::as_str)
+                .filter(|published| *published != key);
+            if let Some(published) = published {
+                parsed.alias = Some(key.to_owned());
+                published.clone_into(&mut parsed.name);
+            }
             items.push(parsed);
         }
     }
@@ -271,6 +284,7 @@ fn make_item(
         version_col_start: col_start,
         version_col_end: col_end,
         registry,
+        alias: None,
         locked_version: None,
         kind,
     }
@@ -285,6 +299,7 @@ fn skip_item(name: &str, source: PackageSource, kind: DependencyKind) -> Item {
         version_col_start: 0,
         version_col_end: 0,
         registry: None,
+        alias: None,
         locked_version: None,
         kind,
     }

@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::ManifestKind;
-use dependable_fetch::core::{Item, apply_lockfile, parse, parse_dart_pubspec_lock};
+use dependable_fetch::core::{Item, parse};
+use dependable_fetch::{ManifestKind, project_lock};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20,9 +20,15 @@ fn slice<'a>(content: &'a str, item: &Item) -> &'a str {
 #[test]
 fn parses_pubspec_yaml_and_lockfile() {
     let manifest = std::fs::read_to_string(fixture("sample-dart/pubspec.yaml")).unwrap();
-    let lock = std::fs::read_to_string(fixture("sample-dart/pubspec.lock")).unwrap();
     let mut parsed = parse(ManifestKind::PubspecYaml, &manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_dart_pubspec_lock(&lock).unwrap());
+    project_lock(
+        &fixture("sample-dart/pubspec.yaml"),
+        ManifestKind::PubspecYaml,
+        &manifest,
+    )
+    .unwrap()
+    .expect("its lockfile governs it")
+    .annotate(&mut parsed.items, ManifestKind::PubspecYaml.ecosystem());
 
     // Only registry deps — `flutter`/`flutter_test` (SDK) and `local_pkg` (path)
     // are skipped.

@@ -61,6 +61,7 @@ impl Parser for PubspecYamlParser {
                     version_col_start: value_col,
                     version_col_end: value_col + version.len(),
                     registry: None,
+                    alias: None,
                     locked_version: None,
                     kind,
                 });

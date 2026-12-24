@@ -45,6 +45,7 @@ impl Parser for ComposerJsonParser {
                     version_col_start: col_start,
                     version_col_end: col_end,
                     registry: None,
+                    alias: None,
                     locked_version: None,
                     kind: *kind,
                 });

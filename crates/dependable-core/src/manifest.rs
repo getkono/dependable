@@ -145,11 +145,15 @@ impl ManifestKind {
     pub fn lockfiles(self) -> &'static [LockfileKind] {
         match self {
             ManifestKind::CargoToml => &[LockfileKind::CargoLock],
-            // `package-lock.json` first: a repository carrying both has been
-            // through a migration, and npm's is what every existing caller
-            // already resolved to. A bun-only project has only `bun.lock`, so
-            // the order costs it nothing.
-            ManifestKind::PackageJson => &[LockfileKind::PackageLockJson, LockfileKind::BunLock],
+            // npm reads a shrinkwrap in preference to its own lockfile.
+            ManifestKind::PackageJson => &[
+                LockfileKind::NpmShrinkwrap,
+                LockfileKind::PackageLockJson,
+                LockfileKind::PnpmLock,
+                LockfileKind::BunLock,
+            ],
+            ManifestKind::PnpmWorkspaceYaml => &[LockfileKind::PnpmLock],
+            ManifestKind::PyprojectToml => &[LockfileKind::UvLock, LockfileKind::PoetryLock],
             ManifestKind::ComposerJson => &[LockfileKind::ComposerLock],
             ManifestKind::PubspecYaml => &[LockfileKind::PubspecLock],
             ManifestKind::MixExs => &[LockfileKind::MixLock],
@@ -179,6 +183,18 @@ impl ManifestKind {
                          npm, pnpm and Bun lockfiles are supported.",
                 },
             ],
+            ManifestKind::PyprojectToml => &[
+                UnreadableLockfile {
+                    file_name: "pdm.lock",
+                    reason: "pdm.lock is not supported, so the installed versions are unknown. \
+                         uv and Poetry lockfiles are supported.",
+                },
+                UnreadableLockfile {
+                    file_name: "Pipfile.lock",
+                    reason: "Pipfile.lock is not supported, so the installed versions are \
+                         unknown. uv and Poetry lockfiles are supported.",
+                },
+            ],
             _ => &[],
         }
     }
@@ -195,6 +211,7 @@ impl ManifestKind {
     pub fn unreadable_manifests(self) -> &'static [UnreadableManifest] {
         match self {
             ManifestKind::GradleVersionCatalog => GRADLE_BUILD_SCRIPTS,
+            ManifestKind::PyprojectToml => PYTHON_MANIFESTS,
             _ => &[],
         }
     }
@@ -406,13 +423,51 @@ const GRADLE_BUILD_SCRIPTS: &[UnreadableManifest] = &[
     },
 ];
 
+/// Python's older manifests. A `setup.py` or `setup.cfg` that declares nothing is not
+/// one of these; see [`setup_declares_nothing`](crate::setup_declares_nothing).
+const PYTHON_MANIFESTS: &[UnreadableManifest] = &[
+    UnreadableManifest {
+        file_name: "setup.py",
+        reason: "a Python program, which cannot be read without executing it. \
+                 Declare dependencies in `pyproject.toml` to have them checked.",
+        superseded_by: &[],
+        build_root_markers: &[],
+        subproject_markers: &[],
+        ecosystem: Ecosystem::Python,
+    },
+    UnreadableManifest {
+        file_name: "setup.cfg",
+        reason: "setup.cfg is not supported. Declare dependencies in \
+                 `pyproject.toml` to have them checked.",
+        superseded_by: &[],
+        build_root_markers: &[],
+        subproject_markers: &[],
+        ecosystem: Ecosystem::Python,
+    },
+    UnreadableManifest {
+        file_name: "Pipfile",
+        reason: "Pipfile is not supported. `pyproject.toml` with uv or Poetry, and \
+                 `requirements.txt`, are.",
+        superseded_by: &[],
+        build_root_markers: &[],
+        subproject_markers: &[],
+        ecosystem: Ecosystem::Python,
+    },
+];
+
 /// Every manifest format recognised but unreadable, whichever ecosystem produces it.
 ///
 /// What a directory scan looks for, since it is asking about files on disk rather
 /// than about a manifest kind it has already identified. A kind's own entries are
 /// reachable through [`ManifestKind::unreadable_manifests`]; a second ecosystem
 /// adding a group here must add it to both.
-pub const UNREADABLE_MANIFESTS: &[UnreadableManifest] = GRADLE_BUILD_SCRIPTS;
+pub const UNREADABLE_MANIFESTS: &[UnreadableManifest] = &[
+    GRADLE_BUILD_SCRIPTS[0],
+    GRADLE_BUILD_SCRIPTS[1],
+    PYTHON_MANIFESTS[0],
+    PYTHON_MANIFESTS[1],
+    PYTHON_MANIFESTS[2],
+];
 
 /// A manifest format we recognise but cannot read, and what to do about it.
 ///
@@ -475,6 +530,14 @@ pub enum LockfileKind {
     CargoLock,
     /// npm's `package-lock.json`.
     PackageLockJson,
+    /// npm's `npm-shrinkwrap.json`: the same format, published with the package.
+    NpmShrinkwrap,
+    /// pnpm's `pnpm-lock.yaml`.
+    PnpmLock,
+    /// uv's `uv.lock`.
+    UvLock,
+    /// Poetry's `poetry.lock`.
+    PoetryLock,
     /// Bun's text lockfile, `bun.lock`.
     ///
     /// Bun's older binary format, `bun.lockb`, is deliberately absent: it is not
@@ -495,12 +558,33 @@ pub enum LockfileKind {
 }
 
 impl LockfileKind {
+    /// The kind of manifest it locks.
+    #[must_use]
+    pub fn manifest_kind(self) -> ManifestKind {
+        match self {
+            LockfileKind::CargoLock => ManifestKind::CargoToml,
+            LockfileKind::PackageLockJson
+            | LockfileKind::NpmShrinkwrap
+            | LockfileKind::PnpmLock
+            | LockfileKind::BunLock => ManifestKind::PackageJson,
+            LockfileKind::UvLock | LockfileKind::PoetryLock => ManifestKind::PyprojectToml,
+            LockfileKind::ComposerLock => ManifestKind::ComposerJson,
+            LockfileKind::PubspecLock => ManifestKind::PubspecYaml,
+            LockfileKind::MixLock => ManifestKind::MixExs,
+            LockfileKind::PackageResolved => ManifestKind::PackageSwift,
+        }
+    }
+
     /// The file name this kind is written to.
     #[must_use]
     pub fn file_name(self) -> &'static str {
         match self {
             LockfileKind::CargoLock => "Cargo.lock",
             LockfileKind::PackageLockJson => "package-lock.json",
+            LockfileKind::NpmShrinkwrap => "npm-shrinkwrap.json",
+            LockfileKind::PnpmLock => "pnpm-lock.yaml",
+            LockfileKind::UvLock => "uv.lock",
+            LockfileKind::PoetryLock => "poetry.lock",
             LockfileKind::BunLock => "bun.lock",
             LockfileKind::ComposerLock => "composer.lock",
             LockfileKind::PubspecLock => "pubspec.lock",
@@ -514,7 +598,7 @@ impl LockfileKind {
     ///
     /// False for every format whose manifest is readable data: there the lockfile
     /// only supplies resolved versions, and
-    /// [`apply_lockfile`](crate::lockfiles::apply_lockfile) annotates existing items
+    /// [`ResolvedLockfile::locate`](crate::lockfiles::ResolvedLockfile::locate) annotates existing items
     /// and never inserts. Swift is the exception — `Package.swift` is executable
     /// Swift and is deliberately not read — so `Package.resolved` is the only honest
     /// record of what the project depends on, and a caller has to take items *from*
@@ -531,6 +615,10 @@ impl LockfileKind {
         [
             LockfileKind::CargoLock,
             LockfileKind::PackageLockJson,
+            LockfileKind::NpmShrinkwrap,
+            LockfileKind::PnpmLock,
+            LockfileKind::UvLock,
+            LockfileKind::PoetryLock,
             LockfileKind::BunLock,
             LockfileKind::ComposerLock,
             LockfileKind::PubspecLock,
@@ -611,7 +699,12 @@ mod tests {
         assert_eq!(names(ManifestKind::CargoToml), ["Cargo.lock"]);
         assert_eq!(
             names(ManifestKind::PackageJson),
-            ["package-lock.json", "bun.lock"]
+            [
+                "npm-shrinkwrap.json",
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "bun.lock"
+            ]
         );
         assert_eq!(names(ManifestKind::ComposerJson), ["composer.lock"]);
         assert_eq!(names(ManifestKind::PubspecYaml), ["pubspec.lock"]);

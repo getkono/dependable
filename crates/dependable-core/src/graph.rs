@@ -708,7 +708,7 @@ fn classify(name: &str, source: Option<&str>, workspace_names: &HashSet<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lockfiles::parse_cargo_lock_graph;
+    use crate::lockfiles::parse_cargo_lock;
 
     fn names(set: &[&str]) -> HashSet<String> {
         set.iter().map(|s| (*s).to_owned()).collect()
@@ -787,7 +787,7 @@ source = "git+https://example.com/g#abc"
 name = "localdep"
 version = "0.1.0"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app", "lib"]), &["app".into()]);
         let kind = |name: &str| g.nodes().iter().find(|n| n.name == name).unwrap().kind;
         assert_eq!(kind("app"), NodeKind::Workspace);
@@ -816,7 +816,7 @@ name = "b"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["a", "b"]), &["a".into()]);
         let kind_at = |version: &str| {
             g.nodes()
@@ -846,7 +846,7 @@ name = "b"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(
             &resolved,
             &names(&["a", "b"]),
@@ -889,7 +889,7 @@ name = "dep"
 version = "2.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app"]), &["dep".into()]);
         assert_eq!(g.roots().len(), 2);
     }
@@ -912,7 +912,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app", "lib"]), &["app".into()]);
         let tree = g.tree(&TreeOptions::default());
         assert_eq!(
@@ -950,7 +950,7 @@ name = "d"
 version = "0.1.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app"]), &["app".into()]);
         let flat = flatten(&g, &g.tree(&TreeOptions::default()));
         // d expanded once (under b), deduped once (under c).
@@ -1004,7 +1004,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(
             &resolved,
             &names(&["a", "b"]),
@@ -1055,7 +1055,7 @@ dependencies = ["b"]
 name = "b"
 version = "0.1.0"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(
             &resolved,
             &names(&["a", "b"]),
@@ -1098,7 +1098,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(
             &resolved,
             &names(&["a", "b"]),
@@ -1134,7 +1134,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(
             &resolved,
             &names(&["a", "b"]),
@@ -1167,7 +1167,7 @@ name = "b"
 version = "0.1.0"
 dependencies = ["a"]
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["a", "b"]), &["a".into()]);
         // Must not hang; even with dedupe off the back-edge is cut.
         let flat = flatten(
@@ -1206,7 +1206,7 @@ name = "dep"
 version = "2.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app"]), &["app".into()]);
         let flat = flatten(&g, &g.tree(&TreeOptions::default()));
         assert!(flat.contains(&("dep", "1.0.0", false)));
@@ -1231,7 +1231,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app", "lib"]), &["app".into()]);
         let roots_only = g.tree(&TreeOptions {
             max_depth: Some(0),
@@ -1270,7 +1270,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let g =
             DependencyGraph::from_resolved(&resolved, &names(&["app", "lib"]), &["serde".into()]);
         let inv = g.inverted();

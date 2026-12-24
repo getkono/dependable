@@ -18,7 +18,7 @@ pub mod table;
 pub mod text;
 pub mod tree;
 
-/// The check results for a single manifest.
+/// The check results for a single manifest, or for everything a lockfile installs.
 pub struct ManifestReport {
     pub path: PathBuf,
     pub ecosystem: Ecosystem,
@@ -35,6 +35,11 @@ pub struct ManifestReport {
     /// "nothing was found wrong" and "nothing was looked at" must not share an
     /// exit code.
     pub dependencies_unread: bool,
+    /// The lockfile that supplied the installed versions.
+    pub lockfile: Option<PathBuf>,
+    /// For a lockfile, how many packages it holds; [`Self::results`] has only the
+    /// vulnerable ones no manifest already reports. `None` for a manifest.
+    pub locked_packages: Option<usize>,
 }
 
 /// Aggregate status counts across one or more reports.
@@ -109,7 +114,10 @@ impl Summary {
                 }
             }
         }
-        s.manifests = reports.len();
+        s.manifests = reports
+            .iter()
+            .filter(|r| r.locked_packages.is_none())
+            .count();
         s.manifests_unread = reports.iter().filter(|r| r.dependencies_unread).count();
         s.unique_packages = unique.len();
         s
@@ -168,6 +176,16 @@ pub fn posix(path: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// ` (via app 0.1.0 > middle 2.0.0)` for a package something else pulls in.
+#[must_use]
+pub fn via_note(result: &CheckResult) -> String {
+    if result.via.is_empty() {
+        String::new()
+    } else {
+        format!(" (via {})", printable(&result.via.join(" > ")))
+    }
 }
 
 /// The version to display as "current": the locked version, else the declared
@@ -250,6 +268,8 @@ mod tests {
                 .collect(),
             workspace_root: None,
             dependencies_unread: false,
+            lockfile: None,
+            locked_packages: None,
         }
     }
 

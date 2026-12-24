@@ -9,8 +9,12 @@ use crate::ecosystem::Ecosystem;
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Item {
-    /// Package name as declared in the manifest.
+    /// The name the package is published under.
     pub name: String,
+    /// The name it is declared and imported under, when that is not the published
+    /// [`name`](Self::name): Cargo's `foo = { package = "bar" }`, npm's
+    /// `"foo": "npm:bar@1"`.
+    pub alias: Option<String>,
     /// Version constraint exactly as written (e.g. `"^1.2.3"`, `"=1.0.0"`).
     pub version_constraint: String,
     /// Source qualifier; non-registry sources are skipped for version checks.
@@ -30,6 +34,29 @@ pub struct Item {
 }
 
 impl Item {
+    /// A package known from a lockfile alone, with no manifest declaring it.
+    #[must_use]
+    pub fn locked(name: impl Into<String>, version: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            alias: None,
+            version_constraint: version.clone().unwrap_or_default(),
+            source: PackageSource::Locked,
+            version_line: 0,
+            version_col_start: 0,
+            version_col_end: 0,
+            registry: None,
+            locked_version: version,
+            kind: DependencyKind::Indirect,
+        }
+    }
+
+    /// The name the manifest declares it under: the alias, else the published name.
+    #[must_use]
+    pub fn declared_name(&self) -> &str {
+        self.alias.as_deref().unwrap_or(&self.name)
+    }
+
     /// Whether the author pinned this dependency to one release, which is what
     /// keeps a plain `fix` from moving it (only `--all` does).
     ///

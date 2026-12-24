@@ -55,6 +55,9 @@ pub struct CheckResult {
     /// rather than re-derived from the message, because the message cannot answer it and
     /// a gate turns on the answer.
     pub error_origin: ErrorOrigin,
+    /// The packages that pull this one in, outermost first and each `name version`.
+    /// Filled for packages read from a lockfile; empty for a declared dependency.
+    pub via: Vec<String>,
 }
 
 impl CheckResult {
@@ -72,6 +75,7 @@ impl CheckResult {
             all_vulnerabilities: HashMap::new(),
             advisories: Vec::new(),
             license: None,
+            via: Vec::new(),
             // Unrecorded provenance is not evidence that a registry answered, and the
             // safe reading of "we do not know" is the one that keeps a gate failing.
             error_origin: match &status {
@@ -110,6 +114,7 @@ impl CheckResult {
             all_vulnerabilities: HashMap::new(),
             advisories: Vec::new(),
             license: None,
+            via: Vec::new(),
             error_origin: match &eval.status {
                 DependencyStatus::Error(_) => ErrorOrigin::Local,
                 _ => ErrorOrigin::None,
@@ -776,6 +781,7 @@ mod tests {
             version_col_start: 0,
             version_col_end: 0,
             registry: None,
+            alias: None,
             locked_version: None,
             kind: DependencyKind::Normal,
         }

@@ -23,12 +23,19 @@ local-thing = { path = "../local" }
 // only available version (-> UpToDate, unless OSV flags it).
 const LOCK: &str = r#"
 [[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["serde", "time"]
+
+[[package]]
 name = "serde"
 version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "time"
 version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 "#;
 
 /// Drop Windows' `\\?\` extended-length prefix, which `canonicalize` applies and the
@@ -136,7 +143,7 @@ async fn a_vulnerable_result_drops_the_error_origin_of_its_failed_fetch() {
         .check_manifest(
             ManifestKind::CargoToml,
             "[dependencies]\ntime = \"0.2\"\n",
-            Some("[[package]]\nname = \"time\"\nversion = \"0.2.7\"\n"),
+            Some("[[package]]\nname = \"time\"\nversion = \"0.2.7\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
         )
         .await
         .unwrap();
@@ -244,7 +251,7 @@ async fn check_package_json_with_lockfile() {
         .unwrap();
 
     let manifest = r#"{ "dependencies": { "react": "^18.0.0", "local": "file:../x" } }"#;
-    let lock = r#"{ "packages": { "node_modules/react": { "version": "18.0.0" } } }"#;
+    let lock = r#"{ "lockfileVersion": 3, "packages": { "": {"dependencies":{"react":"^18.0.0"}}, "node_modules/react": { "version": "18.0.0", "resolved": "https://registry.npmjs.org/react/-/react-18.0.0.tgz" } } }"#;
     let check = checker
         .check_manifest(ManifestKind::PackageJson, manifest, Some(lock))
         .await

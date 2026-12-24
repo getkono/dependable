@@ -35,6 +35,7 @@ pub use cargo_package::{
 pub use cargo_toml::{CargoTomlParser, parse_cargo_config};
 pub use cargo_workspace::{
     WorkspaceDecl, parse_package_name, parse_workspace, resolve_workspace_inheritance,
+    workspace_pointer,
 };
 pub use composer_json::ComposerJsonParser;
 pub use csproj::CsprojParser;
@@ -48,7 +49,7 @@ pub use pnpm_workspace::PnpmWorkspaceParser;
 pub use pom_xml::PomXmlParser;
 pub use project::{ProjectMeta, ProjectRole, parse_project};
 pub use pubspec_yaml::PubspecYamlParser;
-pub use pyproject_toml::PyprojectTomlParser;
+pub use pyproject_toml::{PyprojectTomlParser, setup_declares_nothing};
 pub use requirements_txt::RequirementsTxtParser;
 
 /// A pure manifest parser: `&str` in, structured data out, no side effects.

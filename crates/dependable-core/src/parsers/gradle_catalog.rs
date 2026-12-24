@@ -328,6 +328,7 @@ fn positioned(name: &str, version: &Located, starts: &[usize]) -> Item {
         version_col_start: col_start,
         version_col_end: col_start + version.span.len(),
         registry: None,
+        alias: None,
         locked_version: None,
         kind: version.kind,
     }
@@ -346,6 +347,7 @@ fn inherited(name: &str, version: &Located) -> Item {
         version_col_start: 0,
         version_col_end: 0,
         registry: None,
+        alias: None,
         locked_version: None,
         kind: version.kind,
     }

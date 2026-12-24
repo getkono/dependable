@@ -14,3 +14,5 @@ regex.workspace = true
 serde.workspace = true
 semver.workspace = true
 thiserror.workspace = true
+serde_json.workspace = true
+saphyr-parser.workspace = true

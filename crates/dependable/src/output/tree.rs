@@ -359,7 +359,7 @@ fn dot(graph: &DependencyGraph, nested: &BTreeMap<usize, PathBuf>, opts: &TreeOp
 mod tests {
     use super::*;
     use dependable_fetch::DependencyGraph;
-    use dependable_fetch::core::{LockedPackage, ResolvedLockfile, parse_cargo_lock_graph};
+    use dependable_fetch::core::{LockedPackage, ResolvedLockfile, parse_cargo_lock};
 
     /// A scan with no nested workspace root, which is every graph but the one
     /// [`nested_crates_are_marked_in_every_format`] builds.
@@ -385,7 +385,7 @@ name = "serde_derive"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let names = ["app".to_owned()].into_iter().collect();
         DependencyGraph::from_resolved(&resolved, &names, &["app".to_owned()])
     }
@@ -493,7 +493,7 @@ name = "serde"
 version = "1.0.0"
 source = "registry+https://x"
 "#;
-        let resolved = parse_cargo_lock_graph(lock).unwrap();
+        let resolved = parse_cargo_lock(lock).unwrap();
         let names = ["app".to_owned(), "lib".to_owned()].into_iter().collect();
         DependencyGraph::from_resolved(&resolved, &names, &["app".to_owned(), "lib".to_owned()])
     }
@@ -557,7 +557,7 @@ source = "registry+https://x"
             }
             lock.push('\n');
         }
-        let resolved = parse_cargo_lock_graph(&lock).unwrap();
+        let resolved = parse_cargo_lock(&lock).unwrap();
         let names = ["c0".to_owned()].into_iter().collect();
         DependencyGraph::from_resolved(&resolved, &names, &["c0".to_owned()])
     }
@@ -637,7 +637,7 @@ source = "registry+https://x"
     #[test]
     fn an_empty_version_in_a_lockfile_is_never_rendered_as_a_version() {
         let graph = {
-            let lock = parse_cargo_lock_graph(
+            let lock = parse_cargo_lock(
                 r#"
 [[package]]
 name = "app"

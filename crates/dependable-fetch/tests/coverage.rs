@@ -59,7 +59,7 @@ fn project(deps: &str, lock: Option<&str>) -> tempfile::TempDir {
     dir
 }
 
-const TIME_LOCK: &str = "version = 4\n\n[[package]]\nname = \"time\"\nversion = \"0.1.45\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+const TIME_LOCK: &str = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"time\"]\n\n[[package]]\nname = \"time\"\nversion = \"0.1.45\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
 
 fn kinds(check: &ManifestCheck) -> Vec<GapKind> {
     check.coverage.gaps().iter().map(|gap| gap.kind).collect()

@@ -58,6 +58,7 @@ impl Parser for CsprojParser {
                 version_col_start,
                 version_col_end: version_col_start + (range.end - range.start),
                 registry: None,
+                alias: None,
                 locked_version: None,
                 kind,
             });

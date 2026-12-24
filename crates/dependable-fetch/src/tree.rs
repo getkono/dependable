@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 use dependable_core::{
     CargoTomlParser, DependencyGraph, DependencyKind, Ecosystem, Item, LockedPackage, LockfileKind,
     ManifestKind, NodeKind, PackageSource, ParseError, Parser, ResolvedLockfile, exact_pin, parse,
-    parse_bun_lock_graph, parse_cargo_lock_graph, parse_composer_lock_graph, parse_mix_lock_graph,
-    parse_package_lock_graph, parse_package_name, parse_project, parse_workspace,
+    parse_cargo_lock, parse_lockfile, parse_package_name, parse_project, parse_workspace,
     resolve_workspace_inheritance,
 };
 use thiserror::Error;
@@ -160,7 +159,7 @@ pub fn build_workspace_graph(
         .first()
         .map_or("Cargo.lock", |lockfile| lockfile.file_name());
     if let Ok(lock_content) = std::fs::read_to_string(root_dir.join(lock_name)) {
-        let resolved = parse_cargo_lock_graph(&lock_content)?;
+        let resolved = parse_cargo_lock(&lock_content)?;
         let graph = DependencyGraph::from_resolved(&resolved, &workspace_names, &roots);
         return Ok(WorkspaceGraph {
             nested_roots: nested_roots(&graph, &members, &scopes, &root_dir),
@@ -671,7 +670,7 @@ pub fn build_project_graph(
 
     // The manifest has *a* format we can read edges from, but the one actually
     // on disk may not be it.
-    let Some(parser) = graph_parser(lock_kind) else {
+    if !has_edges(lock_kind) {
         let graph = direct_graph(
             &root_name,
             root_version.as_deref(),
@@ -690,7 +689,7 @@ pub fn build_project_graph(
     // A lockfile we cannot read is not a reason to fail the command. The manifests still
     // describe the direct dependencies, and `UnreadableLockfile` is how the caller tells
     // the user that a lockfile is sitting there unread — which is the actionable half.
-    let resolved = match parser(&read(&lock_path)?) {
+    let resolved = match parse_lockfile(lock_kind, &read(&lock_path)?) {
         Ok(resolved) => resolved,
         Err(_) => {
             let graph = direct_graph(
@@ -716,22 +715,12 @@ pub fn build_project_graph(
     })
 }
 
-/// A lockfile parser that preserves dependency edges.
-type GraphParser = fn(&str) -> Result<ResolvedLockfile, ParseError>;
-
-/// The graph-preserving parser for a lockfile, or `None` when that format
-/// cannot express edges (Dart's `pubspec.lock`) or has no parser yet.
-///
-/// Keyed on the lockfile rather than the manifest: two lockfiles for the same
-/// ecosystem are different formats and need different parsers.
-fn graph_parser(kind: LockfileKind) -> Option<GraphParser> {
-    match kind {
-        LockfileKind::PackageLockJson => Some(parse_package_lock_graph),
-        LockfileKind::BunLock => Some(parse_bun_lock_graph),
-        LockfileKind::ComposerLock => Some(parse_composer_lock_graph),
-        LockfileKind::MixLock => Some(parse_mix_lock_graph),
-        _ => None,
-    }
+/// Whether a lockfile format records edges.
+fn has_edges(kind: LockfileKind) -> bool {
+    !matches!(
+        kind,
+        LockfileKind::PubspecLock | LockfileKind::PackageResolved
+    )
 }
 
 /// Whether any lockfile this manifest kind may have can express edges.
@@ -739,9 +728,7 @@ fn graph_parser(kind: LockfileKind) -> Option<GraphParser> {
 /// Asked before looking on disk so that an ecosystem which could never produce
 /// a resolved graph says so, rather than reporting the lockfile as missing.
 fn has_graph_parser(kind: ManifestKind) -> bool {
-    kind.lockfiles()
-        .iter()
-        .any(|lockfile| graph_parser(*lockfile).is_some())
+    kind.lockfiles().iter().any(|lockfile| has_edges(*lockfile))
 }
 
 /// Ensure the project itself is a node, so the graph has a root to render from.

@@ -12,15 +12,15 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use dependable_fetch::core::{
     AlternateRegistryDecl, Coverage, Gap, GapKind, NpmrcConfig, PackageField, ProjectMeta,
-    apply_lockfile, lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project,
-    parse_workspace, resolve_workspace_inheritance,
+    lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project, parse_workspace,
+    resolve_workspace_inheritance,
 };
 use dependable_fetch::{
     CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
-    Item, JsrFetcher, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher, PackageSource,
-    PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher, ScopedRegistry,
-    TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client, build_workspace_graph,
-    workspace_root_of, workspace_source,
+    Item, JsrFetcher, LockfileKind, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher,
+    PackageSource, PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher,
+    ScopedRegistry, TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client,
+    build_workspace_graph, workspace_root_of, workspace_source,
 };
 use dependable_tui::TuiOptions;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -160,6 +160,15 @@ fn policy_requires_licenses(cfg: &Config) -> bool {
 /// Adapts the library [`Checker`] to the CLI's per-manifest report shape.
 struct Engine {
     checker: Checker,
+    scan_lockfiles: bool,
+}
+
+/// What checking a set of files produced.
+struct Checked {
+    reports: Vec<ManifestReport>,
+    coverage: Coverage,
+    /// The manifests left out because their ecosystem is switched off.
+    skipped: Vec<PathBuf>,
 }
 
 impl Engine {
@@ -307,7 +316,10 @@ impl Engine {
             builder = builder.on_progress(progress_sink());
         }
         let checker = builder.build().context("building checker")?;
-        Ok(Self { checker })
+        Ok(Self {
+            checker,
+            scan_lockfiles: settings.check_lockfile,
+        })
     }
 
     /// Check one manifest. The ledger is always returned; the report is `None` when the
@@ -335,6 +347,8 @@ impl Engine {
                     results: check.results,
                     workspace_root: check.workspace_root,
                     dependencies_unread,
+                    lockfile: check.lockfile,
+                    locked_packages: check.locked_packages,
                 };
                 let coverage = check.coverage.map_paths(|path| base.label(path));
                 return (Some(report), coverage);
@@ -366,6 +380,104 @@ impl Engine {
         let label = base.label(&path.to_string_lossy());
         coverage.record(Gap::new(kind, label, detail));
         (None, coverage)
+    }
+}
+
+impl Engine {
+    /// Check every manifest, then everything each lockfile installs.
+    ///
+    /// A lockfile is scanned when it was discovered or when it governs one of the
+    /// manifests. What a manifest already reported is not repeated for its lockfile.
+    async fn check_all(&self, found: &Selection, base: &Base) -> Checked {
+        let mut out = Checked {
+            reports: Vec::new(),
+            coverage: Coverage::new(),
+            skipped: Vec::new(),
+        };
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+        // Each lockfile once, with the reports of the manifests it governs.
+        let mut lockfiles: BTreeMap<PathBuf, (PathBuf, Vec<usize>)> = BTreeMap::new();
+        let mut ledgers = Vec::new();
+        for path in &found.lockfiles {
+            lockfiles.insert(real(path), (path.clone(), Vec::new()));
+        }
+        for manifest in &found.manifests {
+            let (report, coverage) = self.check_manifest(manifest, base).await;
+            let Some(report) = report else {
+                if coverage.is_complete() {
+                    out.skipped.push(manifest.clone());
+                }
+                out.coverage.merge(coverage);
+                continue;
+            };
+            if let Some(path) = &report.lockfile {
+                let entry = lockfiles
+                    .entry(real(path))
+                    .or_insert_with(|| (path.clone(), Vec::new()));
+                entry.1.push(out.reports.len());
+            }
+            out.reports.push(report);
+            ledgers.push(coverage);
+        }
+        if self.scan_lockfiles {
+            let mut scanned = Vec::new();
+            for (path, governed) in lockfiles.values() {
+                // This one *is* its manifest's dependency list, already checked there.
+                let listed = LockfileKind::detect(path).is_some_and(|k| k.is_dependency_source());
+                if listed && !governed.is_empty() {
+                    continue;
+                }
+                let Ok(check) = self.checker.check_lockfile(path).await else {
+                    // Its ecosystem is switched off.
+                    continue;
+                };
+                for warning in &check.warnings {
+                    eprintln!("warning: {} — {}", path.display(), printable(warning));
+                }
+                let mut results = check.results;
+                results.retain(|row| {
+                    !governed.iter().any(|&i| {
+                        out.reports[i].results.iter().any(|seen| {
+                            seen.status == row.status
+                                && seen.item.name == row.item.name
+                                && seen.item.locked_version == row.item.locked_version
+                        })
+                    })
+                });
+                let coverage = check.coverage.map_paths(|path| base.label(path));
+                for &i in governed {
+                    ledgers[i].retain_gaps(|gap| {
+                        let Some(package) = &gap.package else {
+                            return true;
+                        };
+                        !coverage.gaps().iter().any(|own| {
+                            own.kind == gap.kind
+                                && own.package.as_ref().is_some_and(|known| {
+                                    // A git dependency states no version in a manifest.
+                                    known.name == package.name
+                                        && (package.version.is_none()
+                                            || known.version == package.version)
+                                })
+                        })
+                    });
+                }
+                out.coverage.merge(coverage);
+                scanned.push(ManifestReport {
+                    path: path.clone(),
+                    ecosystem: check.ecosystem,
+                    results,
+                    workspace_root: None,
+                    dependencies_unread: false,
+                    lockfile: None,
+                    locked_packages: check.locked_packages,
+                });
+            }
+            out.reports.extend(scanned);
+        }
+        for ledger in ledgers {
+            out.coverage.merge(ledger);
+        }
+        out
     }
 }
 
@@ -575,7 +687,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     }
 
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let (manifests, gaps) = collect_manifests(
+    let mut found = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         settings.depth,
@@ -585,26 +697,25 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     )?;
     let fail_on = settings.fail_on;
     let mut coverage = Coverage::new();
-    for gap in gaps {
+    for gap in std::mem::take(&mut found.gaps) {
         coverage.record(gap);
     }
     let mut coverage = coverage.map_paths(|path| base.label(path));
     let mut reports = Vec::new();
-    if manifests.is_empty() {
+    let nothing = found.manifests.is_empty() && found.lockfiles.is_empty();
+    if nothing {
         report_no_manifests(&ecosystems);
     } else {
         let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
-        for manifest in &manifests {
-            let (report, found) = engine.check_manifest(manifest, &base).await;
-            coverage.merge(found);
-            reports.extend(report);
-        }
+        let checked = engine.check_all(&found, &base).await;
+        coverage.merge(checked.coverage);
+        reports = checked.reports;
     }
     let verdict = Verdict::new(&reports, coverage, &exceptions);
 
     // An empty selection still owes a machine-readable format a document. A person
     // wants the line `report_no_manifests` just printed instead.
-    if !manifests.is_empty() || !matches!(args.format, CheckFormat::Table | CheckFormat::Text) {
+    if !nothing || !matches!(args.format, CheckFormat::Table | CheckFormat::Text) {
         output::render(args.format, &reports, &verdict, args.quiet)?;
     }
     // On stderr whatever the format, and under `--quiet`: what was not verified is the
@@ -876,7 +987,9 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
     let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
     let cfg = read_config(args.config.as_deref(), &project)?.config;
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let (manifests, gaps) = collect_manifests(
+    let Selection {
+        manifests, gaps, ..
+    } = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         args.depth,
@@ -964,8 +1077,19 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
                 resolve_workspace_inheritance(&mut parsed.items, &declarations)
             })
             .unwrap_or_default();
-        let lockfile =
-            apply_nearest_lockfile(manifest, kind, &root, !args.no_lock_file, &mut parsed.items);
+        let lockfile = apply_lockfile(
+            manifest,
+            kind,
+            &content,
+            &root,
+            !args.no_lock_file,
+            &mut parsed.items,
+        )
+        .unwrap_or_else(|why| {
+            eprintln!("warning: {}", printable(&why));
+            incomplete = true;
+            None
+        });
         let meta = parse_project(kind, &content);
         let (version, version_inherited) = resolve_version(manifest, kind, &content, &meta);
 
@@ -1009,48 +1133,41 @@ fn inventory_code(incomplete: bool) -> ExitCode {
     }
 }
 
-/// Apply the nearest lockfile at or above the manifest, returning its path relative to
-/// `root` when one was read.
+/// Fill in the locked versions from the lockfile governing `manifest`, returning its path
+/// relative to `root`. A lockfile that would govern it and cannot be used is an error, in
+/// words.
 ///
-/// A workspace keeps one lockfile at its root, so a member's locked versions are only
-/// found by walking up. The walk stops at the repository root (the first ancestor
-/// holding a `.git`) so a stray lockfile outside the project is never read, and the
-/// path that was used is reported rather than assumed.
-///
-/// # `annotations`
-/// `--no-lock-file` clears this, and it governs **only** the annotating half. The flag
-/// is documented as "ignore sibling lockfiles (do not report locked versions)": it
-/// suppresses the `locked_at` column, which is an annotation on a list the manifest
-/// already produced. A `Package.resolved` is not that — it *is* the list, because a
-/// `Package.swift` is a program this tool declines to read. Honouring the flag there
-/// would not withhold a version column, it would report a Swift project as depending
-/// on nothing at all, which is the inversion this ecosystem's support exists to
-/// prevent. So a dependency-source lockfile is read regardless, and the flag keeps
-/// exactly the meaning its help text claims.
-fn apply_nearest_lockfile(
+/// `annotations` is off under `--no-lock-file`. A `Package.resolved` is read regardless:
+/// it is the dependency list, and without it a Swift project would seem to have none.
+fn apply_lockfile(
     manifest: &Path,
     kind: ManifestKind,
+    content: &str,
     root: &Path,
     annotations: bool,
     items: &mut Vec<Item>,
-) -> Option<PathBuf> {
-    // One lockfile *is* the dependency list rather than an annotation on one: a
-    // `Package.swift` is a program this tool declines to read, so its
-    // `Package.resolved` is where the dependencies come from. Without this branch
-    // `list` reports a Swift project as depending on nothing.
+) -> Result<Option<PathBuf>, String> {
     if let Some((path, lock_kind)) = dependable_fetch::locate_lockfile(manifest, kind)
         && lock_kind.is_dependency_source()
     {
-        let content = std::fs::read_to_string(&path).ok()?;
-        items.extend(lockfile_items(lock_kind, &content)?);
-        return Some(relative_to(root, &path));
+        let pins = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|content| lockfile_items(lock_kind, &content));
+        return Ok(pins.map(|pins| {
+            items.extend(pins);
+            relative_to(root, &path)
+        }));
     }
     if !annotations {
-        return None;
+        return Ok(None);
     }
-    let (path, resolved) = dependable_fetch::find_lockfile(manifest, kind)?;
-    apply_lockfile(items, &resolved);
-    Some(relative_to(root, &path))
+    let Some(found) = dependable_fetch::project_lock(manifest, kind, content)
+        .map_err(|gap| format!("{}: {}", gap.path, gap.detail))?
+    else {
+        return Ok(None);
+    };
+    found.annotate(items, kind.ecosystem());
+    Ok(Some(relative_to(root, &found.path)))
 }
 
 /// The manifest's version, resolving a Cargo `version.workspace = true` against the
@@ -1229,7 +1346,9 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
     };
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let (manifests, gaps) = collect_manifests(
+    let Selection {
+        manifests, gaps, ..
+    } = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         settings.depth,
@@ -1615,7 +1734,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     let overrides = load_template_overrides(&root)?;
 
     // `report` has no `--manifest-glob`: it describes a repository as a whole.
-    let (manifests, gaps) = collect_manifests(
+    let mut found = collect_manifests(
         args.manifest.as_deref(),
         Some(&root),
         settings.depth,
@@ -1623,7 +1742,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         &[],
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
-    if manifests.is_empty() {
+    if found.manifests.is_empty() && found.lockfiles.is_empty() {
         // `report` has no `--ecosystem`, so there is never a specific line to
         // print instead.
         report_no_manifests(&[]);
@@ -1641,36 +1760,32 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
     let mut report = crate::report::Report::new(root.clone());
     let mut coverage = Coverage::new();
-    for gap in gaps {
+    for gap in std::mem::take(&mut found.gaps) {
         coverage.record(gap);
     }
     let mut coverage = coverage.map_paths(|path| base.label(path));
-    for manifest in &manifests {
-        let (checked, found) = engine.check_manifest(manifest, &base).await;
-        // A manifest that failed is described by its gap; one with no gap was switched off.
-        let skipped = found.is_complete();
-        coverage.merge(found);
-        match checked {
-            Some(checked) => report.push({
-                // After the check, not before it: a skipped manifest's lockfile is
-                // not this report's business, exactly as on the console.
-                notes.extend(lockfile_notes(manifest));
-                crate::report::ManifestResults::new(
-                    relative_to(&root, &checked.path),
-                    checked.ecosystem,
-                    checked.results,
-                )
-                // Structural, not a note: `--quiet` suppresses the notes below, and
-                // a caveat about what the report does not cover is not chatter. A
-                // report that omits it is indistinguishable from a clean one.
-                .with_dependencies_unread(checked.dependencies_unread)
-            }),
-            None if !skipped => {}
-            None => notes.push(format!(
-                "Skipped {}: its ecosystem is not enabled or not yet supported.",
-                relative_to(&root, manifest).display()
-            )),
+    let checked = engine.check_all(&found, &base).await;
+    coverage.merge(checked.coverage);
+    for result in checked.reports {
+        if result.locked_packages.is_none() {
+            notes.extend(lockfile_notes(&result.path));
         }
+        report.push(
+            crate::report::ManifestResults::new(
+                relative_to(&root, &result.path),
+                result.ecosystem,
+                result.results,
+            )
+            // Structural, not a note: `--quiet` suppresses the notes below, and a
+            // report that omits this is indistinguishable from a clean one.
+            .with_dependencies_unread(result.dependencies_unread),
+        );
+    }
+    for manifest in &checked.skipped {
+        notes.push(format!(
+            "Skipped {}: its ecosystem is not enabled or not yet supported.",
+            relative_to(&root, manifest).display()
+        ));
     }
 
     let mut options = crate::report::html::HtmlOptions::new()
@@ -1726,6 +1841,15 @@ fn lockfile_notes(manifest: &Path) -> Vec<String> {
     })
 }
 
+/// What discovery selected for a command.
+#[derive(Debug, Default, PartialEq)]
+struct Selection {
+    manifests: Vec<PathBuf>,
+    /// The lockfiles found beside them, or on their own.
+    lockfiles: Vec<PathBuf>,
+    gaps: Vec<Gap>,
+}
+
 /// The manifests a command should act on: the one named by `--manifest`, else the
 /// depth-limited walk of `path`, narrowed by any `--ecosystem` values and then by
 /// any `--manifest-glob` patterns.
@@ -1760,12 +1884,18 @@ fn collect_manifests(
     globs: &[String],
     ecosystems: &[Ecosystem],
     enabled: &dyn Fn(Ecosystem) -> bool,
-) -> anyhow::Result<(Vec<PathBuf>, Vec<Gap>)> {
+) -> anyhow::Result<Selection> {
     if let Some(manifest) = manifest {
         // `--manifest` names one exact file and bypasses discovery entirely, so
         // there is no discovered set for a glob or an ecosystem to filter. clap
         // rejects both combinations rather than letting one be silently ignored.
-        return Ok((vec![manifest.to_path_buf()], Vec::new()));
+        let mut named = Selection::default();
+        if LockfileKind::detect(manifest).is_some() {
+            named.lockfiles.push(manifest.to_path_buf());
+        } else {
+            named.manifests.push(manifest.to_path_buf());
+        }
+        return Ok(named);
     }
     let root = path.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let requested = |ecosystem: Ecosystem| ecosystems.is_empty() || ecosystems.contains(&ecosystem);
@@ -1779,6 +1909,12 @@ fn collect_manifests(
         eprintln!("warning: {notice}");
     }
     let mut gaps = found.gaps;
+    let mut lockfiles = found.lockfiles;
+    lockfiles.retain(|path| {
+        LockfileKind::detect(path)
+            .map(|kind| kind.manifest_kind().ecosystem())
+            .is_some_and(|ecosystem| enabled(ecosystem) && requested(ecosystem))
+    });
     let mut found = found.manifests;
     if !ecosystems.is_empty() {
         let kept: Vec<PathBuf> = found
@@ -1795,7 +1931,11 @@ fn collect_manifests(
         found = kept;
     }
     if globs.is_empty() {
-        return Ok((found, gaps));
+        return Ok(Selection {
+            manifests: found,
+            lockfiles,
+            gaps,
+        });
     }
     let set = manifest_globs(globs)?;
     // The globs narrow what was asked for, so a manifest they leave out is not a gap. A
@@ -1820,7 +1960,12 @@ fn collect_manifests(
             if found.len() == 1 { "" } else { "s" }
         );
     }
-    Ok((kept, gaps))
+    // A glob picks manifests. The lockfiles that come with it are the ones governing them.
+    Ok(Selection {
+        manifests: kept,
+        lockfiles: Vec::new(),
+        gaps,
+    })
 }
 
 /// The ecosystems `--ecosystem` asked for, as the core type. Empty means
@@ -2117,7 +2262,7 @@ mod tests {
         let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
         collect_manifests(None, Some(root), 4, &globs, ecosystems, &|_| true)
             .expect("the patterns are valid")
-            .0
+            .manifests
             .iter()
             .map(|m| output::posix(&relative_to(root, m)))
             .collect()
@@ -2227,7 +2372,10 @@ mod tests {
                 true
             })
             .expect("the pattern is valid"),
-            (vec![named], Vec::new())
+            Selection {
+                manifests: vec![named],
+                ..Selection::default()
+            }
         );
     }
 

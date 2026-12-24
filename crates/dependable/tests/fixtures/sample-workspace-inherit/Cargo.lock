@@ -1,19 +1,37 @@
 # Hermetic: without a lockfile of its own the walk climbs out of the fixture and reads the
 # repository's, applying whatever it happens to hold to this fixture's items.
 #
-# `leftpad` is locked at two majors on purpose. Choosing between them needs the declared
-# constraint, which a member only has once its `workspace = true` has been resolved — so
-# this is what pins inheritance running *before* the lockfile is applied.
+# `leftpad` is locked at two majors on purpose, as a crate and its dependencies often
+# do. Each member's own edge says which of the two it gets.
 version = 3
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = [
+ "leftpad 1.0.5",
+ "rightpad",
+ "util",
+]
 
 [[package]]
 name = "leftpad"
 version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "leftpad"
 version = "2.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
 
 [[package]]
 name = "rightpad"
 version = "2.0.1"
+source = "sparse+https://crates.internal.example/index/"
+
+[[package]]
+name = "util"
+version = "0.1.0"
+dependencies = [
+ "leftpad 1.0.5",
+]

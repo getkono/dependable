@@ -415,6 +415,8 @@ mod tests {
             results: vec![result],
             workspace_root: None,
             dependencies_unread: false,
+            lockfile: None,
+            locked_packages: None,
         }
     }
 

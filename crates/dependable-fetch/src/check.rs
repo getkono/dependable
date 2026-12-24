@@ -9,14 +9,15 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use dependable_core::{
-    CheckResult, Coverage, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation, Gap, GapKind,
-    Item, LockfileKind, ManifestKind, PackageSource, UnstableFilter, WorkspaceRoots,
-    apply_lockfile, check_version_for, exact_pin, lockfile_items, parse, parse_lockfile_kind,
-    resolve_workspace_inheritance, swift_package_name_variants,
+    CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
+    Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
+    UnstableFilter, WorkspaceRoots, check_version_for, exact_pin, lockfile_items, parse,
+    parse_lockfile, parse_project, resolve_workspace_inheritance, swift_package_name_variants,
 };
 use futures::stream::{self, StreamExt};
 use semver::Version as SemverVersion;
@@ -28,6 +29,7 @@ use crate::cache::{
 };
 use crate::discover::label;
 use crate::error::FetchError;
+use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
 use crate::osv::{Advisory, OsvClient, OsvQuery};
 use crate::registries::{CratesIoFetcher, PackageMetadata, RegistryFetcher};
 
@@ -208,7 +210,7 @@ fn unreachable_sort_key(registry: &UnreachableRegistry) -> (&str, &str) {
 /// token, and a host the run never contacted. Whenever this returns `Some`, the whole
 /// string's `@`s lie inside the authority, so what survives is a host and port and never
 /// a fragment of userinfo.
-fn authority_of(root: &str) -> Option<String> {
+pub(crate) fn authority_of(root: &str) -> Option<String> {
     let after_scheme = root.split_once("://").map_or(root, |(_, rest)| rest);
     // The authority is everything before the path, query or fragment.
     // `\` is included because WHATWG resolves it as `/` for special schemes, so
@@ -314,6 +316,12 @@ pub struct ManifestCheck {
     /// manifest outside a workspace, and for [`Checker::check_manifest`], which is given
     /// content with no file behind it and so has no tree to look up.
     pub workspace_root: Option<PathBuf>,
+    /// The lockfile that supplied the installed versions, when one governs this
+    /// manifest. [`Checker::check_lockfile`] scans everything else it holds.
+    pub lockfile: Option<PathBuf>,
+    /// For [`Checker::check_lockfile`], how many packages the lockfile holds. `None` for
+    /// a manifest.
+    pub locked_packages: Option<usize>,
     /// What this check verified against advisory data, and what it could not.
     ///
     /// The one place completeness is recorded. An empty [`results`](Self::results), or a
@@ -381,6 +389,7 @@ pub struct Checker {
     versions_cache: VersionsCache,
     metadata_cache: MetadataCache,
     workspace_cache: WorkspaceCache,
+    lock_cache: LockCache,
     /// Persistent on-disk cache, consulted below the in-process cache. `None`
     /// disables it (`--no-cache`, or no resolvable cache directory).
     disk_cache: Option<Arc<DiskCache>>,
@@ -404,10 +413,21 @@ struct FetchTask {
 struct Origin {
     /// The manifest's path as the caller gave it; empty for content with no file.
     manifest: String,
-    /// The lockfile's path, in the same form.
-    lockfile: String,
     coverage: Coverage,
+    /// A lockfile is there and could not be used. That one gap covers every package
+    /// whose version it would have settled.
+    lock_unusable: bool,
 }
+
+/// A manifest's lockfile, with the dependency list it holds where it is the only record
+/// of one.
+struct LockInput {
+    project: ProjectLock,
+    pins: Option<Vec<Item>>,
+}
+
+/// Parsed lockfiles by path, each with the modification time and size it was read at.
+type LockCache = Arc<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<ResolvedLockfile>)>>>;
 
 /// The one version of `item` that is known to be in use: the locked one, else an exact
 /// pin. `None` for a range, whose resolution this run never saw.
@@ -420,69 +440,92 @@ fn exact_version(item: &Item, ecosystem: Ecosystem) -> Option<String> {
         .or_else(|| exact_pin(&item.version_constraint, ecosystem).map(str::to_owned))
 }
 
+/// What the lockfile and the registry configuration say about each result, by index.
+#[derive(Default)]
+struct Standing {
+    /// Why advisories published under this name do not describe this package. Such a
+    /// name may be private, so it is not sent to an advisory source either.
+    unpublished: HashMap<usize, String>,
+    /// The lockfile exists and has nothing for this dependency.
+    not_locked: HashSet<usize>,
+    /// The lockfile's own path, for messages.
+    lockfile: String,
+    /// See [`Origin::lock_unusable`].
+    lock_unusable: bool,
+}
+
 /// Record every result as verified or as a gap.
 fn account_for(
     results: &[CheckResult],
     ecosystem: Ecosystem,
     manifest: &str,
     scanned: bool,
+    standing: &Standing,
     coverage: &mut Coverage,
 ) {
-    let mut verified: HashSet<(&str, String)> = HashSet::new();
-    for result in results {
+    for (i, result) in results.iter().enumerate() {
         let item = &result.item;
         let version = exact_version(item, ecosystem);
-        let gap = |kind, detail: String| {
-            Gap::new(kind, manifest, detail)
-                .in_ecosystem(ecosystem)
-                .for_package(&item.name, version.clone())
+        let mut gap = |kind, detail: String| {
+            coverage.record(
+                Gap::new(kind, manifest, detail)
+                    .in_ecosystem(ecosystem)
+                    .for_package(&item.name, version.clone()),
+            );
         };
-        match item.source {
+        let unidentified = match item.source {
             // First-party code: there is no published package to compare.
             PackageSource::Local => continue,
-            PackageSource::Git => {
-                coverage.record(gap(
-                    GapKind::UnidentifiedSource,
-                    "comes from a git repository, which advisories are not published against"
-                        .to_owned(),
-                ));
-                continue;
-            }
+            PackageSource::Git => Some(
+                "comes from a git repository, which advisories are not published against"
+                    .to_owned(),
+            ),
             PackageSource::Unidentified => {
-                coverage.record(gap(
-                    GapKind::UnidentifiedSource,
-                    "this file does not say which published package this is".to_owned(),
-                ));
-                continue;
+                Some("this file does not say which published package this is".to_owned())
             }
-            _ => {}
-        }
-        if result.error_origin == ErrorOrigin::NotFound {
-            coverage.record(gap(
-                GapKind::NotInRegistry,
-                "the registry has no such package".to_owned(),
-            ));
+            _ => standing.unpublished.get(&i).cloned(),
+        };
+        if let Some(why) = unidentified {
+            gap(GapKind::UnidentifiedSource, why);
             continue;
         }
+        if result.error_origin == ErrorOrigin::NotFound {
+            gap(
+                GapKind::NotInRegistry,
+                "the registry has no such package".to_owned(),
+            );
+            continue;
+        }
+        // A workspace table, catalog or override installs nothing by itself, and a peer
+        // is the consumer's to install. The lockfile not holding one is not a hole.
+        let declaration = matches!(
+            item.kind,
+            DependencyKind::Workspace | DependencyKind::Override | DependencyKind::Peer
+        );
         match &version {
-            None => {
-                let stated = if item.version_constraint.is_empty() {
-                    "states no version".to_owned()
-                } else {
-                    format!(
-                        "`{}` is not an exact version and no lockfile resolves it",
-                        item.version_constraint
-                    )
-                };
-                coverage.record(gap(GapKind::NoExactVersion, stated));
+            None if standing.lock_unusable => {}
+            None if standing.not_locked.contains(&i) && declaration => {}
+            None if standing.not_locked.contains(&i) => gap(
+                GapKind::NoExactVersion,
+                format!(
+                    "{} does not have it, so it is out of date",
+                    standing.lockfile
+                ),
+            ),
+            None if item.version_constraint.is_empty() => {
+                gap(GapKind::NoExactVersion, "states no version".to_owned());
             }
-            Some(version) if scanned => {
-                verified.insert((&item.name, version.clone()));
-            }
+            None => gap(
+                GapKind::NoExactVersion,
+                format!(
+                    "`{}` is not an exact version and no lockfile resolves it",
+                    item.version_constraint
+                ),
+            ),
+            Some(version) if scanned => coverage.verify(ecosystem, &item.name, version),
             Some(_) => {}
         }
     }
-    coverage.verify(verified.len());
 }
 
 /// What the walk for a governing workspace root found — or that no walk ran.
@@ -598,7 +641,40 @@ impl Checker {
     ) -> Result<ManifestCheck, CheckError> {
         // Content with no file behind it: the manifest's first lockfile is the
         // only thing it can be attributed to.
-        let lockfile = lockfile.and_then(|lock| Some((*kind.lockfiles().first()?, lock)));
+        let mut origin = Origin::default();
+        let lockfile = lockfile.and_then(|content| {
+            let lock_kind = *kind.lockfiles().first()?;
+            match parse_lockfile(lock_kind, content) {
+                Ok(lock) => {
+                    let name = parse_project(kind, manifest).name;
+                    let importer = lock.importers.iter().position(|i| match &i.dir {
+                        Some(dir) => dir.is_empty(),
+                        None => i.name.is_some() && i.name == name,
+                    });
+                    Some(LockInput {
+                        project: ProjectLock {
+                            path: PathBuf::from(lock_kind.file_name()),
+                            kind: lock_kind,
+                            lock: Arc::new(lock),
+                            importer,
+                        },
+                        pins: lockfile_items(lock_kind, content),
+                    })
+                }
+                Err(error) => {
+                    origin.lock_unusable = true;
+                    origin.coverage.record(
+                        Gap::new(
+                            GapKind::Malformed,
+                            lock_kind.file_name(),
+                            format!("could not be parsed: {error}"),
+                        )
+                        .in_ecosystem(kind.ecosystem()),
+                    );
+                    None
+                }
+            }
+        });
         // No file, so nothing to walk upwards from: a `dep.workspace = true` here stays
         // unresolved and reports as it always has. `Unsearched` and not `NotFound` —
         // this call never looked, so it must not say what a look would have found.
@@ -608,7 +684,7 @@ impl Checker {
             manifest,
             lockfile,
             WorkspaceContext::Unsearched,
-            Origin::default(),
+            origin,
         )
         .await
     }
@@ -884,34 +960,38 @@ impl Checker {
             .ok_or_else(|| CheckError::UnknownManifest(path.to_path_buf()))?;
         let manifest = tokio::fs::read_to_string(path).await?;
         let mut coverage = Coverage::new();
-        let lockfile = match self.read_lockfile(path, kind).await {
+        let mut lock_unusable = false;
+        let lockfile = match self.read_lockfile(path, kind, &manifest) {
             Ok(lockfile) => lockfile,
             Err(gap) => {
                 coverage.record(*gap);
+                lock_unusable = true;
                 None
             }
         };
         // Unreadable and malformed lockfiles are recorded where they are read. What is
         // left is a format nothing here reads, and a dependency list that is missing.
         for notice in crate::discover::lockfile_notices(path, kind) {
-            if matches!(
-                notice.kind,
-                GapKind::UnsupportedFormat | GapKind::PartialTree
-            ) {
+            if notice.kind == GapKind::PartialTree {
                 coverage.record(
                     Gap::new(notice.kind, label(&notice.path), notice.reason)
                         .in_ecosystem(kind.ecosystem()),
                 );
             }
         }
-        let lock_label = lockfile.as_ref().map(|(_, _, path)| label(path));
-        let lockfile = lockfile
-            .as_ref()
-            .map(|(kind, lock, _)| (*kind, lock.as_str()));
+        if let Some((unsupported, why)) =
+            crate::lock::unsupported_lock(path, kind, lockfile.is_some())
+        {
+            coverage.record(
+                Gap::new(GapKind::UnsupportedFormat, label(&unsupported), why)
+                    .in_ecosystem(kind.ecosystem()),
+            );
+            lock_unusable |= lockfile.is_none();
+        }
         let origin = Origin {
             manifest: label(path),
-            lockfile: lock_label.unwrap_or_default(),
             coverage,
+            lock_unusable,
         };
         // A member's `dep.workspace = true` states no version of its own; the constraint
         // is in the root above it. Only a path can find that root, which is why this
@@ -971,61 +1051,211 @@ impl Checker {
         Some((root, declarations))
     }
 
-    /// Read the lockfile governing `path`, whichever of its candidates exists.
+    /// The lockfile governing the manifest at `path`.
     ///
-    /// Uses the same search every other frontend does — the manifest's own
-    /// directory first, then each ancestor, stopping at a repository boundary —
-    /// so a workspace member picks up the lockfile at the workspace root rather
-    /// than reporting no locked versions.
-    ///
-    /// # `read_lockfiles` governs annotations only
-    /// [`CheckerBuilder::read_lockfiles`] is the `--no-lock-file` switch, and that
-    /// flag suppresses *locked-version annotations* on a list the manifest already
-    /// produced. A `Package.resolved` is not that: it **is** the list, because a
-    /// `Package.swift` is a program this crate declines to read
-    /// ([`LockfileKind::is_dependency_source`]). Honouring the switch there does
-    /// not withhold a column, it reports a Swift project as depending on nothing —
-    /// and since the OSV scan then runs over an empty item list, a project with a
-    /// vulnerable pin comes back clean. So the file is located first and the switch
-    /// is applied only to a lockfile that annotates.
-    async fn read_lockfile(
+    /// [`CheckerBuilder::read_lockfiles`] switches off versions a lockfile adds to a list
+    /// the manifest already gives. It does not switch off a lockfile that *is* the list
+    /// ([`LockfileKind::is_dependency_source`]): that would report a Swift project as
+    /// depending on nothing.
+    fn read_lockfile(
         &self,
         path: &Path,
         kind: ManifestKind,
-    ) -> Result<Option<(LockfileKind, String, PathBuf)>, Box<Gap>> {
-        let Some((lock_path, lock_kind)) = crate::discover::locate_lockfile(path, kind) else {
+        manifest: &str,
+    ) -> Result<Option<LockInput>, Box<Gap>> {
+        if !self.read_lockfiles && !kind.lockfiles().iter().any(|l| l.is_dependency_source()) {
+            return Ok(None);
+        }
+        let read = |path: &Path, kind: LockfileKind| self.cached_lock(path, kind);
+        let Some(project) = project_lock_with(path, kind, manifest, &read)? else {
             return Ok(None);
         };
-        if !self.read_lockfiles && !lock_kind.is_dependency_source() {
-            return Ok(None);
+        let pins = project
+            .kind
+            .is_dependency_source()
+            .then(|| std::fs::read_to_string(&project.path).ok())
+            .flatten()
+            .and_then(|content| lockfile_items(project.kind, &content));
+        Ok(Some(LockInput { project, pins }))
+    }
+
+    /// Read a lockfile once for all the manifests it governs, and again if it changes.
+    fn cached_lock(
+        &self,
+        path: &Path,
+        kind: LockfileKind,
+    ) -> Result<Arc<ResolvedLockfile>, Box<Gap>> {
+        let stamp = std::fs::metadata(path)
+            .map(|m| (m.modified().ok(), m.len()))
+            .unwrap_or_default();
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let cache = || {
+            self.lock_cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        };
+        if let Some((modified, len, lock)) = cache().get(&key)
+            && stamp == (*modified, *len)
+        {
+            return Ok(lock.clone());
         }
-        // A lockfile that is there and cannot be read is not the same as no lockfile:
-        // falling back to the declared ranges would check versions nobody installed.
-        match tokio::fs::read_to_string(&lock_path).await {
-            Ok(content) => Ok(Some((lock_kind, content, lock_path))),
-            Err(error) => Err(Box::new(
+        let lock = read_lock(path, kind)?;
+        cache().insert(key, (stamp.0, stamp.1, lock.clone()));
+        Ok(lock)
+    }
+
+    /// Why `name` is not the public registry's package of that name, going by where this
+    /// checker is configured to fetch it from.
+    fn routed_privately(&self, ecosystem: Ecosystem, name: &str) -> Option<String> {
+        let fetcher = self.registries.get(&ecosystem)?;
+        let own = fetcher.registry_root_for(name)?;
+        let default = fetcher.registry_root()?;
+        let public = ecosystem.default_registry();
+        (own != default && authority_of(own) != authority_of(public)).then(|| {
+            let host = authority_of(own).unwrap_or_else(|| "a private registry".to_owned());
+            format!("comes from {host}, and advisories describe public packages")
+        })
+    }
+
+    /// Check every package a lockfile holds, declared or not, against known advisories.
+    ///
+    /// The results are the vulnerable ones only, each with the chain that pulls it in
+    /// ([`CheckResult::via`]); [`ManifestCheck::coverage`] accounts for the rest. No
+    /// registry is asked anything. A lockfile that cannot be read is a gap and not an
+    /// error.
+    ///
+    /// # Errors
+    /// [`CheckError::UnknownManifest`] when the file name is not a supported lockfile's,
+    /// and [`CheckError::UnsupportedEcosystem`] when its ecosystem is switched off.
+    pub async fn check_lockfile(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<ManifestCheck, CheckError> {
+        let path = path.as_ref();
+        let lock_kind = LockfileKind::detect(path)
+            .ok_or_else(|| CheckError::UnknownManifest(path.to_path_buf()))?;
+        let kind = lock_kind.manifest_kind();
+        let ecosystem = kind.ecosystem();
+        if !self.registries.contains_key(&ecosystem) && !self.registryless.contains(&ecosystem) {
+            return Err(CheckError::UnsupportedEcosystem(ecosystem));
+        }
+        let mut check = ManifestCheck {
+            kind,
+            ecosystem,
+            results: Vec::new(),
+            warnings: Vec::new(),
+            vulnerability_scan_failed: false,
+            registry_unreachable: false,
+            unreachable_registries: Vec::new(),
+            workspace_root: None,
+            lockfile: Some(path.to_path_buf()),
+            locked_packages: Some(0),
+            coverage: Coverage::new(),
+        };
+        let lock = match self.cached_lock(path, lock_kind) {
+            Ok(lock) => lock,
+            Err(gap) => {
+                check.coverage.record(*gap);
+                return Ok(check);
+            }
+        };
+        let Some(osv) = &self.osv else {
+            check.locked_packages =
+                Some(lock.packages.iter().filter(|p| p.source.is_some()).count());
+            return Ok(check);
+        };
+        let place = label(path);
+        let mirror = self
+            .registries
+            .get(&ecosystem)
+            .and_then(|f| f.registry_root());
+        let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
+        let mut at: Vec<usize> = Vec::new();
+        for (i, package) in lock.packages.iter().enumerate() {
+            // Without a source it is a project in this repository.
+            if package.source.is_none() {
+                continue;
+            }
+            let version = package.version.as_deref();
+            // One version installed in two places is one package, unless one of the two
+            // came from somewhere else.
+            let why = unpublished(package, ecosystem, mirror)
+                .or_else(|| self.routed_privately(ecosystem, &package.name));
+            if !seen.insert((&package.name, version)) && why.is_none() {
+                continue;
+            }
+            let gap = |kind, why| {
+                Gap::new(kind, place.as_str(), why)
+                    .in_ecosystem(ecosystem)
+                    .for_package(&package.name, package.version.clone())
+            };
+            match (why, version) {
+                (Some(why), _) => check.coverage.record(gap(GapKind::UnidentifiedSource, why)),
+                (None, None) => check.coverage.record(gap(
+                    GapKind::NoExactVersion,
+                    "the lockfile records no version for it".to_owned(),
+                )),
+                (None, Some(_)) => {
+                    let mut item = Item::locked(&package.name, package.version.clone());
+                    if direct(&lock, i) {
+                        item.kind = DependencyKind::Normal;
+                    }
+                    at.push(i);
+                    check
+                        .results
+                        .push(CheckResult::new(item, DependencyStatus::Undetermined));
+                }
+            }
+        }
+        check.locked_packages = Some(seen.len());
+        if let Err(e) =
+            scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashMap::new()).await
+        {
+            check.vulnerability_scan_failed = true;
+            check.results.clear();
+            check.coverage.record(
                 Gap::new(
-                    GapKind::Unreadable,
-                    label(&lock_path),
-                    format!("the lockfile could not be read: {error}"),
+                    GapKind::AdvisoriesUnavailable,
+                    place,
+                    format!("the vulnerability scan did not complete: {e}"),
                 )
-                .in_ecosystem(kind.ecosystem()),
-            )),
+                .in_ecosystem(ecosystem),
+            );
+            return Ok(check);
         }
+        let chains = lock.chains();
+        for (result, &i) in check.results.iter_mut().zip(&at) {
+            let version = result.item.locked_version.as_deref().unwrap_or_default();
+            check.coverage.verify(ecosystem, &result.item.name, version);
+            if result.status == DependencyStatus::Vulnerable {
+                result.via = chains.to(&lock, i);
+            }
+        }
+        check
+            .results
+            .retain(|result| result.status == DependencyStatus::Vulnerable);
+        if self.advisory_details
+            && let Err(e) = self.enrich_advisories(&mut check).await
+        {
+            check
+                .warnings
+                .push(format!("advisory enrichment skipped: {e}"));
+        }
+        Ok(check)
     }
 
     async fn check_inner(
         &self,
         kind: ManifestKind,
         manifest: &str,
-        lockfile: Option<(LockfileKind, &str)>,
+        lockfile: Option<LockInput>,
         workspace: WorkspaceContext,
         origin: Origin,
     ) -> Result<ManifestCheck, CheckError> {
         let Origin {
             manifest: manifest_label,
-            lockfile: lockfile_label,
             mut coverage,
+            lock_unusable,
         } = origin;
         let ecosystem = kind.ecosystem();
         // An ecosystem that publishes **no registry at all** is not an unsupported
@@ -1070,33 +1300,68 @@ impl Checker {
             WorkspaceContext::Unsearched => {}
         }
 
-        // Apply the lockfile, dispatching on the file that was found rather than on
-        // the manifest beside it. One that does not parse is recorded as a gap: the
-        // versions it holds are the installed ones, and nothing else here knows them. `apply_lockfile`
-        // only annotates existing items, never inserts, so transitive deps are never
-        // introduced; the one lockfile that *is* the dependency list takes the other
-        // branch, and its ecosystem has no manifest-declared items to add to.
-        if let Some((lock_kind, lock)) = lockfile {
-            if let Some(pins) = lockfile_items(lock_kind, lock) {
-                // The one lockfile that *is* the dependency list. Its manifest is a
-                // program this crate declines to read, so without this a Swift
-                // project reports zero dependencies with a `Package.resolved` full
-                // of them sitting beside it. Appending rather than replacing keeps
-                // the rule that a lockfile never removes what a manifest declared.
+        let mut standing = Standing {
+            lock_unusable,
+            ..Standing::default()
+        };
+        let mut lockfile_path = None;
+        if let Some(LockInput { project, pins }) = lockfile {
+            standing.lockfile = project
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(pins) = pins {
+                // The one lockfile that *is* the dependency list: its manifest is a
+                // program this crate declines to read. Appending keeps the rule that a
+                // lockfile never removes what a manifest declared.
                 parsed.items.extend(pins);
             } else {
-                match parse_lockfile_kind(lock_kind, lock) {
-                    Ok(data) => apply_lockfile(&mut parsed.items, &data),
-                    Err(error) => coverage.record(
-                        Gap::new(
-                            GapKind::Malformed,
-                            lockfile_label,
-                            format!("the lockfile could not be parsed: {error}"),
-                        )
-                        .in_ecosystem(ecosystem),
-                    ),
+                let mirror = fetcher.as_ref().and_then(|f| f.registry_root());
+                let located = project.annotate(&mut parsed.items, ecosystem);
+                for (i, located) in located.into_iter().enumerate() {
+                    match located.map(|at| &project.lock.packages[at]) {
+                        // Cargo takes a crate from a path only where the manifest says so,
+                        // and this one does not: a `[patch]` put local code in its place.
+                        Some(LockedPackage { source: None, .. })
+                            if ecosystem == Ecosystem::Rust =>
+                        {
+                            standing.unpublished.insert(
+                                i,
+                                "is replaced by code in this repository, which advisories for \
+                                 the published version may not describe"
+                                    .to_owned(),
+                            );
+                        }
+                        Some(LockedPackage { source: None, .. }) => {
+                            // A sibling project, whatever the constraint looks like.
+                            parsed.items[i].source = PackageSource::Local;
+                        }
+                        Some(package) => {
+                            if let Some(why) = unpublished(package, ecosystem, mirror) {
+                                standing.unpublished.insert(i, why);
+                            }
+                        }
+                        None if parsed.items[i].is_checkable() => {
+                            standing.not_locked.insert(i);
+                        }
+                        None => {}
+                    }
                 }
             }
+            lockfile_path = Some(project.path);
+        }
+        for (i, item) in parsed.items.iter().enumerate() {
+            if !item.is_checkable() || standing.unpublished.contains_key(&i) {
+                continue;
+            }
+            let why = match &item.registry {
+                Some(alias) => Some(format!(
+                    "comes from the registry `{alias}`, and advisories describe public packages"
+                )),
+                None => self.routed_privately(ecosystem, &item.name),
+            };
+            standing.unpublished.extend(why.map(|why| (i, why)));
         }
 
         if let Some(warning) = deferred_versions(&parsed.items, kind) {
@@ -1153,7 +1418,8 @@ impl Checker {
 
         let mut vulnerability_scan_failed = false;
         if let Some(osv) = &self.osv
-            && let Err(e) = scan_vulnerabilities(osv, ecosystem, &mut results).await
+            && let Err(e) =
+                scan_vulnerabilities(osv, ecosystem, &mut results, &standing.unpublished).await
         {
             warnings.push(format!("vulnerability scan skipped: {e}"));
             vulnerability_scan_failed = true;
@@ -1180,7 +1446,14 @@ impl Checker {
         // unanswered, so only the gaps in reading are kept.
         if self.osv.is_some() {
             let scanned = !vulnerability_scan_failed;
-            account_for(&results, ecosystem, &manifest_label, scanned, &mut coverage);
+            account_for(
+                &results,
+                ecosystem,
+                &manifest_label,
+                scanned,
+                &standing,
+                &mut coverage,
+            );
         }
 
         // License collection is a post-pass over the finished results, shaped
@@ -1208,6 +1481,8 @@ impl Checker {
             registry_unreachable: !unreachable_registries.is_empty(),
             unreachable_registries,
             workspace_root: workspace.into_root(),
+            lockfile: lockfile_path,
+            locked_packages: None,
             coverage,
         };
 
@@ -1975,6 +2250,13 @@ fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> 
         .collect()
 }
 
+/// Whether a project asks for `package` itself.
+fn direct(lock: &ResolvedLockfile, package: usize) -> bool {
+    lock.importers
+        .iter()
+        .any(|importer| importer.dependencies.iter().any(|(_, to)| *to == package))
+}
+
 /// Query OSV for the current version of each checkable dependency and flip its
 /// status to `Vulnerable` when advisories are found. OSV chunking (≤500 per
 /// request) is handled inside [`OsvClient::query_batch`].
@@ -1982,10 +2264,14 @@ async fn scan_vulnerabilities(
     osv: &OsvClient,
     ecosystem: Ecosystem,
     results: &mut [CheckResult],
+    withheld: &HashMap<usize, String>,
 ) -> Result<(), FetchError> {
     let mut queries = Vec::new();
     let mut index_for = Vec::new();
     for (i, result) in results.iter().enumerate() {
+        if withheld.contains_key(&i) {
+            continue;
+        }
         for query in osv_queries_for(result, ecosystem) {
             queries.push(query);
             index_for.push(i);
@@ -2298,6 +2584,7 @@ impl CheckerBuilder {
             versions_cache: versions_cache(),
             metadata_cache: metadata_cache(),
             workspace_cache: workspace_cache(),
+            lock_cache: LockCache::default(),
             disk_cache,
             progress: self.progress,
         })
@@ -2647,7 +2934,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("Cargo.lock"),
-            "[[package]]\nname = \"time\"\nversion = \"0.2.7\"\n",
+            "[[package]]\nname = \"sample\"\nversion = \"0.1.0\"\ndependencies = [\"time\"]\n\n[[package]]\nname = \"time\"\nversion = \"0.2.7\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         )
         .unwrap();
 

@@ -103,10 +103,9 @@ pub fn resolve_workspace_inheritance(items: &mut [Item], declarations: &[Item]) 
         if item.source != PackageSource::Inherited || !item.version_constraint.is_empty() {
             continue;
         }
-        let Some(declaration) = declarations
-            .iter()
-            .find(|d| d.kind == DependencyKind::Workspace && d.name == item.name)
-        else {
+        let Some(declaration) = declarations.iter().find(|d| {
+            d.kind == DependencyKind::Workspace && d.declared_name() == item.declared_name()
+        }) else {
             continue;
         };
         // A declaration with neither a version nor a path/git source of its own — a root
@@ -130,9 +129,20 @@ pub fn resolve_workspace_inheritance(items: &mut [Item], declarations: &[Item]) 
         ) {
             item.source = declaration.source;
         }
-        resolved.push(item.name.clone());
+        resolved.push(item.declared_name().to_owned());
+        item.name.clone_from(&declaration.name);
+        item.alias.clone_from(&declaration.alias);
     }
     resolved
+}
+
+/// `[package] workspace = "…"`: the directory of the workspace root, for a member that is
+/// not below it.
+#[must_use]
+pub fn workspace_pointer(content: &str) -> Option<String> {
+    let doc = ImDocument::parse(content.to_owned()).ok()?;
+    let package = doc.as_table().get("package")?.as_table_like()?;
+    package.get("workspace")?.as_str().map(str::to_owned)
 }
 
 /// Collect a TOML array of strings, ignoring non-string and missing values.

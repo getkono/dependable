@@ -13,7 +13,17 @@ struct Output<'a> {
     coverage: CoverageDto<'a>,
     /// Findings an `[[accept]]` entry covers. They are still in `results`.
     accepted: &'a [Accepted],
+    /// Every lockfile scanned, and how many packages it installs. `results` holds the
+    /// vulnerable ones.
+    lockfiles: Vec<LockfileDto>,
     results: Vec<ResultDto<'a>>,
+}
+
+#[derive(Serialize)]
+struct LockfileDto {
+    path: String,
+    ecosystem: &'static str,
+    packages: usize,
 }
 
 /// What the run verified and what it did not. `complete` is false whenever anything is
@@ -98,6 +108,9 @@ struct ResultDto<'a> {
     kind: &'static str,
     vulnerabilities: &'a [String],
     locked_at: Option<&'a str>,
+    /// For a package no manifest declares: what pulls it in, outermost first.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    via: &'a [String],
     /// The manifest that declared this constraint, when it was not `manifest` itself —
     /// a Cargo `dep.workspace = true` resolved against the workspace root. Absent
     /// otherwise, so a consumer pinned to the documented shape is unaffected, and absent
@@ -132,6 +145,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 kind: result.item.kind.token(),
                 vulnerabilities: &result.current_vulnerabilities,
                 locked_at: result.item.locked_version.as_deref(),
+                via: &result.via,
                 // `Inherited` only. A `PackageSource::Locked` entry has no position
                 // either, but its version came from a lockfile and no manifest
                 // declares it, so naming the workspace root as the file to edit would
@@ -175,6 +189,16 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 .collect(),
         },
         accepted: &verdict.accepted,
+        lockfiles: reports
+            .iter()
+            .filter_map(|report| {
+                Some(LockfileDto {
+                    path: report.path.display().to_string(),
+                    ecosystem: report.ecosystem.display_name(),
+                    packages: report.locked_packages?,
+                })
+            })
+            .collect(),
         results,
     };
     println!("{}", serde_json::to_string_pretty(&output)?);

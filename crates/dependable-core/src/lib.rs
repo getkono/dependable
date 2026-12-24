@@ -17,6 +17,7 @@ pub mod npmrc;
 pub mod parsers;
 pub mod result;
 pub mod semver;
+mod yaml;
 
 pub use coverage::{Acknowledgement, Coverage, Gap, GapKind, GapPackage};
 pub use ecosystem::{BareVersion, Ecosystem};
@@ -27,11 +28,10 @@ pub use graph::{
 };
 pub use item::{DependencyKind, Item, PackageSource};
 pub use lockfiles::{
-    LockedPackage, LockfileData, ResolvedLockfile, apply_lockfile, lockfile_items, parse_bun_lock,
-    parse_bun_lock_graph, parse_cargo_lock, parse_cargo_lock_graph, parse_composer_lock,
-    parse_composer_lock_graph, parse_dart_pubspec_lock, parse_lockfile, parse_lockfile_kind,
-    parse_mix_lock, parse_mix_lock_graph, parse_package_lock, parse_package_lock_graph,
-    parse_swift_package_resolved, swift_package_name, swift_package_name_variants,
+    Chains, Importer, LockedPackage, ResolvedLockfile, lockfile_items, parse_bun_lock,
+    parse_cargo_lock, parse_composer_lock, parse_dart_pubspec_lock, parse_lockfile, parse_mix_lock,
+    parse_package_lock, parse_pnpm_lock, parse_poetry_lock, parse_swift_package_resolved,
+    parse_uv_lock, python_name, swift_package_name, swift_package_name_variants,
     swift_package_resolved_items,
 };
 pub use manifest::{
@@ -46,7 +46,7 @@ pub use parsers::{
     PackageSwiftParser, Parser, PnpmWorkspaceParser, PomXmlParser, ProjectMeta, ProjectRole,
     PubspecYamlParser, PyprojectTomlParser, RequirementsTxtParser, WorkspaceDecl, parse,
     parse_cargo_config, parse_package_manifest, parse_package_name, parse_project, parse_workspace,
-    resolve_workspace_inheritance,
+    resolve_workspace_inheritance, setup_declares_nothing, workspace_pointer,
 };
 pub use result::{CheckResult, DependencyStatus, ErrorOrigin};
 pub use semver::{

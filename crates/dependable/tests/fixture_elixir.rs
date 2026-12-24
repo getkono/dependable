@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::ManifestKind;
-use dependable_fetch::core::{Item, apply_lockfile, parse, parse_mix_lock};
+use dependable_fetch::core::{Item, parse};
+use dependable_fetch::{ManifestKind, project_lock};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20,9 +20,15 @@ fn slice<'a>(content: &'a str, item: &Item) -> &'a str {
 #[test]
 fn parses_mix_exs_and_lockfile() {
     let manifest = std::fs::read_to_string(fixture("sample-elixir/mix.exs")).unwrap();
-    let lock = std::fs::read_to_string(fixture("sample-elixir/mix.lock")).unwrap();
     let mut parsed = parse(ManifestKind::MixExs, &manifest).unwrap();
-    apply_lockfile(&mut parsed.items, &parse_mix_lock(&lock).unwrap());
+    project_lock(
+        &fixture("sample-elixir/mix.exs"),
+        ManifestKind::MixExs,
+        &manifest,
+    )
+    .unwrap()
+    .expect("its lockfile governs it")
+    .annotate(&mut parsed.items, ManifestKind::MixExs.ecosystem());
 
     // Registry deps only — `local_dep` (path) and `my_fork` (github) are skipped.
     let names: Vec<&str> = parsed.items.iter().map(|i| i.name.as_str()).collect();
