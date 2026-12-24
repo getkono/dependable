@@ -11,6 +11,7 @@ use figment::providers::{Format as _, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{FailOn, UnstableFilter};
+use crate::gate::{AcceptEntry, AcknowledgeEntry};
 #[cfg(feature = "report")]
 use crate::report::policy::Policy;
 use dependable_fetch::Ecosystem;
@@ -43,6 +44,12 @@ pub struct Config {
     pub swift: SwiftConfig,
     #[serde(default)]
     pub vulnerability: VulnConfig,
+    /// Gaps in coverage the project accepts, each with a reason.
+    #[serde(default)]
+    pub acknowledge: Vec<AcknowledgeEntry>,
+    /// Advisories the project has decided to live with, each with a reason and expiry.
+    #[serde(default)]
+    pub accept: Vec<AcceptEntry>,
     /// CI gating rules. Empty by default, so policy gates nothing until a
     /// `[policy]` block is written.
     ///
@@ -106,7 +113,10 @@ pub struct GlobalConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_ghsa: Option<bool>,
     pub lock_file: bool,
-    pub fail_on: FailOn,
+    /// `None` when the file does not say, so the strict default can be told apart from
+    /// a choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fail_on: Option<FailOn>,
     pub unstable: UnstableFilter,
 }
 
@@ -116,7 +126,7 @@ impl Default for GlobalConfig {
             concurrency: 20,
             include_ghsa: None,
             lock_file: true,
-            fail_on: FailOn::None,
+            fail_on: None,
             unstable: UnstableFilter::Exclude,
         }
     }
@@ -281,7 +291,7 @@ impl Default for JvmConfig {
 /// reports what its `Package.resolved` pins and what OSV knows about them, or it
 /// is skipped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SwiftConfig {
     pub enabled: bool,
 }
@@ -574,7 +584,7 @@ mod tests {
         let (_tmp, dir) = scratch("missing_config");
         let path = dir.join("nope.toml");
         let cfg = load_config(&path).expect("a missing file is not an error");
-        assert_eq!(cfg.global.fail_on, FailOn::None);
+        assert_eq!(cfg.global.fail_on, None);
         assert_eq!(cfg.global.concurrency, 20);
     }
 

@@ -224,12 +224,10 @@ fn outcome(output: &Output) -> (String, String, i32) {
 
 /// The Go module proxy protocol names **both** `404` and `410` as the not-found
 /// responses, and `410 Gone` is `proxy.golang.org`'s answer for a module it will not
-/// serve — the private path the 404 carve-out exists for. Reading it as a transport
-/// failure marked the whole registry unreachable, so one private module took a Go
-/// repository from a passing `--fail-on vulnerable` (the shipped Action's default) to
-/// exit 2.
+/// serve. Reading it as a transport failure marked the whole registry unreachable, which
+/// blames an outage for what is one private module.
 #[test]
-fn a_go_module_the_proxy_answers_410_for_does_not_break_the_gate() {
+fn a_go_module_the_proxy_answers_410_for_is_named_and_the_proxy_is_not_blamed() {
     let (_tmp, dir) = workdir("gate_go_gone");
     let base = registry(vec![
         ("/github.com/acme/private/@v/list".to_string(), status(410)),
@@ -250,7 +248,7 @@ fn a_go_module_the_proxy_answers_410_for_does_not_break_the_gate() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         stdout.contains("package `github.com/acme/private` not found"),
         "a 410 was not read as an absent module:\n{stdout}"
@@ -260,7 +258,7 @@ fn a_go_module_the_proxy_answers_410_for_does_not_break_the_gate() {
         "one private module marked the whole registry unreachable:\n{stderr}"
     );
     assert!(
-        stderr.contains("note: 1 dependency was not found in its registry"),
+        stderr.contains("github.com/acme/private: the registry has no such package"),
         "stderr: {stderr}"
     );
     // The module that *did* resolve is still evaluated.
@@ -268,14 +266,11 @@ fn a_go_module_the_proxy_answers_410_for_does_not_break_the_gate() {
 }
 
 // ---------------------------------------------------------------------------
-// The 404 carve-out covers a 404, and nothing else
+// "No such package" and "could not be read" are different gaps
 // ---------------------------------------------------------------------------
 
-/// The regression the carve-out introduced. An unparseable constraint never reaches a
-/// registry, so nothing is established about the dependency at all — but it produced the
-/// same `DependencyStatus::Error` as a 404 and was exempted with them. Two dependencies
-/// were left unevaluated, the note blamed a registry that was never asked, and
-/// `--fail-on vulnerable` certified the build.
+/// An unparseable constraint never reaches a registry, so nothing is established about
+/// the dependency, and the message must not claim the registry had no such package.
 #[test]
 fn an_unreadable_constraint_still_refuses_to_certify_the_build() {
     let (_tmp, dir) = workdir("gate_unreadable_constraint");
@@ -301,21 +296,19 @@ fn an_unreadable_constraint_still_refuses_to_certify_the_build() {
 
     assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
-        stderr.contains("error: cannot honour --fail-on: 1 dependency could not be evaluated"),
+        stderr.contains("NOT VERIFIED") && stderr.contains("lodash"),
         "stderr: {stderr}"
     );
     assert!(
-        !stderr.contains("not found in its registry"),
+        !stderr.contains("the registry has no such package"),
         "the note blamed a registry that was never asked:\n{stderr}"
     );
 }
 
-/// The other half, which must survive the repair: a registry that answers `404` answered.
-/// A private or internal package is a permanent per-dependency fact, reported and not
-/// gated on, and it must not turn `--fail-on vulnerable` into exit 2 for the
-/// dependencies that did resolve.
+/// A private or internal package is a permanent fact about one dependency. It was not
+/// verified, so it fails until it is acknowledged by name.
 #[test]
-fn a_package_the_registry_answers_404_for_does_not_break_the_gate() {
+fn a_package_the_registry_does_not_have_is_named_even_under_quiet() {
     let (_tmp, dir) = workdir("gate_404_carve_out");
     let base = registry(vec![(
         "/express".to_string(),
@@ -332,18 +325,18 @@ fn a_package_the_registry_answers_404_for_does_not_break_the_gate() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
-        stderr.contains("note: 1 dependency was not found in its registry, so it is not gated on"),
+        stderr.contains("@acme/internal: the registry has no such package"),
         "stderr: {stderr}"
     );
-    // `--quiet` says "Only print errors"; a note about what was skipped is not one.
+    // `--quiet` still prints it: it is why the run fails.
     let quiet = check(&dir, &config, &["--fail-on", "vulnerable", "-q"]);
     let (_, quiet_stderr, quiet_code) = outcome(&quiet);
-    assert_eq!(quiet_code, 0);
+    assert_eq!(quiet_code, 2);
     assert!(
-        !quiet_stderr.contains("not found in its registry"),
-        "`-q` still printed the note: {quiet_stderr}"
+        quiet_stderr.contains("the registry has no such package"),
+        "`-q` hid the reason: {quiet_stderr}"
     );
 }
 
@@ -418,7 +411,7 @@ fn a_poetry_wildcard_resolves_instead_of_going_undetermined() {
     let output = check(&dir, &config, &["--fail-on", "any"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         stdout.contains("up to date") && !stdout.contains("undetermined"),
         "stdout: {stdout}"
@@ -429,10 +422,7 @@ fn a_poetry_wildcard_resolves_instead_of_going_undetermined() {
 // `Undetermined` says so
 // ---------------------------------------------------------------------------
 
-/// `Undetermined` was gated on by nothing and noted by nothing, so a run that could not
-/// read two constraints printed a clean `--fail-on outdated` and said nothing at all
-/// about them. The status stays out of the gate — `--fail-on any` already fails on it —
-/// but the run now says what it could not evaluate.
+/// A constraint that names nothing leaves a dependency unverified, and it is named.
 #[test]
 fn a_dependency_whose_version_could_not_be_read_is_noted() {
     let (_tmp, dir) = workdir("gate_undetermined_note");
@@ -451,7 +441,7 @@ fn a_dependency_whose_version_could_not_be_read_is_noted() {
     let output = check(&dir, &config, &["--fail-on", "outdated"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     // `"$"` names nothing, and used to reach the checker as a literal constraint and
     // hard-fail on the `$`.
     assert!(
@@ -460,19 +450,8 @@ fn a_dependency_whose_version_could_not_be_read_is_noted() {
     );
     assert!(stdout.contains("2 undetermined"), "stdout: {stdout}");
     assert!(
-        stderr.contains(
-            "note: 2 dependencies have a declared version this run could not read, so they are \
-             not gated on"
-        ),
+        stderr.contains("express, lodash, minimist"),
         "stderr: {stderr}"
-    );
-
-    let quiet = check(&dir, &config, &["--fail-on", "outdated", "-q"]);
-    let (_, quiet_stderr, quiet_code) = outcome(&quiet);
-    assert_eq!(quiet_code, 0);
-    assert!(
-        !quiet_stderr.contains("could not read"),
-        "`-q` still printed the note: {quiet_stderr}"
     );
 }
 
@@ -493,11 +472,12 @@ fn a_registryless_pin_is_not_noted_as_an_unread_version() {
     let output = check(&dir, &config, &["--fail-on", "outdated"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    // One pin is a branch and has no version; that one, and only that one, is a gap.
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("undetermined"), "stdout: {stdout}");
     assert!(
-        !stderr.contains("could not read"),
-        "Swift pins whose versions were read were noted as unread:\n{stderr}"
+        stderr.contains("NOT VERIFIED (1):") && stderr.contains("swift-experimental"),
+        "stderr: {stderr}"
     );
     // What the note was standing in for is still said, by the manifest-level warning.
     assert!(
@@ -537,16 +517,13 @@ fn a_metadata_document_listing_no_versions_is_not_exempt_from_the_gate() {
     let (stdout, stderr, code) = outcome(&output);
 
     assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        stderr.contains("error: cannot honour --fail-on: the JVM ("),
-        "stderr: {stderr}"
-    );
+    assert!(stderr.contains(": the JVM ("), "stderr: {stderr}");
     assert!(
         stderr.contains(") registry did not answer"),
         "the refusal did not name the registry it could not read:\nstderr: {stderr}"
     );
     assert!(
-        !stderr.contains("not found in its registry"),
+        !stderr.contains("the registry has no such package"),
         "an answered-but-empty document was reported as a 404:\n{stderr}"
     );
 }
@@ -562,7 +539,7 @@ fn a_metadata_document_listing_no_versions_is_not_exempt_from_the_gate() {
 /// under the `fail-on: vulnerable` the shipped Action defaults to. On `master` the same
 /// manifest exited 0.
 #[test]
-fn the_ordinary_npm_ranges_no_longer_make_a_repository_unanswerable() {
+fn the_ordinary_npm_ranges_are_evaluated() {
     let (_tmp, dir) = workdir("gate_npm_range_dialects");
     let base = registry(vec![
         (
@@ -593,7 +570,7 @@ fn the_ordinary_npm_ranges_no_longer_make_a_repository_unanswerable() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         !stderr.contains("could not be evaluated"),
         "a documented range was read as unevaluable:\n{stderr}"
@@ -632,7 +609,7 @@ fn a_dart_any_constraint_is_read_as_no_constraint() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         !stderr.contains("could not be evaluated"),
         "`any` was read as unevaluable:\n{stderr}"
@@ -685,10 +662,10 @@ fn a_dist_tag_is_undetermined_rather_than_unevaluated() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(stdout.contains("undetermined"), "stdout: {stdout}");
     assert!(
-        stderr.contains("note: 1 dependency has a declared version this run could not read"),
+        stderr.contains("express: `next` is not an exact version"),
         "stderr: {stderr}"
     );
 
@@ -762,15 +739,12 @@ fn an_override_referencing_a_workspace_dependency_is_not_sent_to_a_registry() {
     let output = check(&dir, &config, &["--fail-on", "vulnerable"]);
     let (stdout, stderr, code) = outcome(&output);
 
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     assert!(
         !stdout.contains("unparseable constraint") && !stdout.contains("not found"),
         "a workspace referent was asked of npm:\n{stdout}"
     );
-    assert!(
-        !stderr.contains("could not be evaluated"),
-        "stderr: {stderr}"
-    );
+    assert!(!stderr.contains("my-lib"), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
@@ -813,7 +787,7 @@ fn the_refusal_names_the_registry_that_declined_and_not_the_one_that_answered() 
     assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
     let refusal = stderr
         .lines()
-        .find(|line| line.contains("cannot honour --fail-on"))
+        .find(|line| line.contains("did not answer"))
         .unwrap_or_else(|| panic!("no refusal on stderr:\n{stderr}"));
 
     // The Go proxy is named, by its own host.
@@ -834,142 +808,6 @@ fn the_refusal_names_the_registry_that_declined_and_not_the_one_that_answered() 
     );
     // The manifest whose registry answered is still evaluated in full.
     assert!(stdout.contains("express"), "stdout: {stdout}");
-}
-
-// ---------------------------------------------------------------------------
-// `--certify-answered`: certify the manifests whose registries all answered
-// ---------------------------------------------------------------------------
-
-/// #142's mixed case: one manifest, two routes, one answered. A `deno.json` whose npm
-/// imports resolve against a registry that answers while its JSR imports go to one that
-/// returns `500` — and, beside it, a `package.json` whose only registry answered.
-///
-/// Returns the scratch guard, the directory, the config, and JSR's printed authority.
-/// `chalk` is the `deno.json`'s npm import; `chalk_range` decides whether it is behind.
-fn mixed_deno_project(name: &str, chalk_range: &str) -> (TempDir, PathBuf, PathBuf, String) {
-    let (tmp, dir) = workdir(name);
-    let npm = registry(vec![
-        (
-            "/express".to_string(),
-            packument("express", &["4.19.2"], "4.19.2"),
-        ),
-        (
-            "/chalk".to_string(),
-            packument("chalk", &["4.1.2", "5.3.0"], "5.3.0"),
-        ),
-    ]);
-    // JSR declines rather than saying "no such package": a 404 would be an answer.
-    let jsr = registry(vec![("/@std/path/meta.json".to_string(), status(500))]);
-    let config = dir.join(".dependable.toml");
-    fs::write(
-        &config,
-        format!(
-            "[npm]\nregistry = \"{npm}\"\njsr_registry = \"{jsr}\"\n\n\
-             [vulnerability]\nenabled = true\nosv_batch_url = \"{npm}{OSV_BATCH_PATH}\"\n"
-        ),
-    )
-    .unwrap();
-    fs::create_dir_all(dir.join("edge")).unwrap();
-    fs::write(
-        dir.join("edge/deno.json"),
-        format!(
-            "{{ \"imports\": {{ \"chalk\": \"npm:chalk@{chalk_range}\", \
-             \"path\": \"jsr:@std/path@^1.0.0\" }} }}\n"
-        ),
-    )
-    .unwrap();
-    let jsr_authority = jsr.trim_start_matches("http://").to_owned();
-    (tmp, dir, config, jsr_authority)
-}
-
-/// The fully answered `package.json` beside [`mixed_deno_project`]'s `deno.json`.
-fn write_answered_package_json(dir: &Path) {
-    fs::write(
-        dir.join("package.json"),
-        "{\"name\":\"app\",\"dependencies\":{\"express\":\"^4.19.0\"}}\n",
-    )
-    .unwrap();
-}
-
-/// #142. By default one declining registry refuses the whole run. Under
-/// `--certify-answered` the manifest whose registries all answered is certified, and the
-/// `deno.json` is left uncertified *in full* — its npm import answered too, but the
-/// manifest is the unit the warning and the reader see.
-#[test]
-fn certify_answered_certifies_the_answered_manifest_and_names_the_mixed_one() {
-    let (_tmp, dir, config, jsr_authority) = mixed_deno_project("gate_certify_mixed", "^5.0.0");
-    write_answered_package_json(&dir);
-
-    let (stdout, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "vulnerable"]));
-    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        stderr.contains("cannot honour --fail-on"),
-        "stderr: {stderr}"
-    );
-
-    let (stdout, stderr, code) = outcome(&check(
-        &dir,
-        &config,
-        &["--fail-on", "vulnerable", "--certify-answered"],
-    ));
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        !stderr.contains("cannot honour --fail-on"),
-        "a run with an answered manifest was still refused:\n{stderr}"
-    );
-    let uncertified: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.contains("is not certified"))
-        .collect();
-    assert_eq!(uncertified.len(), 1, "stderr: {stderr}");
-    assert!(
-        uncertified[0].contains("deno.json")
-            && uncertified[0].contains(&format!(
-                "the npm ({jsr_authority}) registry did not answer"
-            )),
-        "the mixed manifest was not named with the registry that declined:\n{stderr}"
-    );
-    // Both manifests are still reported in full.
-    assert!(
-        stdout.contains("express") && stdout.contains("chalk"),
-        "stdout: {stdout}"
-    );
-}
-
-/// A finding the answered half of an uncertified manifest established still fails the
-/// build: only *passing* over that manifest was in doubt.
-#[test]
-fn certify_answered_still_fails_on_a_finding_in_an_uncertified_manifest() {
-    let (_tmp, dir, config, _) = mixed_deno_project("gate_certify_finding", "^4.0.0");
-    write_answered_package_json(&dir);
-
-    let (stdout, stderr, code) = outcome(&check(
-        &dir,
-        &config,
-        &["--fail-on", "outdated", "--certify-answered"],
-    ));
-    assert_eq!(code, 1, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(stderr.contains("is not certified"), "stderr: {stderr}");
-}
-
-/// With nothing fully answered there is nothing to certify, and certifying the empty set
-/// would be the vacuous pass the gate exists to refuse.
-#[test]
-fn certify_answered_refuses_a_run_with_no_fully_answered_manifest() {
-    let (_tmp, dir, config, jsr_authority) = mixed_deno_project("gate_certify_nothing", "^5.0.0");
-
-    let (stdout, stderr, code) = outcome(&check(
-        &dir,
-        &config,
-        &["--fail-on", "vulnerable", "--certify-answered"],
-    ));
-    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(
-        stderr.contains(&format!(
-            "cannot honour --fail-on: the npm ({jsr_authority}) registry did not answer"
-        )),
-        "stderr: {stderr}"
-    );
 }
 
 // ---------------------------------------------------------------------------

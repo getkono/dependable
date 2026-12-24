@@ -1,12 +1,14 @@
 //! Machine-readable text output: one line per dependency.
 
-use super::{ManifestReport, current_display, latest_display};
+use super::{ManifestReport, current_display, latest_display, printable};
+use crate::gate::Verdict;
 
-/// Render each dependency as `STATUS name current latest manifest [ids]`.
+/// Render each dependency as `STATUS name current latest manifest [ids]`, then each thing
+/// that was not verified as `UNVERIFIED reason package path`.
 ///
 /// # Errors
 /// Never fails; returns `Result` to match the renderer signature.
-pub fn render(reports: &[ManifestReport]) -> anyhow::Result<()> {
+pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<()> {
     for report in reports {
         let manifest = report.path.display().to_string();
         for result in &report.results {
@@ -18,13 +20,29 @@ pub fn render(reports: &[ManifestReport]) -> anyhow::Result<()> {
             println!(
                 "{:<8} {} {} {} {}{}",
                 result.status.token(),
-                result.item.name,
-                current_display(result),
-                latest_display(result),
-                manifest,
+                printable(&result.item.name),
+                printable(&current_display(result)),
+                printable(&latest_display(result)),
+                printable(&manifest),
                 ids
             );
         }
+    }
+    let coverage = &verdict.coverage;
+    let open = coverage.gaps().iter().map(|gap| ("UNVERIFIED", gap));
+    let acknowledged = coverage
+        .acknowledged()
+        .iter()
+        .map(|(gap, _)| ("ACKNOWLEDGED", gap));
+    for (tag, gap) in open.chain(acknowledged) {
+        println!(
+            "{tag} {} {} {}",
+            gap.kind.token(),
+            gap.package
+                .as_ref()
+                .map_or_else(|| "-".to_owned(), |p| printable(&p.name)),
+            printable(&gap.path)
+        );
     }
     Ok(())
 }

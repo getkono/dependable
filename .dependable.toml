@@ -5,8 +5,9 @@
 concurrency = 20
 # Read Cargo.lock to show the resolved version.
 lock_file = true
-# Exit non-zero in CI when results match: "none" | "outdated" | "vulnerable" | "any".
-fail_on = "none"
+# What fails a run: "vulnerable" | "outdated" | "any" | "none". Every value but "none"
+# also exits 2 when anything could not be verified.
+# fail_on = "vulnerable"
 # Pre-release handling: "exclude" | "include-always" | "include-if-current".
 unstable = "exclude"
 

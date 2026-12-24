@@ -394,7 +394,7 @@ fn the_ecosystem_filter_runs_before_the_glob_filter() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("no manifest matched svc/go.mod (searched 1 manifest up to --depth 3)"),
+        stderr.contains("no manifest matched svc/go.mod (searched 1 manifest up to --depth 64)"),
         "the glob must report against the narrowed set, and be the filter that came back empty: {stderr}"
     );
     assert!(
@@ -419,7 +419,7 @@ fn the_ecosystem_filter_runs_before_the_glob_filter() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
-        stderr.contains("no manifest matched nope/* (searched 1 manifest up to --depth 3)"),
+        stderr.contains("no manifest matched nope/* (searched 1 manifest up to --depth 64)"),
         "the count is the manifests still in play, not the ones on disk: {stderr}"
     );
     assert!(

@@ -1,0 +1,551 @@
+//! The verdict: findings and the coverage ledger in, one exit code out.
+//!
+//! | Exit | Meaning |
+//! |---|---|
+//! | 0 | Nothing the gate looks for was found, and nothing was left unverified |
+//! | 1 | Something the gate looks for was found |
+//! | 2 | Nothing was found, but part of the project was not verified |
+//!
+//! A finding outranks a gap: it is a fact whatever else went unread. Both are always
+//! printed, so exit 1 never hides that the run was also incomplete.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use dependable_fetch::DependencyStatus;
+use dependable_fetch::core::{Acknowledgement, Coverage, Gap, GapKind};
+use serde::{Deserialize, Serialize};
+use time::{Date, Month, OffsetDateTime};
+
+use crate::cli::FailOn;
+use crate::output::{ManifestReport, printable};
+
+/// One `[[acknowledge]]` entry: a gap the project accepts, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeEntry {
+    /// The path exactly as the tool prints it.
+    pub path: String,
+    /// The package, when the gap is about one package and not the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// Why this is acceptable. Printed on every run.
+    pub reason: String,
+}
+
+/// One `[[accept]]` entry: a known advisory the project has decided to live with.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptEntry {
+    /// The advisory's ID, or any of its aliases.
+    pub advisory: String,
+    /// The package it is accepted for.
+    pub package: String,
+    /// Why this is acceptable. Printed on every run.
+    pub reason: String,
+    /// The last day it applies, `YYYY-MM-DD`. Required, so a decision is revisited.
+    pub expires: String,
+}
+
+/// The validated `[[acknowledge]]` and `[[accept]]` entries.
+#[derive(Debug, Default)]
+pub struct Exceptions {
+    acknowledge: Vec<Acknowledgement>,
+    accept: Vec<(AcceptEntry, Date)>,
+}
+
+impl Exceptions {
+    /// Validate the config's entries.
+    ///
+    /// # Errors
+    /// When a reason is blank or an expiry is not a date. An exception nobody can
+    /// explain, or that never ends by accident, is a configuration error.
+    pub fn new(acknowledge: &[AcknowledgeEntry], accept: &[AcceptEntry]) -> anyhow::Result<Self> {
+        let mut out = Self::default();
+        for entry in acknowledge {
+            anyhow::ensure!(
+                !entry.reason.trim().is_empty(),
+                "`[[acknowledge]]` for {} needs a reason",
+                entry.path
+            );
+            let rule = Acknowledgement::new(&entry.path, &entry.reason);
+            out.acknowledge.push(match &entry.package {
+                Some(package) => rule.for_package(package),
+                None => rule,
+            });
+        }
+        for entry in accept {
+            anyhow::ensure!(
+                !entry.reason.trim().is_empty(),
+                "`[[accept]]` for {} needs a reason",
+                entry.advisory
+            );
+            let expires = parse_date(&entry.expires).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "`[[accept]]` for {}: expires = \"{}\" is not a YYYY-MM-DD date",
+                    entry.advisory,
+                    entry.expires
+                )
+            })?;
+            out.accept.push((entry.clone(), expires));
+        }
+        Ok(out)
+    }
+}
+
+/// `YYYY-MM-DD`, strictly.
+fn parse_date(text: &str) -> Option<Date> {
+    let mut parts = text.split('-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let month = Month::try_from(month.parse::<u8>().ok()?).ok()?;
+    Date::from_calendar_date(year.parse().ok()?, month, day.parse().ok()?).ok()
+}
+
+/// A finding covered by an `[[accept]]` entry. Still a finding, and still printed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Accepted {
+    pub package: String,
+    pub advisory: String,
+    pub reason: String,
+    pub expires: String,
+}
+
+/// Everything the exit code and the renderers read about one finished run.
+#[derive(Debug, Default)]
+pub struct Verdict {
+    /// What was verified, what was not, and what was acknowledged.
+    pub coverage: Coverage,
+    /// The findings an unexpired `[[accept]]` entry covers.
+    pub accepted: Vec<Accepted>,
+    /// Exceptions that did not apply, in words: stale, or expired.
+    pub notes: Vec<String>,
+}
+
+impl Verdict {
+    /// Apply `exceptions` to what a run found, as of today in UTC.
+    #[must_use]
+    pub fn new(reports: &[ManifestReport], coverage: Coverage, exceptions: &Exceptions) -> Self {
+        Self::on(
+            OffsetDateTime::now_utc().date(),
+            reports,
+            coverage,
+            exceptions,
+        )
+    }
+
+    fn on(
+        today: Date,
+        reports: &[ManifestReport],
+        mut coverage: Coverage,
+        exceptions: &Exceptions,
+    ) -> Self {
+        let mut notes = Vec::new();
+        for stale in coverage.acknowledge(&exceptions.acknowledge) {
+            let package = stale
+                .package
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" ({p})"));
+            notes.push(format!(
+                "`[[acknowledge]]` for {}{package} covers nothing in this run; remove it if the gap is gone",
+                stale.path
+            ));
+        }
+        let mut accepted: Vec<Accepted> = Vec::new();
+        for (entry, expires) in &exceptions.accept {
+            if *expires < today {
+                notes.push(format!(
+                    "`[[accept]]` for {} in {} expired on {} and no longer applies",
+                    entry.advisory, entry.package, entry.expires
+                ));
+                continue;
+            }
+            let mut used = false;
+            for result in reports.iter().flat_map(|report| &report.results) {
+                if result.item.name != entry.package {
+                    continue;
+                }
+                for id in &result.current_vulnerabilities {
+                    let matches = *id == entry.advisory
+                        || result
+                            .advisory(id)
+                            .is_some_and(|a| a.aliases.contains(&entry.advisory));
+                    if matches {
+                        used = true;
+                        let found = Accepted {
+                            package: entry.package.clone(),
+                            advisory: id.clone(),
+                            reason: entry.reason.clone(),
+                            expires: entry.expires.clone(),
+                        };
+                        if !accepted.contains(&found) {
+                            accepted.push(found);
+                        }
+                    }
+                }
+            }
+            if !used {
+                notes.push(format!(
+                    "`[[accept]]` for {} in {} matches nothing in this run; remove it if the advisory is gone",
+                    entry.advisory, entry.package
+                ));
+            }
+        }
+        Self {
+            coverage,
+            accepted,
+            notes,
+        }
+    }
+
+    /// Whether any advisory on this result is not accepted.
+    fn is_vulnerable(&self, result: &dependable_fetch::CheckResult) -> bool {
+        result.status == DependencyStatus::Vulnerable
+            && !(!result.current_vulnerabilities.is_empty()
+                && result.current_vulnerabilities.iter().all(|id| {
+                    self.accepted
+                        .iter()
+                        .any(|a| a.package == result.item.name && a.advisory == *id)
+                }))
+    }
+
+    /// The process exit code under `fail_on`.
+    #[must_use]
+    pub fn exit_code(&self, reports: &[ManifestReport], fail_on: FailOn) -> u8 {
+        if fail_on == FailOn::None {
+            return 0;
+        }
+        let found = reports
+            .iter()
+            .flat_map(|report| &report.results)
+            .any(|result| {
+                let behind = matches!(
+                    result.status,
+                    DependencyStatus::Outdated | DependencyStatus::UpdateAvailable
+                );
+                let clean = matches!(
+                    result.status,
+                    DependencyStatus::UpToDate | DependencyStatus::Local | DependencyStatus::Git
+                );
+                match fail_on {
+                    FailOn::None => false,
+                    FailOn::Vulnerable => self.is_vulnerable(result),
+                    FailOn::Outdated => behind || self.is_vulnerable(result),
+                    // An accepted advisory says nothing about being current, and a
+                    // vulnerable result does not record whether it is.
+                    FailOn::Any => !clean,
+                }
+            });
+        if found {
+            1
+        } else if self.coverage.is_complete() {
+            0
+        } else {
+            2
+        }
+    }
+
+    /// The report for people: what was not verified, what was acknowledged or accepted,
+    /// and which exceptions are stale. Empty for a complete run with no exceptions.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let gaps = grouped(self.coverage.gaps().iter());
+        if !gaps.is_empty() {
+            out.push(format!("NOT VERIFIED ({}):", self.coverage.gaps().len()));
+            out.extend(gaps.into_iter().map(|line| format!("  {line}")));
+        }
+        if !self.coverage.acknowledged().is_empty() {
+            out.push(format!(
+                "NOT VERIFIED, acknowledged ({}):",
+                self.coverage.acknowledged().len()
+            ));
+            for (gap, reason) in self.coverage.acknowledged() {
+                let lines = grouped(std::iter::once(gap));
+                out.extend(
+                    lines
+                        .into_iter()
+                        .map(|line| format!("  {line} [acknowledged: {}]", printable(reason))),
+                );
+            }
+        }
+        if !self.accepted.is_empty() {
+            out.push(format!("ACCEPTED advisories ({}):", self.accepted.len()));
+            for a in &self.accepted {
+                out.push(format!(
+                    "  {} in {} until {}: {}",
+                    printable(&a.advisory),
+                    printable(&a.package),
+                    a.expires,
+                    printable(&a.reason)
+                ));
+            }
+        }
+        out.extend(
+            self.notes
+                .iter()
+                .map(|note| format!("warning: {}", printable(note))),
+        );
+        out
+    }
+}
+
+/// How many package names one line lists before it counts the rest.
+const NAMED: usize = 8;
+
+/// One line per file and reason, naming the packages it covers.
+fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<String> {
+    let mut packages: BTreeMap<(&str, GapKind), Vec<&Gap>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for gap in gaps {
+        if gap.package.is_some() {
+            packages.entry((&gap.path, gap.kind)).or_default().push(gap);
+        } else {
+            out.push(format!(
+                "{}: {}",
+                printable(&gap.path),
+                printable(&gap.detail)
+            ));
+        }
+    }
+    for ((path, kind), gaps) in packages {
+        let names: Vec<String> = gaps
+            .iter()
+            .filter_map(|gap| gap.package.as_ref())
+            .map(|package| printable(&package.name))
+            .collect();
+        if let ([gap], [name]) = (gaps.as_slice(), names.as_slice()) {
+            out.push(format!(
+                "{}: {name}: {}",
+                printable(path),
+                printable(&gap.detail)
+            ));
+            continue;
+        }
+        let shown = names[..names.len().min(NAMED)].join(", ");
+        let more = match names.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        out.push(format!(
+            "{}: {} packages {}: {shown}{more}",
+            printable(path),
+            names.len(),
+            describe(kind)
+        ));
+    }
+    out
+}
+
+/// Why a group of packages was not verified, as the end of a sentence.
+fn describe(kind: GapKind) -> &'static str {
+    match kind {
+        GapKind::NoExactVersion => "have no exact version, because no lockfile resolves them",
+        GapKind::UnidentifiedSource => "come from a source advisories are not published against",
+        GapKind::NotInRegistry => "are not in their registry",
+        GapKind::NotInSnapshot => "are not covered by the snapshot",
+        GapKind::AdvisoryDisagreement => "got a different answer from the advisory source",
+        _ => "were not verified",
+    }
+}
+
+/// The directory ledger paths are written relative to, and the way to get there.
+#[derive(Debug, Clone)]
+pub struct Base(Option<PathBuf>);
+
+impl Base {
+    /// Paths relative to `dir`.
+    #[must_use]
+    pub fn new(dir: &Path) -> Self {
+        Self(std::fs::canonicalize(dir).ok())
+    }
+
+    /// `path` as the ledger prints it: relative to the base where it is inside it, and
+    /// unchanged where it is not.
+    #[must_use]
+    pub fn label(&self, path: &str) -> String {
+        let real = resolve(Path::new(path));
+        match (&self.0, real) {
+            (Some(base), Some(real)) => real
+                .strip_prefix(base)
+                .map_or_else(|_| path.to_owned(), crate::output::posix),
+            _ => path.to_owned(),
+        }
+    }
+}
+
+/// `path` with its directory resolved. The final component is kept as written, so a
+/// file that is itself missing or is a symlink keeps the name it was asked for by.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            Some(std::fs::canonicalize(parent).ok()?.join(name))
+        }
+        _ => std::fs::canonicalize(path).ok(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dependable_fetch::core::parse;
+    use dependable_fetch::{CheckResult, Ecosystem, ManifestKind};
+
+    use super::*;
+
+    fn report(name: &str, status: DependencyStatus, ids: &[&str]) -> ManifestReport {
+        let item = parse(
+            ManifestKind::CargoToml,
+            &format!("[dependencies]\n{name} = \"1\"\n"),
+        )
+        .expect("fixture")
+        .items
+        .remove(0);
+        let mut result = CheckResult::new(item, status);
+        result.current_vulnerabilities = ids.iter().map(|id| (*id).to_owned()).collect();
+        ManifestReport {
+            path: PathBuf::from("Cargo.toml"),
+            ecosystem: Ecosystem::Rust,
+            results: vec![result],
+            workspace_root: None,
+            dependencies_unread: false,
+        }
+    }
+
+    fn gapped() -> Coverage {
+        let mut coverage = Coverage::new();
+        coverage.record(Gap::new(
+            GapKind::UnsupportedFormat,
+            "yarn.lock",
+            "not supported",
+        ));
+        coverage
+    }
+
+    fn accept(advisory: &str, expires: &str) -> Exceptions {
+        Exceptions::new(
+            &[],
+            &[AcceptEntry {
+                advisory: advisory.into(),
+                package: "time".into(),
+                reason: "not reachable".into(),
+                expires: expires.into(),
+            }],
+        )
+        .expect("valid")
+    }
+
+    fn today() -> Date {
+        parse_date("2026-06-15").expect("date")
+    }
+
+    fn code(reports: &[ManifestReport], coverage: Coverage, fail_on: FailOn) -> u8 {
+        Verdict::on(today(), reports, coverage, &Exceptions::default()).exit_code(reports, fail_on)
+    }
+
+    #[test]
+    fn a_complete_clean_run_is_the_only_way_to_exit_zero() {
+        let clean = [report("time", DependencyStatus::UpToDate, &[])];
+        for gate in [FailOn::Vulnerable, FailOn::Outdated, FailOn::Any] {
+            assert_eq!(code(&clean, Coverage::new(), gate), 0, "{gate:?}");
+            assert_eq!(code(&clean, gapped(), gate), 2, "{gate:?}");
+        }
+        assert_eq!(code(&clean, gapped(), FailOn::None), 0);
+    }
+
+    #[test]
+    fn a_finding_outranks_a_gap() {
+        let bad = [report("time", DependencyStatus::Vulnerable, &["RUSTSEC-1"])];
+        assert_eq!(code(&bad, gapped(), FailOn::Vulnerable), 1);
+    }
+
+    #[test]
+    fn being_outdated_alone_does_not_fail_the_default_gate() {
+        let old = [report("time", DependencyStatus::Outdated, &[])];
+        assert_eq!(code(&old, Coverage::new(), FailOn::Vulnerable), 0);
+        assert_eq!(code(&old, Coverage::new(), FailOn::Outdated), 1);
+    }
+
+    #[test]
+    fn an_accepted_advisory_stops_failing_and_stays_printed() {
+        let bad = [report("time", DependencyStatus::Vulnerable, &["RUSTSEC-1"])];
+        let verdict = Verdict::on(
+            today(),
+            &bad,
+            Coverage::new(),
+            &accept("RUSTSEC-1", "2026-06-15"),
+        );
+        assert_eq!(verdict.exit_code(&bad, FailOn::Vulnerable), 0);
+        assert!(verdict.lines().join("\n").contains("RUSTSEC-1 in time"));
+    }
+
+    #[test]
+    fn accepting_one_advisory_does_not_cover_another_on_the_same_package() {
+        let bad = [report(
+            "time",
+            DependencyStatus::Vulnerable,
+            &["RUSTSEC-1", "RUSTSEC-2"],
+        )];
+        let verdict = Verdict::on(
+            today(),
+            &bad,
+            Coverage::new(),
+            &accept("RUSTSEC-1", "2027-01-01"),
+        );
+        assert_eq!(verdict.exit_code(&bad, FailOn::Vulnerable), 1);
+    }
+
+    #[test]
+    fn an_expired_acceptance_fails_again_and_says_so() {
+        let bad = [report("time", DependencyStatus::Vulnerable, &["RUSTSEC-1"])];
+        let verdict = Verdict::on(
+            today(),
+            &bad,
+            Coverage::new(),
+            &accept("RUSTSEC-1", "2026-06-14"),
+        );
+        assert_eq!(verdict.exit_code(&bad, FailOn::Vulnerable), 1);
+        assert!(verdict.notes[0].contains("expired"));
+    }
+
+    #[test]
+    fn an_exception_needs_a_reason_and_a_real_date() {
+        let blank = AcknowledgeEntry {
+            path: "yarn.lock".into(),
+            package: None,
+            reason: " ".into(),
+        };
+        assert!(Exceptions::new(&[blank], &[]).is_err());
+        for date in ["2026-02-30", "soon", "26-01-01", "2026-1-1", ""] {
+            assert!(parse_date(date).is_none(), "{date}");
+        }
+    }
+
+    #[test]
+    fn many_packages_with_one_cause_are_one_line() {
+        let gaps: Vec<Gap> = (0..20)
+            .map(|i| {
+                Gap::new(GapKind::NoExactVersion, "requirements.txt", "x")
+                    .for_package(format!("p{i}"), None)
+            })
+            .collect();
+        let lines = grouped(gaps.iter());
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("20 packages"), "{}", lines[0]);
+        assert!(lines[0].ends_with("and 12 more"), "{}", lines[0]);
+    }
+
+    #[test]
+    fn control_characters_in_a_name_never_reach_the_terminal() {
+        let gap = Gap::new(GapKind::NoExactVersion, "a", "x")
+            .for_package("e\u{1b}[31mvil\n::error::", None);
+        let line = grouped(std::iter::once(&gap)).remove(0);
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line:?}");
+    }
+}

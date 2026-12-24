@@ -11,16 +11,16 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::Context;
 use dependable_fetch::core::{
-    AlternateRegistryDecl, NpmrcConfig, PackageField, ProjectMeta, apply_lockfile, lockfile_items,
-    parse, parse_cargo_config, parse_npmrc, parse_project, parse_workspace,
-    resolve_workspace_inheritance,
+    AlternateRegistryDecl, Coverage, Gap, GapKind, NpmrcConfig, PackageField, ProjectMeta,
+    apply_lockfile, lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project,
+    parse_workspace, resolve_workspace_inheritance,
 };
 use dependable_fetch::{
-    CheckError, Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, GraphSource,
-    HexFetcher, Item, JsrFetcher, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher,
-    PackageSource, PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher,
-    ScopedRegistry, TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client,
-    build_workspace_graph, workspace_root_of, workspace_source,
+    CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
+    Item, JsrFetcher, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher, PackageSource,
+    PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher, ScopedRegistry,
+    TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client, build_workspace_graph,
+    workspace_root_of, workspace_source,
 };
 use dependable_tui::TuiOptions;
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -33,8 +33,9 @@ use crate::config::{Config, load_config};
 #[cfg(feature = "report")]
 use crate::config::{PolicySource, load_policy};
 use crate::fix;
+use crate::gate::{Base, Exceptions, Verdict};
 use crate::output::list::ProjectReport;
-use crate::output::{self, ManifestReport, ScanIntegrity};
+use crate::output::{self, ManifestReport, printable};
 
 /// Effective settings after layering CLI flags over env vars over config.
 struct Settings {
@@ -106,7 +107,19 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
     // The old test `args.fail_on != FailOn::None` could not tell an explicit
     // `--fail-on none` from clap's default, so a config `fail_on` could not be turned
     // off from the command line at all.
-    let fail_on = args.fail_on.or(env_fail_on).unwrap_or(cfg.global.fail_on);
+    let chosen = args.fail_on.or(env_fail_on).or(cfg.global.fail_on);
+    let check_vuln = cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln;
+    let fail_on = chosen.unwrap_or(if check_vuln {
+        FailOn::Vulnerable
+    } else {
+        // Nobody named a gate and the scan it would read is switched off. Saying so is
+        // the whole of what this run can honestly do.
+        eprintln!(
+            "warning: vulnerability scanning is off, so nothing in this run is verified \
+             and no gate applies"
+        );
+        FailOn::None
+    });
 
     Ok(Settings {
         concurrency: args
@@ -116,7 +129,7 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
             .max(1),
         depth: args.depth,
         check_lockfile: !args.no_lock_file && cfg.global.lock_file,
-        check_vuln: cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln,
+        check_vuln,
         licenses: policy_requires_licenses(cfg),
         cache: !args.no_cache && !env_no_cache,
         fail_on,
@@ -150,7 +163,12 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(settings: &Settings, cfg: &Config, show_progress: bool) -> anyhow::Result<Self> {
+    fn new(
+        settings: &Settings,
+        cfg: &Config,
+        project: &Project,
+        show_progress: bool,
+    ) -> anyhow::Result<Self> {
         // One HTTP client, shared (connection pool included) by every fetcher.
         let client = build_client().context("building HTTP client")?;
         let mut builder = Checker::builder()
@@ -192,7 +210,7 @@ impl Engine {
             // Layer `.npmrc` on top of config: its `registry=` (if any) overrides
             // the configured default, and its `_authToken`s become bearer auth for
             // the default and per-scope private registries.
-            let npmrc = npmrc_config();
+            let npmrc = npmrc_config(project);
             let registry = npmrc
                 .default_registry
                 .clone()
@@ -292,49 +310,34 @@ impl Engine {
         Ok(Self { checker })
     }
 
-    /// Check one manifest, returning `None` (with a skip note) when its ecosystem
-    /// has no registered checker or no parser yet — so a polyglot repo with a
-    /// not-yet-supported manifest does not abort the whole run.
-    async fn check_manifest(&self, path: &Path) -> anyhow::Result<Option<ManifestReport>> {
-        // The lockfile notices wait for the outcome: a manifest whose ecosystem is
-        // switched off is skipped, and a warning about its lockfile — or about a
-        // `Package.resolved` it lacks — is advice about a project nobody asked to
-        // check. Every other outcome prints them exactly as before, ahead of
-        // anything else said about the manifest.
+    /// Check one manifest. The ledger is always returned; the report is `None` when the
+    /// manifest produced no results, and the ledger then says why.
+    ///
+    /// The one silent case is an ecosystem the config switched off, which is a choice
+    /// and not a gap. Nothing here aborts the run: one file that cannot be read says
+    /// nothing about the others.
+    async fn check_manifest(&self, path: &Path, base: &Base) -> (Option<ManifestReport>, Coverage) {
         let outcome = self.checker.check_path(path).await;
+        // A manifest whose ecosystem is switched off is skipped, and a warning about its
+        // lockfile is advice about a project nobody asked to check.
         let dependencies_unread = match outcome {
             Err(CheckError::UnsupportedEcosystem(_)) => false,
             _ => report_lockfile_notices(path),
         };
-        match outcome {
+        let (kind, detail) = match outcome {
             Ok(check) => {
                 for warning in &check.warnings {
-                    eprintln!("warning: {} — {warning}", path.display());
+                    eprintln!("warning: {} — {}", path.display(), printable(warning));
                 }
-                // Split by provenance, not by status: a 404 is the registry answering,
-                // and anything else that produced an `Error` is this run failing to
-                // evaluate the dependency. Only the first is exempt from the gate.
-                let count = |origin| {
-                    check
-                        .results
-                        .iter()
-                        .filter(|r| r.error_origin == origin)
-                        .count()
-                };
-                let integrity = ScanIntegrity {
-                    vulnerability_scan_failed: check.vulnerability_scan_failed,
-                    registry_unreachable: check.unreachable_registries.clone(),
-                    unresolved: count(ErrorOrigin::NotFound),
-                    unevaluated: count(ErrorOrigin::Local),
-                };
-                Ok(Some(ManifestReport {
+                let report = ManifestReport {
                     path: path.to_path_buf(),
                     ecosystem: check.ecosystem,
                     results: check.results,
                     workspace_root: check.workspace_root,
                     dependencies_unread,
-                    integrity,
-                }))
+                };
+                let coverage = check.coverage.map_paths(|path| base.label(path));
+                return (Some(report), coverage);
             }
             Err(CheckError::UnsupportedEcosystem(eco)) => {
                 eprintln!(
@@ -342,18 +345,27 @@ impl Engine {
                     path.display(),
                     eco.display_name()
                 );
-                Ok(None)
+                return (None, Coverage::new());
             }
-            Err(CheckError::Parse(ParseError::Unsupported(kind))) => {
-                eprintln!("skipping {}: no parser for {kind:?}", path.display());
-                Ok(None)
+            Err(CheckError::Parse(ParseError::Unsupported(kind))) => (
+                GapKind::UnsupportedFormat,
+                format!("no parser for {kind:?}"),
+            ),
+            Err(CheckError::UnknownManifest(_)) => (
+                GapKind::UnsupportedFormat,
+                "this is not a manifest this tool recognizes".to_owned(),
+            ),
+            Err(CheckError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                (GapKind::PathMissing, "this file does not exist".to_owned())
             }
-            Err(CheckError::UnknownManifest(p)) => {
-                eprintln!("skipping {}: unrecognized manifest", p.display());
-                Ok(None)
-            }
-            Err(e) => Err(anyhow::Error::new(e).context(format!("checking {}", path.display()))),
-        }
+            Err(CheckError::Io(e)) => (GapKind::Unreadable, format!("could not be read: {e}")),
+            Err(CheckError::Parse(e)) => (GapKind::Malformed, format!("could not be parsed: {e}")),
+            Err(e) => (GapKind::RegistryUnavailable, e.to_string()),
+        };
+        let mut coverage = Coverage::new();
+        let label = base.label(&path.to_string_lossy());
+        coverage.record(Gap::new(kind, label, detail));
+        (None, coverage)
     }
 }
 
@@ -426,38 +438,122 @@ fn warn_include_ghsa(setting: &str) {
 /// The config file read when `--config` is not given.
 const DEFAULT_CONFIG: &str = ".dependable.toml";
 
-/// Read the config every subcommand starts from, returning the path it came from
-/// alongside it.
+/// The project a command was pointed at: where it is, and which files govern it.
+struct Project {
+    /// The directory scanned, or the one holding the `--manifest` file.
+    dir: PathBuf,
+    /// The repository root above [`dir`](Self::dir), when there is one.
+    repository: Option<PathBuf>,
+}
+
+impl Project {
+    fn new(path: Option<&Path>, manifest: Option<&Path>) -> Self {
+        let dir = match manifest {
+            Some(manifest) => manifest
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+            None => path.map_or_else(|| PathBuf::from("."), Path::to_path_buf),
+        };
+        let repository = std::fs::canonicalize(&dir).ok().and_then(|dir| {
+            dir.ancestors()
+                .find(|dir| dir.join(".git").exists())
+                .map(Path::to_path_buf)
+        });
+        Self { dir, repository }
+    }
+
+    /// The nearest file called `name`, from the scanned directory up to the repository
+    /// root. Without a repository only the directory itself is looked in, so a scan of
+    /// an unpacked archive never adopts a file from wherever it was unpacked.
+    fn find(&self, name: &str) -> Option<PathBuf> {
+        let own = self.dir.join(name);
+        if own.is_file() {
+            return Some(own);
+        }
+        let repository = self.repository.as_ref()?;
+        let dir = std::fs::canonicalize(&self.dir).ok()?;
+        dir.ancestors()
+            .take_while(|dir| dir.starts_with(repository))
+            .map(|dir| dir.join(name))
+            .find(|path| path.is_file())
+    }
+
+    /// Whether the command was run from inside this project.
+    fn is_current(&self) -> bool {
+        let root = self
+            .repository
+            .clone()
+            .or_else(|| std::fs::canonicalize(&self.dir).ok());
+        let cwd = std::env::current_dir().and_then(std::fs::canonicalize);
+        matches!((root, cwd), (Some(root), Ok(cwd)) if cwd.starts_with(&root))
+    }
+
+    /// What ledger paths are written relative to: the directory of the config that was
+    /// found, so an `[[acknowledge]]` path reads relative to the file it is written in,
+    /// else the repository root, else the scanned directory.
+    fn base(&self, config: Option<&Path>) -> Base {
+        let dir = config
+            .and_then(Path::parent)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .or(self.repository.as_deref())
+            .unwrap_or(&self.dir);
+        Base::new(dir)
+    }
+}
+
+/// The config a command runs under.
+struct Loaded {
+    /// The file it came from, when there was one.
+    path: Option<PathBuf>,
+    config: Config,
+    base: Base,
+}
+
+/// Read the config governing `project`.
 ///
-/// Only the default may be missing. `--config` used to carry `.dependable.toml` as
-/// a clap default, which left no way to tell a named file from an unnamed one, so a
-/// workflow whose `--config ci/dependable.toml` had been moved ran on defaults —
-/// every `[policy]` gate gone, nothing on stderr. A named file is now an error
-/// unless it exists, in the same `reading PATH: why` shape as a file that does not
-/// parse; the default stays a silent fallback.
-fn read_config(named: Option<&Path>) -> anyhow::Result<(PathBuf, Config)> {
-    let path = match named {
+/// It is looked for beside what is being scanned, not beside wherever the command was
+/// typed: `dependable check ../other` used to apply this directory's gates and
+/// exceptions to another project.
+///
+/// Only the default may be missing. `--config` names a file, and a named file that is
+/// not there is an error, or a moved config would silently take every gate with it.
+fn read_config(named: Option<&Path>, project: &Project) -> anyhow::Result<Loaded> {
+    let found = project.find(DEFAULT_CONFIG);
+    let (path, base) = match named {
         Some(path) => {
             let meta =
                 std::fs::metadata(path).with_context(|| format!("reading {}", path.display()))?;
             anyhow::ensure!(meta.is_file(), "reading {}: not a file", path.display());
-            path.to_path_buf()
+            (Some(path.to_path_buf()), project.base(None))
         }
-        None => PathBuf::from(DEFAULT_CONFIG),
+        None => {
+            let base = project.base(found.as_deref());
+            (found, base)
+        }
     };
-    let cfg = load_config(&path).with_context(|| format!("reading {}", path.display()))?;
-    if cfg.global.include_ghsa.is_some() {
+    let config = match &path {
+        Some(path) => load_config(path).with_context(|| format!("reading {}", path.display()))?,
+        None => Config::default(),
+    };
+    if let (Some(path), Some(_)) = (&path, config.global.include_ghsa) {
         warn_include_ghsa(&format!("`include_ghsa` in {}", path.display()));
     }
     if std::env::var_os("DEPENDABLE_INCLUDE_GHSA").is_some() {
         warn_include_ghsa("`DEPENDABLE_INCLUDE_GHSA`");
     }
-    Ok((path, cfg))
+    Ok(Loaded { path, config, base })
 }
 
 /// `dependable check`
 pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
-    let (config, cfg) = read_config(args.config.as_deref())?;
+    let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
+    let Loaded {
+        path: config,
+        config: cfg,
+        base,
+    } = read_config(args.config.as_deref(), &project)?;
+    let exceptions = Exceptions::new(&cfg.acknowledge, &cfg.accept)?;
     if args.include_ghsa {
         warn_include_ghsa("`--include-ghsa`");
     }
@@ -467,17 +563,19 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // parse rather than a full network check.
     #[cfg(feature = "report")]
     let policy = {
-        let policy = resolve_policy(&config)?;
+        let policy = resolve_policy(config.as_deref())?;
         if let Some(policy) = &policy {
             check_policy_is_enforceable(policy, settings.check_vuln)?;
         }
         policy
     };
     #[cfg(not(feature = "report"))]
-    warn_policy_ignored(&config);
+    if let Some(config) = &config {
+        warn_policy_ignored(config);
+    }
 
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let manifests = collect_manifests(
+    let (manifests, gaps) = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         settings.depth,
@@ -485,32 +583,35 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         &ecosystems,
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
+    let fail_on = settings.fail_on;
+    let mut coverage = Coverage::new();
+    for gap in gaps {
+        coverage.record(gap);
+    }
+    let mut coverage = coverage.map_paths(|path| base.label(path));
+    let mut reports = Vec::new();
     if manifests.is_empty() {
         report_no_manifests(&ecosystems);
-        // The same contract `run_list` keeps: an empty selection still owes a
-        // machine-readable format a document. `json` and `sarif` are what a CI
-        // step captures to a file (the bundled action's `json-path`, a SARIF
-        // upload), and byte-empty stdout there is a parse failure on exactly the
-        // runs exit 0 was chosen to keep green. Both renderers already produce a
-        // valid zero-result document from no reports.
-        //
-        // `table` and `text` keep returning early: a human wants the stderr line.
-        if !matches!(args.format, CheckFormat::Table | CheckFormat::Text) {
-            output::render(args.format, &[], args.quiet)?;
-        }
-        return Ok(ExitCode::SUCCESS);
-    }
-
-    let fail_on = settings.fail_on;
-    let engine = Engine::new(&settings, &cfg, !args.quiet)?;
-    let mut reports = Vec::new();
-    for manifest in &manifests {
-        if let Some(report) = engine.check_manifest(manifest).await? {
-            reports.push(report);
+    } else {
+        let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
+        for manifest in &manifests {
+            let (report, found) = engine.check_manifest(manifest, &base).await;
+            coverage.merge(found);
+            reports.extend(report);
         }
     }
+    let verdict = Verdict::new(&reports, coverage, &exceptions);
 
-    output::render(args.format, &reports, args.quiet)?;
+    // An empty selection still owes a machine-readable format a document. A person
+    // wants the line `report_no_manifests` just printed instead.
+    if !manifests.is_empty() || !matches!(args.format, CheckFormat::Table | CheckFormat::Text) {
+        output::render(args.format, &reports, &verdict, args.quiet)?;
+    }
+    // On stderr whatever the format, and under `--quiet`: what was not verified is the
+    // reason a run fails, and an exit code nothing explains gets switched off.
+    for line in verdict.lines() {
+        eprintln!("{line}");
+    }
     // Before the policy gate, so annotations are printed whether or not policy
     // short-circuits the run. `emit` returns `()` and never `Result`, so no
     // GitHub-integration failure can reach `main`'s error arm and turn a clean
@@ -524,24 +625,13 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // user explicitly asked for.
     #[cfg(feature = "report")]
     if let Some(policy) = &policy {
-        // The static check above proved the gate *could* be enforced; this one proves it
-        // *was*. A CVSS rule reads advisory lists, and a scan that never ran leaves those
-        // empty — indistinguishable from a project with no advisories, so the gate would
-        // pass vacuously on exactly the run that could not check it.
-        //
-        // A registry that never answered is the same hole one step earlier: an unlocked
-        // dependency whose fetch failed has no version to ask OSV about, so it is never
-        // queried and its advisory list is empty too. The test is the one
-        // `--fail-on vulnerable` already applies, so a severity rule and that gate refuse
-        // exactly the same runs. Always over the whole run: `--certify-answered` relaxes
-        // `--fail-on` only, because a policy is evaluated over one report of every
-        // manifest and has no notion of the ones it should leave out.
-        if policy.requires_cvss()
-            && let Err(reason) =
-                gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole)
-        {
-            eprintln!("error: `[policy]` gates on advisory severity, but {reason}");
-            eprintln!("       refusing to pass a policy that was never evaluated");
+        // A severity rule reads advisory lists, and an empty list from a package nobody
+        // could look up reads the same as one from a clean package.
+        if policy.requires_cvss() && !verdict.coverage.is_complete() {
+            eprintln!(
+                "error: `[policy]` gates on advisory severity, but part of this project was \
+                 not verified; refusing to pass a policy that was never evaluated"
+            );
             return Ok(ExitCode::from(2));
         }
         let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -551,12 +641,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(1));
         }
     }
-    let certification = if args.certify_answered {
-        Certification::Answered
-    } else {
-        Certification::Whole
-    };
-    Ok(exit_code(&reports, fail_on, certification, args.quiet))
+    Ok(ExitCode::from(verdict.exit_code(&reports, fail_on)))
 }
 
 /// Assemble the neutral report model the policy engine consumes from the CLI's
@@ -680,7 +765,7 @@ fn check_fail_on_is_enforceable(fail_on: FailOn, check_vuln: bool) -> anyhow::Re
 /// config file that does not parse at all is also an error, but `run_check` never
 /// reaches this with one: [`read_config`] has already refused it.
 #[cfg(feature = "report")]
-fn resolve_policy(config: &Path) -> anyhow::Result<Option<crate::report::policy::Policy>> {
+fn resolve_policy(config: Option<&Path>) -> anyhow::Result<Option<crate::report::policy::Policy>> {
     use crate::report::policy::Policy;
     use dependable_fetch::core::result::Severity;
 
@@ -690,10 +775,10 @@ fn resolve_policy(config: &Path) -> anyhow::Result<Option<crate::report::policy:
         return Ok(None);
     }
 
-    let mut policy = match load_policy(config) {
-        Ok(PolicySource::Configured(policy)) => policy,
-        Ok(PolicySource::Absent) => Policy::default(),
-        Err(e) => {
+    let mut policy = match config.map(|config| (config, load_policy(config))) {
+        Some((_, Ok(PolicySource::Configured(policy)))) => policy,
+        None | Some((_, Ok(PolicySource::Absent))) => Policy::default(),
+        Some((config, Err(e))) => {
             return Err(anyhow::Error::new(*e).context(format!(
                 "invalid `[policy]` in {} — a policy that is configured is enforced or it is an error",
                 config.display()
@@ -788,9 +873,10 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
     // Fallible for the same reason as every other command: the file decides which
     // ecosystems are on, so a config that cannot be read must not be silently
     // replaced by defaults that enable all of them.
-    let (_, cfg) = read_config(args.config.as_deref())?;
+    let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
+    let cfg = read_config(args.config.as_deref(), &project)?.config;
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let manifests = collect_manifests(
+    let (manifests, gaps) = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         args.depth,
@@ -798,6 +884,19 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         &ecosystems,
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
+    // Discovery already printed the formats it recognises and cannot read. The rest is
+    // what the inventory below would otherwise leave out without a word.
+    let mut incomplete = false;
+    for gap in &gaps {
+        if gap.kind != GapKind::UnsupportedFormat {
+            incomplete |= gap.kind != GapKind::DepthLimit;
+            eprintln!(
+                "warning: {}: {}",
+                printable(&gap.path),
+                printable(&gap.detail)
+            );
+        }
+    }
     if manifests.is_empty() {
         report_no_manifests(&ecosystems);
         // An empty selection still owes a machine-readable format a document.
@@ -811,7 +910,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         if matches!(args.format, Format::Json) {
             output::list::render(args.format, &[], &root)?;
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(inventory_code(incomplete));
     }
     let mut reports = Vec::new();
     for manifest in &manifests {
@@ -819,8 +918,14 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
             continue;
         };
         let dependencies_unread = report_lockfile_notices(manifest);
-        let content = std::fs::read_to_string(manifest)
-            .with_context(|| format!("reading {}", manifest.display()))?;
+        let content = match std::fs::read_to_string(manifest) {
+            Ok(content) => content,
+            Err(e) => {
+                eprintln!("error: reading {}: {e}", manifest.display());
+                incomplete = true;
+                continue;
+            }
+        };
         let mut parsed = match parse(kind, &content) {
             Ok(parsed) => parsed,
             Err(ParseError::Unsupported(_)) => {
@@ -832,9 +937,9 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
                 continue;
             }
             Err(e) => {
-                return Err(
-                    anyhow::Error::new(e).context(format!("parsing {}", manifest.display()))
-                );
+                eprintln!("error: parsing {}: {e}", manifest.display());
+                incomplete = true;
+                continue;
             }
         };
 
@@ -892,7 +997,16 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
     }
 
     output::list::render(args.format, &reports, &root)?;
-    Ok(ExitCode::SUCCESS)
+    Ok(inventory_code(incomplete))
+}
+
+/// `list` prints everything it could read, and exits 2 when something could not be.
+fn inventory_code(incomplete: bool) -> ExitCode {
+    if incomplete {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// Apply the nearest lockfile at or above the manifest, returning its path relative to
@@ -1025,10 +1139,11 @@ fn relative_to(root: &Path, manifest: &Path) -> PathBuf {
 /// Returns an error if the checker cannot be built or the terminal cannot be
 /// configured.
 pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
-    let (_, cfg) = read_config(args.config.as_deref())?;
+    let project = Project::new(args.path.as_deref(), None);
+    let cfg = read_config(args.config.as_deref(), &project)?.config;
     let settings = tui_settings(&cfg);
     // No progress bar: the UI draws its own screen.
-    let engine = Engine::new(&settings, &cfg, false)?;
+    let engine = Engine::new(&settings, &cfg, &project, false)?;
 
     let options = TuiOptions {
         path: args.path.unwrap_or_else(|| PathBuf::from(".")),
@@ -1045,7 +1160,7 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
 fn tui_settings(cfg: &Config) -> Settings {
     Settings {
         concurrency: cfg.global.concurrency.max(1),
-        depth: 3,
+        depth: 64,
         check_lockfile: cfg.global.lock_file,
         check_vuln: cfg.vulnerability.enabled,
         licenses: false,
@@ -1092,7 +1207,10 @@ pub fn run_tree(args: TreeArgs) -> anyhow::Result<ExitCode> {
 
 /// `dependable fix`
 pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
-    let (_, cfg) = read_config(args.config.as_deref())?;
+    let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
+    let Loaded {
+        config: cfg, base, ..
+    } = read_config(args.config.as_deref(), &project)?;
     let settings = Settings {
         concurrency: args.concurrency.unwrap_or(cfg.global.concurrency).max(1),
         depth: args.depth,
@@ -1111,7 +1229,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         osv_url: cfg.vulnerability.osv_batch_url.clone(),
     };
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let manifests = collect_manifests(
+    let (manifests, gaps) = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         settings.depth,
@@ -1119,12 +1237,17 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         &ecosystems,
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
+    let mut coverage = Coverage::new();
+    for gap in gaps {
+        coverage.record(gap);
+    }
+    let mut coverage = coverage.map_paths(|path| base.label(path));
     if manifests.is_empty() {
         report_no_manifests(&ecosystems);
-        return Ok(ExitCode::SUCCESS);
+        return Ok(fix_outcome(&coverage));
     }
 
-    let engine = Engine::new(&settings, &cfg, true)?;
+    let engine = Engine::new(&settings, &cfg, &project, true)?;
 
     let mut unchecked = 0;
     // Counted beside `unchecked`, not folded into it. `unchecked` is a tally of
@@ -1140,7 +1263,9 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     let mut planned = Vec::new();
     let mut inherited = 0usize;
     for manifest in &manifests {
-        let Some(report) = engine.check_manifest(manifest).await? else {
+        let (report, found) = engine.check_manifest(manifest, &base).await;
+        coverage.merge(found);
+        let Some(report) = report else {
             continue;
         };
         inherited += report_inherited_skips(manifest, &report);
@@ -1181,7 +1306,8 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     // line below means, and counting only one of the two categories printed the
     // clean line on stdout directly over an inherited-skip note on stderr.
     let left_alone = declined + inherited;
-    if total == 0 && left_alone == 0 && unchecked == 0 && unread == 0 {
+    let failed = fix_failures(&coverage);
+    if total == 0 && left_alone == 0 && unchecked == 0 && unread == 0 && failed == 0 {
         println!("Everything is already up to date.");
     } else if total == 0 {
         // "Everything is already up to date" is only true when nothing was left
@@ -1225,6 +1351,13 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
                 if unread == 1 { "it" } else { "them" }
             ));
         }
+        if failed > 0 {
+            reasons.push(format!(
+                "{failed} lookup{} or file{} failed",
+                if failed == 1 { "" } else { "s" },
+                if failed == 1 { "" } else { "s" }
+            ));
+        }
         let why = match reasons.split_last() {
             Some((last, [])) => last.clone(),
             Some((last, rest)) => format!("{}, and {last}", rest.join(", ")),
@@ -1237,7 +1370,40 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
             if total == 1 { "y" } else { "ies" }
         );
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(fix_outcome(&coverage))
+}
+
+/// Whether a gap means `fix` was working from missing answers. A package with no exact
+/// version, or an unsupported lockfile, does not stop a declared range being raised.
+fn stops_fix(gap: &Gap) -> bool {
+    matches!(
+        gap.kind,
+        GapKind::PathMissing
+            | GapKind::Unreadable
+            | GapKind::Malformed
+            | GapKind::RegistryUnavailable
+            | GapKind::AdvisoriesUnavailable
+    )
+}
+
+fn fix_failures(coverage: &Coverage) -> usize {
+    coverage.gaps().iter().filter(|gap| stops_fix(gap)).count()
+}
+
+/// Exit 2, naming each cause, when `fix` could not look everything up.
+fn fix_outcome(coverage: &Coverage) -> ExitCode {
+    for gap in coverage.gaps().iter().filter(|gap| stops_fix(gap)) {
+        eprintln!(
+            "error: {}: {}",
+            printable(&gap.path),
+            printable(&gap.detail)
+        );
+    }
+    if fix_failures(coverage) == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
 }
 
 /// The directory `dependable report` reads template overrides from, relative to
@@ -1436,7 +1602,11 @@ fn load_template_overrides(root: &Path) -> anyhow::Result<BTreeMap<String, Strin
 pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode> {
     use std::io::Write;
 
-    let (_, cfg) = read_config(args.config.as_deref())?;
+    let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
+    let Loaded {
+        config: cfg, base, ..
+    } = read_config(args.config.as_deref(), &project)?;
+    let exceptions = Exceptions::new(&cfg.acknowledge, &cfg.accept)?;
     let settings = resolve_report_settings(&args, &cfg)?;
     let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
 
@@ -1445,7 +1615,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     let overrides = load_template_overrides(&root)?;
 
     // `report` has no `--manifest-glob`: it describes a repository as a whole.
-    let manifests = collect_manifests(
+    let (manifests, gaps) = collect_manifests(
         args.manifest.as_deref(),
         Some(&root),
         settings.depth,
@@ -1468,10 +1638,19 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         );
     }
 
-    let engine = Engine::new(&settings, &cfg, !args.quiet)?;
+    let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
     let mut report = crate::report::Report::new(root.clone());
+    let mut coverage = Coverage::new();
+    for gap in gaps {
+        coverage.record(gap);
+    }
+    let mut coverage = coverage.map_paths(|path| base.label(path));
     for manifest in &manifests {
-        match engine.check_manifest(manifest).await? {
+        let (checked, found) = engine.check_manifest(manifest, &base).await;
+        // A manifest that failed is described by its gap; one with no gap was switched off.
+        let skipped = found.is_complete();
+        coverage.merge(found);
+        match checked {
             Some(checked) => report.push({
                 // After the check, not before it: a skipped manifest's lockfile is
                 // not this report's business, exactly as on the console.
@@ -1486,6 +1665,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
                 // report that omits it is indistinguishable from a clean one.
                 .with_dependencies_unread(checked.dependencies_unread)
             }),
+            None if !skipped => {}
             None => notes.push(format!(
                 "Skipped {}: its ecosystem is not enabled or not yet supported.",
                 relative_to(&root, manifest).display()
@@ -1497,6 +1677,11 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         .with_title(format!("dependable report — {}", root.display()));
     for (name, source) in overrides {
         options = options.with_override(name, source);
+    }
+    // Never suppressed by `--quiet`: without these the document reads as a clean one.
+    for line in Verdict::new(&[], coverage, &exceptions).lines() {
+        eprintln!("{line}");
+        options = options.with_note(line);
     }
     // A report is frequently the only artifact a reviewer sees, so a warning that
     // exists only on a CI console is a warning that does not exist.
@@ -1575,12 +1760,12 @@ fn collect_manifests(
     globs: &[String],
     ecosystems: &[Ecosystem],
     enabled: &dyn Fn(Ecosystem) -> bool,
-) -> anyhow::Result<Vec<PathBuf>> {
+) -> anyhow::Result<(Vec<PathBuf>, Vec<Gap>)> {
     if let Some(manifest) = manifest {
         // `--manifest` names one exact file and bypasses discovery entirely, so
         // there is no discovered set for a glob or an ecosystem to filter. clap
         // rejects both combinations rather than letting one be silently ignored.
-        return Ok(vec![manifest.to_path_buf()]);
+        return Ok((vec![manifest.to_path_buf()], Vec::new()));
     }
     let root = path.map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let requested = |ecosystem: Ecosystem| ecosystems.is_empty() || ecosystems.contains(&ecosystem);
@@ -1593,6 +1778,7 @@ fn collect_manifests(
     for notice in &found.notices {
         eprintln!("warning: {notice}");
     }
+    let mut gaps = found.gaps;
     let mut found = found.manifests;
     if !ecosystems.is_empty() {
         let kept: Vec<PathBuf> = found
@@ -1609,9 +1795,15 @@ fn collect_manifests(
         found = kept;
     }
     if globs.is_empty() {
-        return Ok(found);
+        return Ok((found, gaps));
     }
     let set = manifest_globs(globs)?;
+    // The globs narrow what was asked for, so a manifest they leave out is not a gap. A
+    // directory that could not be read still is: it may hold one they match.
+    gaps.retain(|gap| {
+        !matches!(gap.kind, GapKind::DepthLimit | GapKind::UnsupportedFormat)
+            || set.is_match(output::posix(&relative_to(&root, Path::new(&gap.path))))
+    });
     let kept: Vec<PathBuf> = found
         .iter()
         .filter(|manifest| set.is_match(output::posix(&relative_to(&root, manifest))))
@@ -1628,7 +1820,7 @@ fn collect_manifests(
             if found.len() == 1 { "" } else { "s" }
         );
     }
-    Ok(kept)
+    Ok((kept, gaps))
 }
 
 /// The ecosystems `--ecosystem` asked for, as the core type. Empty means
@@ -1796,20 +1988,30 @@ fn cargo_alt_registries() -> Vec<AlternateRegistryDecl> {
     }
 }
 
-/// Load and merge npm's `.npmrc` auth config: the user `~/.npmrc` overlaid by the
-/// project `./.npmrc` (project wins). `${VAR}` references expand from the
-/// environment. Best-effort: missing/unreadable files contribute nothing.
-fn npmrc_config() -> NpmrcConfig {
-    let load = |content: String| parse_npmrc(&expand_env(&content));
+/// npm's `.npmrc`: the user's `~/.npmrc` overlaid by the project's own.
+///
+/// `${VAR}` in the project's file is expanded only when the command runs from inside
+/// that project. The file chooses the registry address, so expanding it for a repository
+/// someone merely pointed at would let that repository send itself any variable in the
+/// environment. Unexpanded, the registry refuses the request, which is reported.
+fn npmrc_config(project: &Project) -> NpmrcConfig {
+    let read = |path: &Path| std::fs::read_to_string(path).ok();
     let user = home_dir()
-        .and_then(|home| std::fs::read_to_string(home.join(".npmrc")).ok())
-        .map(load)
+        .and_then(|home| read(&home.join(".npmrc")))
+        .map(|content| parse_npmrc(&expand_env(&content)))
         .unwrap_or_default();
-    let project = std::fs::read_to_string(".npmrc")
-        .ok()
-        .map(load)
+    let own = project
+        .find(".npmrc")
+        .and_then(|path| read(&path))
+        .map(|content| {
+            if project.is_current() {
+                parse_npmrc(&expand_env(&content))
+            } else {
+                parse_npmrc(&content)
+            }
+        })
         .unwrap_or_default();
-    user.merge(project)
+    user.merge(own)
 }
 
 /// Expand `${VAR}` references in `.npmrc` content from the environment. An unset
@@ -1837,375 +2039,6 @@ fn expand_env(content: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// Whether a gate can be honoured from what this run actually established.
-///
-/// `FailOn::None` gates on nothing, so nothing can be missing. Every other setting is a
-/// promise not to pass a build with a particular property, and a run that failed to
-/// *look* cannot keep it.
-///
-/// The question is about the run, not about any one dependency. A registry that never
-/// answered, or an advisory scan that did not complete, leaves the whole result set
-/// unfounded — every dependency it covered is reported non-vulnerable because nothing
-/// was asked. A registry that answered "no such package" left nothing unfounded: that
-/// is a permanent, per-dependency fact about a private, internal, or deleted package,
-/// visible in the table and in `--format json`, and gating the whole build on it turned
-/// one unpublished internal package into a hard exit 2 for every repository that has
-/// one — including every consumer of the shipped Action, which defaults to
-/// `--fail-on vulnerable`.
-///
-/// The carve-out is for that answer alone. A dependency this run failed to evaluate by
-/// itself — a value nobody could read as a version requirement — reached no registry, so
-/// there is no fact standing in for its status and the gate is as unanswerable as it
-/// ever was. Exempting those too let `{"lodash": "^^^bogus"}` pass `--fail-on vulnerable`
-/// under a note blaming a registry that was never asked.
-///
-/// A constraint this crate simply has no front-end for is not one of those. It is
-/// [`DependencyStatus::Undetermined`], it carries no [`ErrorOrigin`], and it is counted
-/// nowhere here: an ordinary `"react": "^15 || ^16"` or a Dart `any` is the manifest
-/// being right and this tool being incomplete, and failing a build over that punishes
-/// the user for our gap. [`note_undetermined`] says so on stderr, and `--fail-on any`
-/// still fails on it.
-///
-/// # What the gate certifies, and over which manifests
-///
-/// Under [`Certification::Whole`] — the default — the answer is about the whole run: if
-/// any registry anywhere declined, nothing is certified, and a passing exit code means
-/// every dependency in the run was evaluated.
-///
-/// Under [`Certification::Answered`] (`--certify-answered`) a `vulnerable` or `outdated`
-/// gate is asked over the manifests [`partition`] certifies instead: those **every**
-/// registry of which answered. The unit is the manifest, not the route, even though the
-/// routing key is per registry. A `Cargo.toml` reaching crates.io and an alternate
-/// registry, or a `deno.json` reaching npm and JSR, whose second registry declined is
-/// left uncertified *in full*, including the dependencies its first registry answered
-/// for — because the reader of an exit code sees manifests, not routes, and a manifest
-/// certified "except for the half that went elsewhere" is a partition nobody reading the
-/// job can see. Certifying less than the routes would allow is the conservative side:
-/// a finer partition later only relaxes it.
-///
-/// Every reason below is then asked of the certified manifests alone — they are the run
-/// the verdict is about — and the uncertified ones are named on stderr by
-/// [`note_uncertified`]. Their findings still fail the build: a vulnerability found in a
-/// half-answered manifest is a fact, and only *passing* over it was in doubt. A run in
-/// which no manifest could be certified is refused exactly as under `Whole`, because
-/// certifying the empty set is the vacuous pass this function exists to prevent.
-fn gate_is_answerable(
-    reports: &[ManifestReport],
-    fail_on: FailOn,
-    certification: Certification,
-) -> Result<(), String> {
-    if fail_on == FailOn::None {
-        return Ok(());
-    }
-    let (reports, _) = partition(reports, fail_on, certification);
-    let mut reasons: Vec<String> = Vec::new();
-    if reports
-        .iter()
-        .any(|r| r.integrity.vulnerability_scan_failed)
-    {
-        reasons.push("the vulnerability scan did not complete".to_owned());
-    }
-    // `FailOn::Any` fails on `DependencyStatus::Error`, and both an unanswering registry
-    // and an unreadable constraint produce exactly that — so there the promise is kept
-    // rather than missed, and the run exits 1 on the errors themselves. The other
-    // settings match specific statuses and skip errors entirely, which is where a run
-    // that established nothing could still be reported as clean.
-    if fail_on != FailOn::Any {
-        let unanswered = unanswered_registries(reports.iter().copied());
-        // Empty pushes nothing at all — which is what keeps the 404 carve-out and the
-        // locally-unevaluable dependency below reaching the gate on their own terms.
-        if !unanswered.is_empty() {
-            reasons.push(name_unanswered(&unanswered));
-        }
-        let unevaluated: usize = reports.iter().map(|r| r.integrity.unevaluated).sum();
-        if unevaluated > 0 {
-            reasons.push(format!(
-                "{unevaluated} dependenc{} could not be evaluated",
-                if unevaluated == 1 { "y" } else { "ies" }
-            ));
-        }
-    }
-    if reasons.is_empty() {
-        return Ok(());
-    }
-    Err(join_reasons(&reasons))
-}
-
-/// How much of a run a `--fail-on` gate may certify when a registry did not answer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Certification {
-    /// All or nothing: one registry declining anywhere refuses the whole run.
-    Whole,
-    /// `--certify-answered`: certify the manifests whose registries all answered, and
-    /// name the rest. See [`gate_is_answerable`].
-    Answered,
-}
-
-/// Split the run into the manifests a gate's verdict covers and those it leaves
-/// uncertified, as `(certified, uncertified)`.
-///
-/// Everything is certified — the second list is empty — unless the gate is `vulnerable`
-/// or `outdated` under [`Certification::Answered`] *and* at least one manifest had
-/// every registry answer. `none` gates on nothing, and `any` already fails on the
-/// unanswered results themselves rather than refusing, so neither has anything to
-/// partition. With no manifest fully answered the whole run is returned as certified,
-/// so [`gate_is_answerable`] refuses it on the registries that declined.
-fn partition(
-    reports: &[ManifestReport],
-    fail_on: FailOn,
-    certification: Certification,
-) -> (Vec<&ManifestReport>, Vec<&ManifestReport>) {
-    let partitions = certification == Certification::Answered
-        && matches!(fail_on, FailOn::Vulnerable | FailOn::Outdated);
-    let (answered, declined): (Vec<&ManifestReport>, Vec<&ManifestReport>) = reports
-        .iter()
-        .partition(|r| r.integrity.registry_unreachable.is_empty());
-    if !partitions || answered.is_empty() {
-        return (reports.iter().collect(), Vec::new());
-    }
-    (answered, declined)
-}
-
-/// Name on stderr, one line per manifest, what a `--certify-answered` pass left
-/// uncertified and which of its registries declined.
-///
-/// Printed under `--quiet` as well: the line is what makes a partial pass honest. Without
-/// it exit 0 would read as "every dependency here was checked", which is the one claim
-/// `--certify-answered` gives up.
-fn note_uncertified(uncertified: &[&ManifestReport]) {
-    for report in uncertified {
-        eprintln!(
-            "warning: {} is not certified: {}",
-            report.path.display(),
-            name_unanswered(&unanswered_registries([*report]))
-        );
-    }
-}
-
-/// Every registry that declined to answer anywhere in the run, deduplicated, in a stable
-/// order, rendered as labels.
-///
-/// The union across manifests, because the sentence the gate prints is about the run: a
-/// polyglot repository is many [`ManifestReport`]s, and the same unreachable registry is
-/// one fact however many manifests routed to it. A union of sorted lists is not sorted,
-/// so this sorts the result itself.
-fn unanswered_registries<'a>(reports: impl IntoIterator<Item = &'a ManifestReport>) -> Vec<String> {
-    let mut labels: Vec<String> = reports
-        .into_iter()
-        .flat_map(|r| r.integrity.registry_unreachable.iter())
-        .map(dependable_fetch::UnreachableRegistry::label)
-        .collect();
-    // Sorted and deduplicated by *label*, not by root. Several roots reduce to one printed
-    // label — an unnamed root and the ecosystem's own default both print the bare
-    // ecosystem name, and two paths on one host share an authority — and those roots need
-    // not be adjacent under a root-ordered sort. Three Rust registries at
-    // `http://nexus.corp/a`, `http://other.host/x` and `https://nexus.corp/b` sort in
-    // exactly that order (`:` sorts before `s`, so `http://` precedes `https://`), and an
-    // adjacency-only dedup over roots left the sentence naming `nexus.corp` twice.
-    //
-    // It also makes the printed order the order a reader sees, rather than the order of
-    // roots they are never shown.
-    labels.sort();
-    labels.dedup();
-    labels
-}
-
-/// `the a registry did not answer`, `the a and b registries did not answer`,
-/// `the a, b and c registries did not answer`.
-///
-/// The same connective grammar as [`join_reasons`], deliberately not the same function:
-/// this string is one *element* of that list, and `join_reasons` over the registry labels
-/// alone would render three of them as a bare `Go, JVM and npm` with no sentence round it.
-///
-/// The nesting is accepted rather than avoided. With three registries and another reason
-/// the commas do belong to two lists at once — `the vulnerability scan did not complete,
-/// the Go, JVM and npm registries did not answer and 2 dependencies could not be
-/// evaluated` — which reads worse than either list alone, and better than a run that
-/// cannot say which registry declined.
-fn name_unanswered(labels: &[String]) -> String {
-    match labels {
-        [] => String::new(),
-        [only] => format!("the {only} registry did not answer"),
-        [rest @ .., last] => format!(
-            "the {} and {last} registries did not answer",
-            rest.join(", ")
-        ),
-    }
-}
-
-/// `a`, `a and b`, `a, b and c` — the gate's reasons read as a sentence.
-fn join_reasons(reasons: &[String]) -> String {
-    match reasons {
-        [] => String::new(),
-        [only] => only.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
-}
-
-/// Say on stderr how many dependencies the registry reported as non-existent.
-///
-/// Such a dependency has no status to gate on and the gate no longer stops for it, so
-/// the run says plainly that it was not covered — otherwise a passing
-/// `--fail-on vulnerable` reads as "every dependency here is clean" when one of them was
-/// never checked.
-///
-/// Silent for `FailOn::None` (nothing was gated on) and for `FailOn::Any` (which fails
-/// on these results, so they *were* gated on), and silent under `--quiet`, whose help
-/// says "Only print errors" — a note about what was skipped is not one.
-///
-/// Counted from the registry's own answer ([`ScanIntegrity::unresolved`]), never from
-/// every `Error`: an unreadable constraint reached no registry, and saying it was "not
-/// found in its registry" reported a cause that never happened.
-fn note_unresolved(reports: &[ManifestReport], fail_on: FailOn, quiet: bool) {
-    if quiet || matches!(fail_on, FailOn::None | FailOn::Any) {
-        return;
-    }
-    let unresolved: usize = reports.iter().map(|r| r.integrity.unresolved).sum();
-    if unresolved == 0 {
-        return;
-    }
-    eprintln!(
-        "note: {unresolved} dependenc{} not found in {} registry, so {} not gated on",
-        if unresolved == 1 { "y was" } else { "ies were" },
-        if unresolved == 1 { "its" } else { "their" },
-        if unresolved == 1 { "it is" } else { "they are" },
-    );
-}
-
-/// Say on stderr how many dependencies this run could not read a version out of.
-///
-/// `Undetermined` is a real package whose declared constraint this run could not
-/// translate, and the status was made honest without saying so anywhere: it trips no
-/// `--fail-on outdated` gate, produces no SARIF result, and left a passing run reading
-/// as "everything here is current" when a dependency had never been evaluated.
-///
-/// Mirrors [`note_unresolved`] exactly — same silences, same shape. Deliberately *not* a
-/// gate: adding `Undetermined` to `--fail-on outdated` would change what that setting
-/// promises, and `--fail-on any` already fails on it.
-///
-/// A checkable pin in an ecosystem with no registry (Swift) is not counted. It is
-/// `Undetermined` because there is nothing to compare its version against, not because
-/// the version went unread: `Package.resolved` states it, the vulnerability scan is
-/// keyed by it, and the check already says once per manifest that such an ecosystem
-/// cannot be checked for a newer version. Counting it here told a passing run that
-/// versions it had read could not be read. A pin there that states no version is still
-/// counted, because that one really was not read.
-fn note_undetermined(reports: &[ManifestReport], fail_on: FailOn, quiet: bool) {
-    if quiet || matches!(fail_on, FailOn::None | FailOn::Any) {
-        return;
-    }
-    let undetermined = reports
-        .iter()
-        .flat_map(|report| {
-            let registryless = !report.ecosystem.has_registry();
-            report
-                .results
-                .iter()
-                .filter(move |result| !(registryless && result.item.is_checkable()))
-        })
-        .filter(|result| matches!(result.status, DependencyStatus::Undetermined))
-        .count();
-    if undetermined == 0 {
-        return;
-    }
-    eprintln!(
-        "note: {undetermined} dependenc{} a declared version this run could not read, so {} not \
-         gated on",
-        if undetermined == 1 {
-            "y has"
-        } else {
-            "ies have"
-        },
-        if undetermined == 1 {
-            "it is"
-        } else {
-            "they are"
-        },
-    );
-}
-
-/// The exit code for a finished run under the configured gate.
-///
-/// # Where [`DependencyStatus::Undetermined`] sits
-///
-/// It is **clean** under `--fail-on vulnerable` and `--fail-on outdated`, and
-/// **not clean** under `--fail-on any`.
-///
-/// Those two named gates ask a specific question — is anything vulnerable, is
-/// anything behind — and an unread version answers neither. Failing a build that
-/// asked about vulnerabilities because a POM defers to its `<parent>` would make
-/// the flag mean something other than what it says.
-///
-/// `--fail-on any` asks the general one: is every dependency checked and current.
-/// A dependency whose version was never read is not current — it is unestablished,
-/// and exiting `0` asserts something this run never determined. That is precisely
-/// how a parent-inheriting POM used to pass green while dependable had read
-/// nothing at all. It is grouped with the failures rather than with
-/// [`DependencyStatus::Local`] and [`DependencyStatus::Git`], which are clean
-/// because they were skipped *on purpose*: there is no registry behind them, so
-/// there is nothing a stricter run could ever learn.
-///
-/// The status never travels alone: `check` emits a manifest-level warning on
-/// stderr naming the dependencies involved, and [`note_undetermined`] counts
-/// them, so a failing job says what to fix.
-///
-/// # What exit `0` means under `--certify-answered`
-///
-/// Not "every dependency in this run was evaluated". It means: no dependency anywhere in
-/// the run matched the gate, and every manifest *not* named in a `warning: … is not
-/// certified` line on stderr had every registry it routed to answer. The findings scan
-/// below still covers every manifest, so an uncertified one can fail the build but never
-/// pass it on its own word.
-fn exit_code(
-    reports: &[ManifestReport],
-    fail_on: FailOn,
-    certification: Certification,
-    quiet: bool,
-) -> ExitCode {
-    // A gate whose inputs are missing must fail, not pass. `--fail-on vulnerable` with an
-    // unreachable OSV used to exit 0 while printing the errors that explain why it could
-    // not know — a green build that had never been checked, which is the one outcome a
-    // gate exists to prevent.
-    if let Err(reason) = gate_is_answerable(reports, fail_on, certification) {
-        eprintln!("error: cannot honour --fail-on: {reason}");
-        eprintln!("       refusing to report a clean run that was never completed");
-        return ExitCode::from(2);
-    }
-    note_uncertified(&partition(reports, fail_on, certification).1);
-    note_unresolved(reports, fail_on, quiet);
-    note_undetermined(reports, fail_on, quiet);
-    let triggered = reports
-        .iter()
-        .flat_map(|report| &report.results)
-        .any(|result| match fail_on {
-            FailOn::None => false,
-            FailOn::Vulnerable => matches!(result.status, DependencyStatus::Vulnerable),
-            FailOn::Outdated => matches!(
-                result.status,
-                DependencyStatus::Outdated
-                    | DependencyStatus::UpdateAvailable
-                    | DependencyStatus::Vulnerable
-            ),
-            // `Undetermined` is absent from this clean list on purpose — see the
-            // doc comment above.
-            FailOn::Any => !matches!(
-                result.status,
-                DependencyStatus::UpToDate | DependencyStatus::Local | DependencyStatus::Git
-            ),
-        });
-    // A manifest whose dependency list was never read has no results to inspect,
-    // so the loop above sees an empty list and finds nothing wrong with it. That
-    // is the inversion in its purest form: zero rows read as a clean project. Only
-    // `--fail-on any` asks the question this answers — `vulnerable` and `outdated`
-    // ask about findings, and there are none to have.
-    let unread = fail_on == FailOn::Any && reports.iter().any(|r| r.dependencies_unread);
-    if triggered || unread {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
 }
 
 #[cfg(test)]
@@ -2284,6 +2117,7 @@ mod tests {
         let globs: Vec<String> = globs.iter().map(|g| (*g).to_string()).collect();
         collect_manifests(None, Some(root), 4, &globs, ecosystems, &|_| true)
             .expect("the patterns are valid")
+            .0
             .iter()
             .map(|m| output::posix(&relative_to(root, m)))
             .collect()
@@ -2393,7 +2227,7 @@ mod tests {
                 true
             })
             .expect("the pattern is valid"),
-            vec![named]
+            (vec![named], Vec::new())
         );
     }
 
@@ -2424,591 +2258,5 @@ mod tests {
         );
         // An unterminated `${` is emitted verbatim.
         assert_eq!(expand_env("a=${OPEN"), "a=${OPEN");
-    }
-
-    fn fixture_item() -> dependable_fetch::Item {
-        dependable_fetch::core::parse(
-            dependable_fetch::ManifestKind::CargoToml,
-            "[dependencies]\nserde = \"1\"\n",
-        )
-        .expect("fixture manifest")
-        .items
-        .into_iter()
-        .next()
-        .expect("one dependency")
-    }
-
-    /// A result the **registry** produced by name: no such package. Built through
-    /// [`CheckResult::not_found`] rather than by hand, because the provenance — not the
-    /// wording of the message — is what the gate reads.
-    fn not_found_result() -> dependable_fetch::CheckResult {
-        dependable_fetch::CheckResult::errored(
-            fixture_item(),
-            "package `@acme/internal` not found",
-            ErrorOrigin::NotFound,
-        )
-    }
-
-    /// A registry named only by its ecosystem — what a fetcher that opts out of
-    /// `registry_root` yields, and what the gate prints as a bare ecosystem name.
-    fn unreachable_default(ecosystem: Ecosystem) -> dependable_fetch::UnreachableRegistry {
-        dependable_fetch::UnreachableRegistry::new(ecosystem, None)
-    }
-
-    fn report_of(
-        integrity: ScanIntegrity,
-        results: Vec<dependable_fetch::CheckResult>,
-    ) -> ManifestReport {
-        ManifestReport {
-            path: PathBuf::from("Cargo.toml"),
-            ecosystem: dependable_fetch::Ecosystem::Rust,
-            results,
-            workspace_root: None,
-            dependencies_unread: false,
-            integrity,
-        }
-    }
-
-    fn report_with(integrity: ScanIntegrity, statuses: &[DependencyStatus]) -> ManifestReport {
-        report_of(
-            integrity,
-            statuses
-                .iter()
-                .map(|s| dependable_fetch::CheckResult::new(fixture_item(), s.clone()))
-                .collect(),
-        )
-    }
-
-    /// The defect this exists to prevent: OSV unreachable, `--fail-on vulnerable` armed,
-    /// every result left non-vulnerable because nothing was ever asked — and the run
-    /// exiting 0, certifying a build it had not checked.
-    #[test]
-    fn a_failed_scan_cannot_pass_a_vulnerability_gate() {
-        let reports = vec![report_with(
-            ScanIntegrity {
-                vulnerability_scan_failed: true,
-                registry_unreachable: Vec::new(),
-                unresolved: 0,
-                unevaluated: 0,
-            },
-            &[DependencyStatus::UpToDate],
-        )];
-        assert!(gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).is_err());
-        assert!(gate_is_answerable(&reports, FailOn::Outdated, Certification::Whole).is_err());
-        assert!(gate_is_answerable(&reports, FailOn::Any, Certification::Whole).is_err());
-        // Nothing was gated on, so nothing can be missing.
-        assert!(gate_is_answerable(&reports, FailOn::None, Certification::Whole).is_ok());
-    }
-
-    /// A registry that never answered leaves every dependency it covered unfounded, so
-    /// the gate still cannot be honoured — the half of the guard that has to survive the
-    /// narrowing below.
-    #[test]
-    fn an_unreachable_registry_cannot_pass_a_status_gate() {
-        let reports = vec![report_with(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: vec![unreachable_default(Ecosystem::Rust)],
-                unresolved: 0,
-                unevaluated: 0,
-            },
-            &[DependencyStatus::Error("registry unreachable".to_owned())],
-        )];
-        assert!(gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).is_err());
-        assert!(gate_is_answerable(&reports, FailOn::Outdated, Certification::Whole).is_err());
-        assert_eq!(
-            exit_code(&reports, FailOn::Vulnerable, Certification::Whole, false),
-            ExitCode::from(2)
-        );
-        // `Any` fails on the `Error` statuses an unanswering registry produces, so its
-        // promise is kept — that is the gate working, not a hole.
-        assert!(gate_is_answerable(&reports, FailOn::Any, Certification::Whole).is_ok());
-        assert_eq!(
-            exit_code(&reports, FailOn::Any, Certification::Whole, false),
-            ExitCode::from(1)
-        );
-        // Nothing was gated on, so nothing can be missing.
-        assert!(gate_is_answerable(&reports, FailOn::None, Certification::Whole).is_ok());
-    }
-
-    /// A registry that answered "no such package" answered. A private or internal
-    /// package, one served by a registry this run does not route to, or a deleted one is
-    /// a permanent per-dependency fact: it is reported, and it does not turn every
-    /// `--fail-on` setting into exit 2 for the dependencies that *did* resolve.
-    ///
-    /// This corrects an assertion that pinned the opposite. `--fail-on vulnerable` is
-    /// the shipped Action's default, so under the old rule every repository containing
-    /// one unpublished internal package went from a passing step to a hard failure, with
-    /// no escape short of dropping the gate.
-    #[test]
-    fn a_package_the_registry_says_does_not_exist_does_not_break_the_gate() {
-        let not_found = not_found_result();
-        assert_eq!(
-            not_found.error_origin,
-            ErrorOrigin::NotFound,
-            "the carve-out has to be reached through the provenance, not through the message"
-        );
-        let reports = vec![report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: Vec::new(),
-                unresolved: 1,
-                unevaluated: 0,
-            },
-            vec![
-                dependable_fetch::CheckResult::new(fixture_item(), DependencyStatus::UpToDate),
-                not_found,
-            ],
-        )];
-        assert!(gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).is_ok());
-        assert!(gate_is_answerable(&reports, FailOn::Outdated, Certification::Whole).is_ok());
-        assert!(gate_is_answerable(&reports, FailOn::Any, Certification::Whole).is_ok());
-        assert_eq!(
-            exit_code(&reports, FailOn::Vulnerable, Certification::Whole, false),
-            ExitCode::SUCCESS
-        );
-        assert_eq!(
-            exit_code(&reports, FailOn::Outdated, Certification::Whole, false),
-            ExitCode::SUCCESS
-        );
-        // `Any` still fails on the error itself — that is the gate working, and it is
-        // the setting that asks to hear about anything less than a clean answer.
-        assert_eq!(
-            exit_code(&reports, FailOn::Any, Certification::Whole, false),
-            ExitCode::from(1)
-        );
-    }
-
-    /// The other half of the same distinction, and the regression the carve-out
-    /// introduced: an unparseable constraint never reaches a registry, so nothing was
-    /// established about the dependency at all. Exempting it alongside the 404s let
-    /// `{"lodash": "^^^bogus"}` pass `--fail-on vulnerable` under a note saying the
-    /// registry had not found it — a gate certifying a build it had not evaluated.
-    #[test]
-    fn a_dependency_this_run_could_not_evaluate_still_breaks_the_gate() {
-        let error = dependable_fetch::CheckResult::new(
-            fixture_item(),
-            DependencyStatus::Error("unparseable constraint: unexpected character '^'".to_owned()),
-        );
-        assert_eq!(
-            error.error_origin,
-            ErrorOrigin::Local,
-            "no registry was ever asked about this dependency"
-        );
-        let reports = vec![report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: Vec::new(),
-                unresolved: 0,
-                unevaluated: 1,
-            },
-            vec![
-                dependable_fetch::CheckResult::new(fixture_item(), DependencyStatus::UpToDate),
-                error,
-            ],
-        )];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "1 dependency could not be evaluated"
-        );
-        assert!(gate_is_answerable(&reports, FailOn::Outdated, Certification::Whole).is_err());
-        assert_eq!(
-            exit_code(&reports, FailOn::Vulnerable, Certification::Whole, false),
-            ExitCode::from(2)
-        );
-        // `Any` fails on the `Error` itself, so its promise is kept.
-        assert!(gate_is_answerable(&reports, FailOn::Any, Certification::Whole).is_ok());
-        assert_eq!(
-            exit_code(&reports, FailOn::Any, Certification::Whole, false),
-            ExitCode::from(1)
-        );
-        // Nothing was gated on, so nothing can be missing.
-        assert!(gate_is_answerable(&reports, FailOn::None, Certification::Whole).is_ok());
-    }
-
-    /// Every unanswerable reason at once, read as one sentence rather than as a
-    /// hand-written combination per pair.
-    #[test]
-    fn the_gate_names_every_reason_it_could_not_be_honoured() {
-        let reports = vec![report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: true,
-                registry_unreachable: vec![unreachable_default(Ecosystem::Rust)],
-                unresolved: 0,
-                unevaluated: 2,
-            },
-            vec![],
-        )];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the vulnerability scan did not complete, the Rust registry did not answer and 2 \
-             dependencies could not be evaluated"
-        );
-    }
-
-    /// The defect #112 was filed for. A run reaching two registries could say only that
-    /// "the registry" did not answer, so a polyglot repository whose Go proxy was down
-    /// while npm answered every request read as a run that had established nothing —
-    /// and named no host anyone could go and check.
-    #[test]
-    fn the_refusal_names_each_registry_that_declined() {
-        // A fresh report per call: `ManifestReport` is not `Clone`, and a shared fixture
-        // would say nothing about how a union across *separate* manifests behaves.
-        let report = |ecosystem| {
-            report_of(
-                ScanIntegrity {
-                    vulnerability_scan_failed: false,
-                    registry_unreachable: vec![unreachable_default(ecosystem)],
-                    unresolved: 0,
-                    unevaluated: 0,
-                },
-                vec![],
-            )
-        };
-
-        // One registry, one name.
-        assert_eq!(
-            gate_is_answerable(
-                &[report(Ecosystem::Go)],
-                FailOn::Vulnerable,
-                Certification::Whole
-            )
-            .unwrap_err(),
-            "the Go registry did not answer"
-        );
-
-        // The union across manifests, in sorted order rather than in arrival order —
-        // and reversing the reports must not reverse the sentence.
-        let both = [report(Ecosystem::Npm), report(Ecosystem::Go)];
-        let reversed = [report(Ecosystem::Go), report(Ecosystem::Npm)];
-        assert_eq!(
-            gate_is_answerable(&both, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the Go and npm registries did not answer"
-        );
-        assert_eq!(
-            gate_is_answerable(&reversed, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            gate_is_answerable(&both, FailOn::Vulnerable, Certification::Whole).unwrap_err()
-        );
-
-        // The same registry reached from two manifests is one fact, not two.
-        let twice = [report(Ecosystem::Go), report(Ecosystem::Go)];
-        assert_eq!(
-            gate_is_answerable(&twice, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the Go registry did not answer"
-        );
-
-        // Three read as a list.
-        let three = [
-            report(Ecosystem::Go),
-            report(Ecosystem::Npm),
-            report(Ecosystem::Jvm),
-        ];
-        assert_eq!(
-            gate_is_answerable(&three, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the Go, JVM and npm registries did not answer"
-        );
-
-        // The settings that were never blocked by this reason still are not.
-        assert!(gate_is_answerable(&both, FailOn::Any, Certification::Whole).is_ok());
-        assert!(gate_is_answerable(&both, FailOn::None, Certification::Whole).is_ok());
-    }
-
-    /// Several roots reduce to one printed label, and under a root-ordered sort they need
-    /// not be adjacent: `http://nexus.corp/a`, `http://other.host/x` and
-    /// `https://nexus.corp/b` sort in exactly that order, because `:` sorts before `s`.
-    /// An adjacency-only dedup named `nexus.corp` twice in one sentence.
-    #[test]
-    fn one_registry_is_never_named_twice_however_its_roots_sort() {
-        let rust = |root: &str| {
-            dependable_fetch::UnreachableRegistry::new(Ecosystem::Rust, Some(root.to_owned()))
-        };
-        let reports = [report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: vec![
-                    rust("http://nexus.corp/a"),
-                    rust("http://other.host/x"),
-                    rust("https://nexus.corp/b"),
-                ],
-                unresolved: 0,
-                unevaluated: 0,
-            },
-            vec![],
-        )];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the Rust (nexus.corp) and Rust (other.host) registries did not answer"
-        );
-    }
-
-    /// A non-default root is named by its host, so two registries inside one ecosystem
-    /// are told apart — the `deno.json` case, where npm answers and JSR does not.
-    #[test]
-    fn a_registry_that_is_not_the_ecosystems_default_is_named_by_its_host() {
-        let reports = vec![report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: vec![dependable_fetch::UnreachableRegistry::new(
-                    Ecosystem::Npm,
-                    Some("https://jsr.io".to_owned()),
-                )],
-                unresolved: 0,
-                unevaluated: 0,
-            },
-            vec![],
-        )];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "the npm (jsr.io) registry did not answer"
-        );
-    }
-
-    /// An empty collection pushes no reason at all. Without that the 404 carve-out and
-    /// the locally-unevaluable dependency would both be swallowed by a sentence about a
-    /// registry nothing had gone wrong with.
-    #[test]
-    fn no_unreachable_registry_contributes_no_reason() {
-        let reports = vec![report_of(
-            ScanIntegrity {
-                vulnerability_scan_failed: false,
-                registry_unreachable: Vec::new(),
-                unresolved: 3,
-                unevaluated: 1,
-            },
-            vec![],
-        )];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Whole).unwrap_err(),
-            "1 dependency could not be evaluated"
-        );
-    }
-
-    /// The sentence fragments, in isolation, so the grammar is pinned without a gate
-    /// around it.
-    #[test]
-    fn the_unanswered_registries_read_as_a_sentence() {
-        let name = |labels: &[&str]| {
-            name_unanswered(&labels.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>())
-        };
-        assert_eq!(name(&[]), "");
-        assert_eq!(name(&["Go"]), "the Go registry did not answer");
-        assert_eq!(
-            name(&["Go", "npm"]),
-            "the Go and npm registries did not answer"
-        );
-        assert_eq!(
-            name(&["Go", "JVM", "npm"]),
-            "the Go, JVM and npm registries did not answer"
-        );
-    }
-
-    /// A complete run still gates on what it found, and still passes when it finds
-    /// nothing — the guard must not turn every check into a failure.
-    #[test]
-    fn a_complete_run_gates_on_its_findings_as_before() {
-        let clean = vec![report_with(
-            ScanIntegrity::default(),
-            &[DependencyStatus::UpToDate],
-        )];
-        assert!(gate_is_answerable(&clean, FailOn::Vulnerable, Certification::Whole).is_ok());
-        assert_eq!(
-            exit_code(&clean, FailOn::Vulnerable, Certification::Whole, false),
-            ExitCode::SUCCESS
-        );
-
-        let vulnerable = vec![report_with(
-            ScanIntegrity::default(),
-            &[DependencyStatus::Vulnerable],
-        )];
-        assert_eq!(
-            exit_code(&vulnerable, FailOn::Vulnerable, Certification::Whole, false),
-            ExitCode::from(1)
-        );
-    }
-
-    /// A manifest one of whose registries declined, holding the given statuses — the
-    /// mixed case of #142 when `statuses` includes a result its other registry answered.
-    fn declined_report(statuses: &[DependencyStatus]) -> ManifestReport {
-        report_with(
-            ScanIntegrity {
-                registry_unreachable: vec![unreachable_default(Ecosystem::Go)],
-                ..ScanIntegrity::default()
-            },
-            statuses,
-        )
-    }
-
-    /// #142: `--certify-answered` certifies the manifests whose registries all answered,
-    /// and only those. The default stays all-or-nothing.
-    #[test]
-    fn certify_answered_certifies_the_manifests_whose_registries_all_answered() {
-        let reports = vec![
-            report_with(ScanIntegrity::default(), &[DependencyStatus::UpToDate]),
-            declined_report(&[DependencyStatus::UpToDate]),
-        ];
-        for fail_on in [FailOn::Vulnerable, FailOn::Outdated] {
-            assert!(gate_is_answerable(&reports, fail_on, Certification::Answered).is_ok());
-            assert_eq!(
-                exit_code(&reports, fail_on, Certification::Answered, false),
-                ExitCode::SUCCESS
-            );
-            assert_eq!(
-                gate_is_answerable(&reports, fail_on, Certification::Whole).unwrap_err(),
-                "the Go registry did not answer"
-            );
-        }
-
-        // The half-answered manifest is the one left out, whole — not the clean one.
-        let (certified, uncertified) =
-            partition(&reports, FailOn::Vulnerable, Certification::Answered);
-        assert_eq!(certified.len(), 1);
-        assert!(certified[0].integrity.registry_unreachable.is_empty());
-        assert_eq!(uncertified.len(), 1);
-        assert!(!uncertified[0].integrity.registry_unreachable.is_empty());
-    }
-
-    /// An uncertified manifest can fail the build but never pass it: a vulnerability its
-    /// answered registry did establish is a fact, and only passing over it was in doubt.
-    #[test]
-    fn a_finding_in_an_uncertified_manifest_still_fails_the_build() {
-        let reports = vec![
-            report_with(ScanIntegrity::default(), &[DependencyStatus::UpToDate]),
-            declined_report(&[DependencyStatus::Vulnerable]),
-        ];
-        assert_eq!(
-            exit_code(&reports, FailOn::Vulnerable, Certification::Answered, false),
-            ExitCode::from(1)
-        );
-    }
-
-    /// Certifying the empty set is the vacuous pass the gate exists to prevent, so a run
-    /// in which every manifest had a registry decline is refused exactly as by default.
-    #[test]
-    fn certify_answered_refuses_a_run_with_no_fully_answered_manifest() {
-        let reports = vec![
-            declined_report(&[DependencyStatus::UpToDate]),
-            declined_report(&[]),
-        ];
-        assert_eq!(
-            gate_is_answerable(&reports, FailOn::Vulnerable, Certification::Answered).unwrap_err(),
-            "the Go registry did not answer"
-        );
-        assert_eq!(
-            exit_code(&reports, FailOn::Vulnerable, Certification::Answered, false),
-            ExitCode::from(2)
-        );
-    }
-
-    /// The opt-in relaxes the registry reason only by narrowing *which* manifests are
-    /// asked. A certified manifest's own gaps still refuse the run, and an uncertified
-    /// manifest's do not, because the verdict is no longer about it.
-    #[test]
-    fn certify_answered_still_refuses_a_certified_manifest_with_its_own_gaps() {
-        let certified_gap = vec![
-            report_with(
-                ScanIntegrity {
-                    unevaluated: 1,
-                    ..ScanIntegrity::default()
-                },
-                &[],
-            ),
-            declined_report(&[]),
-        ];
-        assert_eq!(
-            gate_is_answerable(&certified_gap, FailOn::Vulnerable, Certification::Answered)
-                .unwrap_err(),
-            "1 dependency could not be evaluated"
-        );
-
-        let uncertified_gap = vec![
-            report_with(ScanIntegrity::default(), &[]),
-            report_with(
-                ScanIntegrity {
-                    vulnerability_scan_failed: true,
-                    registry_unreachable: vec![unreachable_default(Ecosystem::Go)],
-                    ..ScanIntegrity::default()
-                },
-                &[],
-            ),
-        ];
-        assert!(
-            gate_is_answerable(
-                &uncertified_gap,
-                FailOn::Vulnerable,
-                Certification::Answered
-            )
-            .is_ok()
-        );
-    }
-
-    /// `none` gates on nothing and `any` already fails on the unanswered results, so
-    /// neither has anything to partition, and `--certify-answered` changes neither.
-    #[test]
-    fn certify_answered_changes_nothing_under_none_or_any() {
-        let reports = vec![
-            report_with(ScanIntegrity::default(), &[DependencyStatus::UpToDate]),
-            declined_report(&[DependencyStatus::Error("timed out".to_owned())]),
-        ];
-        for fail_on in [FailOn::None, FailOn::Any] {
-            let (certified, uncertified) = partition(&reports, fail_on, Certification::Answered);
-            assert_eq!((certified.len(), uncertified.len()), (2, 0), "{fail_on:?}");
-            assert_eq!(
-                exit_code(&reports, fail_on, Certification::Answered, false),
-                exit_code(&reports, fail_on, Certification::Whole, false),
-                "{fail_on:?}"
-            );
-        }
-    }
-
-    /// The flag parses, and is off unless given.
-    #[test]
-    fn certify_answered_is_opt_in() {
-        assert!(!check_args(&["dependable", "check"]).certify_answered);
-        assert!(check_args(&["dependable", "check", "--certify-answered"]).certify_answered);
-    }
-
-    /// Parse a real command line, so the test exercises the same `Option` clap produces
-    /// rather than a hand-built struct that could disagree with it.
-    fn check_args(argv: &[&str]) -> crate::cli::CheckArgs {
-        use clap::Parser as _;
-        let cli = crate::cli::Cli::try_parse_from(argv).expect("a valid command line");
-        match cli.command {
-            Some(crate::cli::Command::Check(args)) => args,
-            _ => panic!("expected the check subcommand"),
-        }
-    }
-
-    /// Documented precedence is CLI over env over config. `fail_on` inverted it: the
-    /// guard compared against `FailOn::None`, which is also clap's default, so an
-    /// explicit `--fail-on none` was indistinguishable from the flag being absent and a
-    /// config that armed the gate could not be disarmed from the command line.
-    #[test]
-    fn an_explicit_fail_on_none_beats_the_config() {
-        let mut cfg = Config::default();
-        cfg.global.fail_on = FailOn::Any;
-
-        let explicit = resolve_check_settings(
-            &check_args(&["dependable", "check", "--fail-on", "none"]),
-            &cfg,
-        )
-        .expect("settings");
-        assert_eq!(
-            explicit.fail_on,
-            FailOn::None,
-            "the command line was ignored"
-        );
-
-        // Absent, the config still governs.
-        let absent =
-            resolve_check_settings(&check_args(&["dependable", "check"]), &cfg).expect("settings");
-        assert_eq!(absent.fail_on, FailOn::Any);
-
-        // And a non-default flag still wins, as it always did.
-        let vulnerable = resolve_check_settings(
-            &check_args(&["dependable", "check", "--fail-on", "vulnerable"]),
-            &cfg,
-        )
-        .expect("settings");
-        assert_eq!(vulnerable.fail_on, FailOn::Vulnerable);
     }
 }

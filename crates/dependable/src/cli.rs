@@ -102,30 +102,17 @@ pub struct CheckArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = CheckFormat::Table)]
     pub format: CheckFormat,
-    /// Exit non-zero when results match this level. Overrides `[global] fail_on`.
-    ///
-    /// `Option` so that an explicit `--fail-on none` is distinguishable from the flag
-    /// being absent. With a plain default the two were the same value, so the documented
-    /// precedence — CLI over config — silently inverted for that one setting: a config
-    /// saying `fail_on = "any"` could not be turned off from the command line.
+    /// What counts as a failure. The default, `vulnerable`, exits 1 on a known advisory
+    /// and 2 when anything could not be verified. `none` always exits 0. Overrides
+    /// `[global] fail_on`.
     #[arg(long, value_enum)]
     pub fail_on: Option<FailOn>,
-    /// When a registry does not answer, certify `--fail-on vulnerable`/`outdated`
-    /// over the manifests whose registries all answered instead of refusing the
-    /// whole run.
-    ///
-    /// A manifest any of whose registries declined is left uncertified in full and
-    /// named on stderr; a finding in it still fails the build. The run is still
-    /// refused (exit 2) when no manifest could be certified. No effect under
-    /// `--fail-on none` or `any`, nor on a `[policy]` severity rule.
-    #[arg(long)]
-    pub certify_answered: bool,
     /// GitHub Actions annotations and job summary: `auto` (default, on under
     /// the runner), `always`, or `never`.
     #[arg(long, value_enum, default_value_t = AnnotationMode::Auto)]
     pub annotations: AnnotationMode,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 64)]
     pub depth: usize,
     /// Max concurrent HTTP requests (overrides config).
     #[arg(long)]
@@ -169,7 +156,7 @@ pub struct ListArgs {
     #[arg(long, value_enum, default_value_t = Format::Table)]
     pub format: Format,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 64)]
     pub depth: usize,
     /// Ignore sibling lockfiles (do not report locked versions). A lockfile that
     /// *is* the dependency list rather than an annotation on one — SwiftPM's
@@ -254,7 +241,7 @@ pub struct FixArgs {
     /// Skip vulnerability scanning, so a vulnerable dependency is not upgraded for it.
     #[arg(long)]
     pub no_vuln: bool,
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 64)]
     pub depth: usize,
     #[arg(long)]
     pub concurrency: Option<usize>,
@@ -271,7 +258,7 @@ pub struct TuiArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// How many directories deep to search for manifests.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 64)]
     pub depth: usize,
     /// Verbose logging. Suppressed while the UI owns the screen.
     #[arg(short, long)]
@@ -308,7 +295,7 @@ pub struct ReportArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 64)]
     pub depth: usize,
     /// Skip vulnerability scanning.
     #[arg(long)]

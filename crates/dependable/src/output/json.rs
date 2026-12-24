@@ -1,14 +1,56 @@
-//! JSON output (PRD §5.8 shape).
+//! JSON output.
 
 use dependable_fetch::PackageSource;
 use serde::Serialize;
 
 use super::{ManifestReport, Summary, current_display};
+use crate::gate::{Accepted, Verdict};
+use dependable_fetch::core::Gap;
 
 #[derive(Serialize)]
 struct Output<'a> {
     summary: SummaryDto,
+    coverage: CoverageDto<'a>,
+    /// Findings an `[[accept]]` entry covers. They are still in `results`.
+    accepted: &'a [Accepted],
     results: Vec<ResultDto<'a>>,
+}
+
+/// What the run verified and what it did not. `complete` is false whenever anything is
+/// unverified and unacknowledged, whatever `results` says.
+#[derive(Serialize)]
+struct CoverageDto<'a> {
+    complete: bool,
+    verified_packages: usize,
+    unverified: Vec<GapDto<'a>>,
+    acknowledged: Vec<GapDto<'a>>,
+}
+
+#[derive(Serialize)]
+struct GapDto<'a> {
+    reason: &'static str,
+    path: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ecosystem: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<&'a str>,
+    detail: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    acknowledged_because: Option<&'a str>,
+}
+
+fn gap_dto<'a>(gap: &'a Gap, because: Option<&'a str>) -> GapDto<'a> {
+    GapDto {
+        reason: gap.kind.token(),
+        path: &gap.path,
+        ecosystem: gap.ecosystem.map(|e| e.display_name()),
+        package: gap.package.as_ref().map(|p| p.name.as_str()),
+        version: gap.package.as_ref().and_then(|p| p.version.as_deref()),
+        detail: &gap.detail,
+        acknowledged_because: because,
+    }
 }
 
 /// The `summary` object of the `check --format json` document.
@@ -69,7 +111,7 @@ struct ResultDto<'a> {
 ///
 /// # Errors
 /// Returns an error if serialization fails.
-pub fn render(reports: &[ManifestReport]) -> anyhow::Result<()> {
+pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<()> {
     let summary = Summary::of(reports);
     let mut results = Vec::new();
     for report in reports {
@@ -116,6 +158,23 @@ pub fn render(reports: &[ManifestReport]) -> anyhow::Result<()> {
             undetermined: summary.undetermined,
             manifests_unread: summary.manifests_unread,
         },
+        coverage: CoverageDto {
+            complete: verdict.coverage.is_complete(),
+            verified_packages: verdict.coverage.verified(),
+            unverified: verdict
+                .coverage
+                .gaps()
+                .iter()
+                .map(|gap| gap_dto(gap, None))
+                .collect(),
+            acknowledged: verdict
+                .coverage
+                .acknowledged()
+                .iter()
+                .map(|(gap, reason)| gap_dto(gap, Some(reason)))
+                .collect(),
+        },
+        accepted: &verdict.accepted,
         results,
     };
     println!("{}", serde_json::to_string_pretty(&output)?);

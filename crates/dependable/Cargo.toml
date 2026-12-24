@@ -12,7 +12,7 @@ default-run = "dependable"
 default = ["report"]
 # The `report` subcommand. On by default so the workspace's clippy and test runs
 # (which build default features only) keep compiling and exercising it.
-report = ["dep:minijinja", "dep:semver", "dep:time"]
+report = ["dep:minijinja", "dep:semver"]
 
 [[bin]]
 name = "dependable"
@@ -38,10 +38,11 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+time.workspace = true
 # The `report` feature: HTML, SARIF and the `[policy]` engine.
 minijinja = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
-time = { workspace = true, optional = true }
+
 
 [dev-dependencies]
 tempfile.workspace = true

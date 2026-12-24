@@ -8,6 +8,7 @@ mod cli;
 mod config;
 mod features;
 mod fix;
+mod gate;
 mod licenses;
 mod output;
 #[cfg(feature = "report")]

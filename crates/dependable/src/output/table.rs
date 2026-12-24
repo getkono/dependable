@@ -3,13 +3,14 @@
 use dependable_fetch::{CheckResult, DependencyStatus, Item};
 use owo_colors::{OwoColorize, Stream, Style};
 
-use super::{ManifestReport, Summary, current_display, kind_annotation, latest_display};
+use super::{ManifestReport, Summary, current_display, kind_annotation, latest_display, printable};
+use crate::gate::Verdict;
 
 /// Render all reports as tables, with a combined totals line for multi-manifest runs.
 ///
 /// # Errors
 /// Never fails; returns `Result` to match the renderer signature.
-pub fn render(reports: &[ManifestReport], quiet: bool) -> anyhow::Result<()> {
+pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> anyhow::Result<()> {
     // `--quiet` means "only the exit code matters" (CI use): print nothing.
     if quiet {
         return Ok(());
@@ -33,7 +34,27 @@ pub fn render(reports: &[ManifestReport], quiet: bool) -> anyhow::Result<()> {
         );
         print_totals(&summary);
     }
+    println!();
+    println!("{}", coverage_line(verdict));
     Ok(())
+}
+
+/// The one line that says how much of the project the results above cover.
+fn coverage_line(verdict: &Verdict) -> String {
+    let coverage = &verdict.coverage;
+    let mut line = format!(
+        "Verified {} against known advisories",
+        counted(coverage.verified(), "package", "packages")
+    );
+    let open = coverage.gaps().len();
+    if open > 0 {
+        line.push_str(&format!("; {open} NOT verified, listed on stderr"));
+    }
+    let acknowledged = coverage.acknowledged().len();
+    if acknowledged > 0 {
+        line.push_str(&format!("; {acknowledged} acknowledged as unverified"));
+    }
+    line
 }
 
 fn render_one(report: &ManifestReport) {
@@ -62,9 +83,9 @@ fn render_one(report: &ManifestReport) {
         .iter()
         .map(|r| {
             (
-                package_cell(&r.item),
-                current_display(r),
-                latest_display(r),
+                printable(&package_cell(&r.item)),
+                printable(&current_display(r)),
+                printable(&latest_display(r)),
                 r,
             )
         })
@@ -117,7 +138,7 @@ fn status_cell(result: &CheckResult) -> String {
             let n = result.current_vulnerabilities.len();
             format!("{n} vulnerabilit{}", if n == 1 { "y" } else { "ies" })
         }
-        DependencyStatus::Error(msg) => format!("error: {msg}"),
+        DependencyStatus::Error(msg) => format!("error: {}", printable(msg)),
         other => other.label().to_string(),
     };
     let style = match &result.status {

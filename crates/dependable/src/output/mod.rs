@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use dependable_fetch::{CheckResult, DependencyKind, DependencyStatus, Ecosystem};
 
 use crate::cli::CheckFormat;
+use crate::gate::Verdict;
 
 pub mod github;
 pub mod json;
@@ -34,57 +35,6 @@ pub struct ManifestReport {
     /// "nothing was found wrong" and "nothing was looked at" must not share an
     /// exit code.
     pub dependencies_unread: bool,
-    /// Whether this manifest's results are complete enough to gate a build on.
-    ///
-    /// A scan that could not run produces the same empty advisory lists as a scan that
-    /// found nothing, so without this the exit code cannot tell a clean project from an
-    /// unreachable OSV.
-    pub integrity: ScanIntegrity,
-}
-
-/// How much of what a gate needs was actually established for one manifest.
-///
-/// Not `Copy`: [`registry_unreachable`](Self::registry_unreachable) names the registries
-/// that declined, and naming them costs an allocation. The code only ever cloned it.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct ScanIntegrity {
-    /// The vulnerability scan was asked for and did not complete.
-    pub vulnerability_scan_failed: bool,
-    /// The registries that declined to answer — a lookup failed for a reason other than
-    /// the package not existing.
-    ///
-    /// This, and not the count below, is what a `--fail-on` gate cannot be honoured
-    /// through: the registry declined to answer, so the run has no facts about the
-    /// dependencies it asked about.
-    ///
-    /// Empty means **every registry this manifest routed to answered**, affirmatively —
-    /// not "nothing is known". Per registry rather than per manifest because a manifest
-    /// is not the routing unit: a `deno.json` reaches npm and JSR, a `Cargo.toml`
-    /// crates.io and any alternate registry its dependencies name. A bare flag could say
-    /// only that *something* declined, which names nothing the reader can go and fix.
-    pub registry_unreachable: Vec<dependable_fetch::UnreachableRegistry>,
-    /// How many dependencies a registry answered about by name: no such package.
-    ///
-    /// Reported, never gated on. Each is a permanent fact about one dependency — a
-    /// private or internal package, one served by a registry this run does not route to,
-    /// a deleted package — and says nothing about the ones that did resolve, so it must
-    /// not turn a whole gate into a failure; it is said plainly on stderr instead.
-    ///
-    /// Counted from [`CheckResult::registry_not_found`], never from the error message:
-    /// the carve-out is only safe while it covers exactly the answers a registry gave.
-    ///
-    /// [`CheckResult::registry_not_found`]: dependable_fetch::CheckResult::registry_not_found
-    pub unresolved: usize,
-    /// How many dependencies this run failed to evaluate on its own.
-    ///
-    /// An `Error` that no registry ever produced: a constraint written in a dialect that
-    /// did not parse, a dependency whose fetch task never ran. Nothing was established
-    /// about the package, and unlike a 404 there is no fact to report in place of a
-    /// status — so a `--fail-on` gate cannot be honoured over it, exactly as it could
-    /// not before the 404 carve-out existed. Folding these in with the 404s let two
-    /// unparseable constraints pass `--fail-on vulnerable` under a note claiming the
-    /// registry had not found them.
-    pub unevaluated: usize,
 }
 
 /// Aggregate status counts across one or more reports.
@@ -170,16 +120,38 @@ impl Summary {
 ///
 /// # Errors
 /// Propagates serialization / IO errors from the chosen renderer.
-pub fn render(format: CheckFormat, reports: &[ManifestReport], quiet: bool) -> anyhow::Result<()> {
+pub fn render(
+    format: CheckFormat,
+    reports: &[ManifestReport],
+    verdict: &Verdict,
+    quiet: bool,
+) -> anyhow::Result<()> {
     match format {
-        CheckFormat::Table => table::render(reports, quiet),
-        CheckFormat::Json => json::render(reports),
-        CheckFormat::Text => text::render(reports),
+        CheckFormat::Table => table::render(reports, verdict, quiet),
+        CheckFormat::Json => json::render(reports, verdict),
+        CheckFormat::Text => text::render(reports, verdict),
         // `quiet` is ignored, exactly as it is for JSON: a machine-readable
         // document is either emitted whole or not at all.
         #[cfg(feature = "report")]
         CheckFormat::Sarif => sarif::render(reports),
     }
+}
+
+/// `text` with every control character escaped.
+///
+/// Package names, paths and constraints come from files this tool does not control. One
+/// carrying an escape sequence could repaint the terminal, and one carrying a newline
+/// could forge a line of output or a GitHub workflow command.
+#[must_use]
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .flat_map(|c| {
+            let escape = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            let escaped = escape.then(|| c.escape_default());
+            let plain = (!escape).then_some(c);
+            escaped.into_iter().flatten().chain(plain)
+        })
+        .collect()
 }
 
 /// A path with `/` separators, whatever the platform uses.
@@ -268,7 +240,6 @@ mod tests {
 
     fn report(path: &str, declarations: &[(&str, DependencyStatus)]) -> ManifestReport {
         ManifestReport {
-            integrity: ScanIntegrity::default(),
             path: PathBuf::from(path),
             ecosystem: Ecosystem::Rust,
             results: declarations

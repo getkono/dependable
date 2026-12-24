@@ -1176,8 +1176,12 @@ impl Checker {
                 .in_ecosystem(ecosystem),
             );
         }
-        let scanned = self.osv.is_some() && !vulnerability_scan_failed;
-        account_for(&results, ecosystem, &manifest_label, scanned, &mut coverage);
+        // With scanning switched off there is no question for a package to go
+        // unanswered, so only the gaps in reading are kept.
+        if self.osv.is_some() {
+            let scanned = !vulnerability_scan_failed;
+            account_for(&results, ecosystem, &manifest_label, scanned, &mut coverage);
+        }
 
         // License collection is a post-pass over the finished results, shaped
         // exactly like the vulnerability scan above: it degrades to a warning

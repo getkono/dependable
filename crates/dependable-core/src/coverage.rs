@@ -267,6 +267,18 @@ impl Coverage {
             .collect()
     }
 
+    /// Rewrite every path, so a caller can print them relative to its own root.
+    #[must_use]
+    pub fn map_paths(mut self, label: impl Fn(&str) -> String) -> Self {
+        for gap in &mut self.gaps {
+            gap.path = label(&gap.path);
+        }
+        for (gap, _) in &mut self.acknowledged {
+            gap.path = label(&gap.path);
+        }
+        self
+    }
+
     /// How many packages were verified.
     #[must_use]
     pub fn verified(&self) -> usize {
