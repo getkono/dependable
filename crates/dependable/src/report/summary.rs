@@ -1,6 +1,6 @@
 //! Aggregate counts over a whole [`Report`].
 //!
-//! This is a separate module from [`model`](crate::model) on purpose: the numbers
+//! This is a separate module from [`model`](crate::report::model) on purpose: the numbers
 //! are wanted by more than the HTML renderer (a CI job summary needs them without
 //! pulling in a template engine), and [`Report::summary`] is added here through an
 //! `impl Report` block rather than by editing the model.
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use dependable_core::result::{Advisory, Severity};
 use dependable_core::{DependencyStatus, Ecosystem};
 
-use crate::model::Report;
+use crate::report::model::Report;
 
 /// Aggregate counts across every manifest in a [`Report`].
 ///
@@ -22,7 +22,7 @@ pub struct Summary {
     /// How many manifests the report covers.
     pub manifests: usize,
     /// How many of [`Self::manifests`] had the file that *is* their dependency list
-    /// go unread — see [`crate::model::ManifestResults::dependencies_unread`].
+    /// go unread — see [`crate::report::model::ManifestResults::dependencies_unread`].
     ///
     /// Nonzero means the counts below are drawn from fewer projects than
     /// [`Self::manifests`] names, and that the ones missing contributed no rows
@@ -115,6 +115,7 @@ impl SeverityCounts {
         }
     }
 
+    #[cfg(test)]
     /// Every band that carries a rating (everything but [`Self::unrated`]).
     #[must_use]
     pub fn rated(&self) -> usize {
@@ -191,6 +192,7 @@ impl Summary {
         Some((self.up_to_date as f64 / self.checkable as f64) * 100.0)
     }
 
+    #[cfg(test)]
     /// Whether anything in the tree has an advisory against it.
     #[must_use]
     pub fn has_advisories(&self) -> bool {
@@ -291,7 +293,7 @@ mod tests {
     use dependable_core::{CheckResult, ManifestKind, parse};
 
     use super::*;
-    use crate::model::ManifestResults;
+    use crate::report::model::ManifestResults;
 
     /// `Item` has no public constructor, so real ones are obtained the only way
     /// an external crate can: by parsing a manifest.

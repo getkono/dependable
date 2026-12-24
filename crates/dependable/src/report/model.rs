@@ -10,7 +10,7 @@ use dependable_core::{CheckResult, Ecosystem};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::error::ReportError;
+use crate::report::error::ReportError;
 
 /// Everything a renderer needs to produce a report for one project tree.
 ///

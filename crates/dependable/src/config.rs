@@ -11,9 +11,9 @@ use figment::providers::{Format as _, Serialized, Toml};
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{FailOn, UnstableFilter};
-use dependable_fetch::Ecosystem;
 #[cfg(feature = "report")]
-use dependable_report::policy::Policy;
+use crate::report::policy::Policy;
+use dependable_fetch::Ecosystem;
 
 /// The full configuration, with sane defaults when the file is absent.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -25,8 +25,8 @@ use dependable_core::{CheckResult, Ecosystem};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::model::Report;
-use crate::spdx;
+use crate::report::model::Report;
+use crate::report::spdx;
 
 /// The severity words [`Policy::fail_on_severity`] accepts, for error messages.
 const SEVERITY_TOKENS: &str = "none, low, medium (moderate), high, critical";
@@ -147,6 +147,7 @@ pub struct PackageRef {
     pub name: String,
 }
 
+#[cfg(test)]
 impl PackageRef {
     /// A reference to `name` in every ecosystem.
     #[must_use]
@@ -183,6 +184,7 @@ pub struct MinimumVersion {
     pub reason: Option<String>,
 }
 
+#[cfg(test)]
 impl MinimumVersion {
     /// A floor of `min_version` for `name`, in every ecosystem.
     #[must_use]
@@ -299,6 +301,7 @@ impl PolicyOutcome {
             .filter(|f| matches!(f.level, Level::Violation))
     }
 
+    #[cfg(test)]
     /// Only the findings that are advisory.
     pub fn warnings(&self) -> impl Iterator<Item = &Finding> {
         self.findings
@@ -1051,7 +1054,7 @@ mod tests {
     use dependable_core::{DependencyStatus, Item, ManifestKind, parse};
 
     use super::*;
-    use crate::model::ManifestResults;
+    use crate::report::model::ManifestResults;
 
     /// The full `[policy]` block from the product spec, without the table header
     /// so it deserializes straight into [`Policy`].

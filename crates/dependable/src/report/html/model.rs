@@ -30,9 +30,9 @@ use dependable_core::result::{Advisory, Severity};
 use dependable_core::{CheckResult, DependencyStatus, Ecosystem};
 use serde::Serialize;
 
-use crate::html::HtmlOptions;
-use crate::model::{ManifestResults, Report};
-use crate::summary::Summary;
+use crate::report::html::HtmlOptions;
+use crate::report::model::{ManifestResults, Report};
+use crate::report::summary::Summary;
 
 /// Printed wherever a value is genuinely absent, so no cell is ever blank and no
 /// template ever has to decide what "missing" looks like.
@@ -166,7 +166,7 @@ pub(crate) struct View {
     pub root: String,
     /// RFC 3339 generation timestamp, or `None` when stamping is off.
     pub generated_at: Option<String>,
-    /// `dependable-report`'s own version, for provenance.
+    /// the `report` module's own version, for provenance.
     pub version: String,
     /// Caller-supplied banner notes (skips and warnings the console would swallow).
     pub notes: Vec<String>,
@@ -352,12 +352,12 @@ impl View {
     ///
     /// # Errors
     ///
-    /// Propagates [`crate::ReportError::Format`] if the timestamp cannot be
+    /// Propagates [`crate::report::ReportError::Format`] if the timestamp cannot be
     /// formatted, which is the only fallible step.
     pub(crate) fn build(
         report: &Report,
         options: &HtmlOptions,
-    ) -> Result<Self, crate::ReportError> {
+    ) -> Result<Self, crate::report::ReportError> {
         let summary = report.summary();
         let generated_at = if options.timestamp {
             Some(report.generated_at_rfc3339()?)
@@ -368,7 +368,7 @@ impl View {
             title: options.title.clone(),
             root: report.root.display().to_string(),
             generated_at,
-            version: crate::VERSION.to_owned(),
+            version: crate::report::VERSION.to_owned(),
             notes: options.notes.clone(),
             summary: summary_view(&summary),
             vulnerabilities: vulnerability_rows(report),
@@ -869,7 +869,7 @@ mod tests {
 
     /// `EcosystemSummary` is `#[non_exhaustive]`, so one is obtained the way a
     /// caller must: by summarizing a real report of `total` healthy dependencies.
-    fn eco(ecosystem: Ecosystem, total: usize) -> crate::summary::EcosystemSummary {
+    fn eco(ecosystem: Ecosystem, total: usize) -> crate::report::summary::EcosystemSummary {
         let body = (0..total)
             .map(|i| format!("dep{i} = \"1.0.0\""))
             .collect::<Vec<_>>()

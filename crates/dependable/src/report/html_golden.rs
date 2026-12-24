@@ -9,7 +9,7 @@
 //! Regenerate after a deliberate change:
 //!
 //! ```text
-//! UPDATE_GOLDEN=1 cargo test -p dependable-report --test html_golden
+//! UPDATE_GOLDEN=1 cargo test -p dependable html_golden
 //! ```
 //!
 //! The crate version is substituted with `0.0.0-test` before comparing, so a
@@ -19,12 +19,12 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::report::html::{HtmlOptions, render};
+use crate::report::{ManifestResults, Report};
 use dependable_core::result::{
     Advisory, AdvisoryReference, AdvisorySeverity, AffectedRange, CvssVersion, ReferenceKind,
 };
 use dependable_core::{CheckResult, DependencyStatus, Ecosystem, ManifestKind, parse};
-use dependable_report::html::{HtmlOptions, render};
-use dependable_report::{ManifestResults, Report};
 use time::OffsetDateTime;
 
 /// 2023-11-14T22:13:20Z — fixed, so `generated_at` is a literal in the golden.
@@ -46,7 +46,7 @@ fn golden_path(name: &str) -> PathBuf {
 /// Compare `html` against the golden named `name`, or rewrite it under
 /// `UPDATE_GOLDEN=1`.
 fn assert_golden(name: &str, html: &str) {
-    let normalized = html.replace(dependable_report::VERSION, VERSION_PLACEHOLDER);
+    let normalized = html.replace(crate::report::VERSION, VERSION_PLACEHOLDER);
     let path = golden_path(name);
     if std::env::var_os("UPDATE_GOLDEN").is_some() {
         std::fs::create_dir_all(path.parent().expect("a parent directory"))

@@ -547,16 +547,20 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "clap",
+ "dependable-core",
  "dependable-fetch",
- "dependable-report",
  "dependable-tui",
  "figment",
  "globset",
  "indicatif",
+ "minijinja",
  "owo-colors",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror 2.0.18",
+ "time",
  "tokio",
  "toml_edit",
  "tracing",
@@ -592,20 +596,6 @@ dependencies = [
  "tokio",
  "tracing",
  "wiremock",
-]
-
-[[package]]
-name = "dependable-report"
-version = "0.1.3"
-dependencies = [
- "dependable-core",
- "minijinja",
- "semver",
- "serde",
- "serde_json",
- "thiserror 2.0.18",
- "time",
- "toml_edit",
 ]
 
 [[package]]

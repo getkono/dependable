@@ -69,8 +69,8 @@ use dependable_core::result::{Advisory, Severity};
 use dependable_core::{CheckResult, DependencyStatus, Item};
 use serde::Serialize;
 
-use crate::error::ReportError;
-use crate::model::Report;
+use crate::report::error::ReportError;
+use crate::report::model::Report;
 
 /// The rule ID for a dependency with a newer published version.
 pub const DEP001: &str = "DEP001";
@@ -627,8 +627,8 @@ fn build(findings: &[Finding]) -> SarifLog {
             tool: Tool {
                 driver: ToolComponent {
                     name: TOOL_NAME,
-                    version: crate::VERSION,
-                    semantic_version: crate::VERSION,
+                    version: crate::report::VERSION,
+                    semantic_version: crate::report::VERSION,
                     information_uri: INFORMATION_URI,
                     rules: rules(),
                 },
@@ -948,7 +948,7 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::model::ManifestResults;
+    use crate::report::model::ManifestResults;
 
     /// A Cargo manifest whose line numbers are the point of the fixture:
     ///
@@ -1027,8 +1027,8 @@ mod tests {
 
         let driver = &run(&log)["tool"]["driver"];
         assert_eq!(driver["name"], "dependable");
-        assert_eq!(driver["version"], crate::VERSION);
-        assert_eq!(driver["semanticVersion"], crate::VERSION);
+        assert_eq!(driver["version"], crate::report::VERSION);
+        assert_eq!(driver["semanticVersion"], crate::report::VERSION);
         assert_eq!(driver["informationUri"], INFORMATION_URI);
 
         let rules = driver["rules"].as_array().expect("rules");

@@ -12,7 +12,7 @@ default-run = "dependable"
 default = ["report"]
 # The `report` subcommand. On by default so the workspace's clippy and test runs
 # (which build default features only) keep compiling and exercising it.
-report = ["dep:dependable-report"]
+report = ["dep:minijinja", "dep:semver", "dep:time"]
 
 [[bin]]
 name = "dependable"
@@ -22,10 +22,10 @@ path = "src/main.rs"
 # The `fix` command writes through a temporary file in the manifest's own directory
 # and renames it into place, so an interrupted write cannot truncate a manifest.
 tempfile.workspace = true
+dependable-core.workspace = true
 dependable-fetch.workspace = true
 dependable-tui.workspace = true
-dependable-report = { workspace = true, optional = true }
-toml_edit.workspace = true
+toml_edit = { workspace = true, features = ["serde"] }
 clap.workspace = true
 globset.workspace = true
 tokio.workspace = true
@@ -37,6 +37,11 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
+# The `report` feature: HTML, SARIF and the `[policy]` engine.
+minijinja = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
+time = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

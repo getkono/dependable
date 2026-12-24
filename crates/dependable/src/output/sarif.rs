@@ -1,14 +1,14 @@
 //! SARIF v2.1.0 output — the adapter between the CLI's per-manifest reports and
-//! [`dependable_report::sarif`], which owns the document itself.
+//! [`crate::report::sarif`], which owns the document itself.
 //!
 //! Everything interesting (the rule catalogue, the status → rule → level
-//! mapping, URI relativization, fingerprints) lives in `dependable-report`, so
+//! mapping, URI relativization, fingerprints) lives in the `report` module, so
 //! an IDE or CI integration linking that crate gets identical SARIF without
 //! going through the binary. This module only reshapes the input and prints.
 
 use std::path::{Path, PathBuf};
 
-use dependable_report::{ManifestResults, Report};
+use crate::report::{ManifestResults, Report};
 
 use super::ManifestReport;
 
@@ -31,7 +31,7 @@ pub fn render(reports: &[ManifestReport]) -> anyhow::Result<()> {
             .with_dependencies_unread(manifest.dependencies_unread),
         );
     }
-    println!("{}", dependable_report::sarif::render(&report)?);
+    println!("{}", crate::report::sarif::render(&report)?);
     Ok(())
 }
 

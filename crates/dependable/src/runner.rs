@@ -533,7 +533,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(2));
         }
         let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-        let outcome = dependable_report::policy::evaluate(&build_report(root, &reports), policy);
+        let outcome = crate::report::policy::evaluate(&build_report(root, &reports), policy);
         report_policy(&outcome);
         if outcome.has_violations() {
             return Ok(ExitCode::from(1));
@@ -550,11 +550,11 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
 /// Assemble the neutral report model the policy engine consumes from the CLI's
 /// per-manifest reports.
 #[cfg(feature = "report")]
-fn build_report(root: PathBuf, reports: &[ManifestReport]) -> dependable_report::Report {
-    let mut report = dependable_report::Report::new(root);
+fn build_report(root: PathBuf, reports: &[ManifestReport]) -> crate::report::Report {
+    let mut report = crate::report::Report::new(root);
     for manifest in reports {
         report.push(
-            dependable_report::ManifestResults::new(
+            crate::report::ManifestResults::new(
                 manifest.path.clone(),
                 manifest.ecosystem,
                 manifest.results.clone(),
@@ -574,8 +574,8 @@ fn build_report(root: PathBuf, reports: &[ManifestReport]) -> dependable_report:
 /// failing build with nothing to explain it; stderr keeps stdout machine-readable
 /// for `--format json`/`text`.
 #[cfg(feature = "report")]
-fn report_policy(outcome: &dependable_report::policy::PolicyOutcome) {
-    use dependable_report::policy::Level;
+fn report_policy(outcome: &crate::report::policy::PolicyOutcome) {
+    use crate::report::policy::Level;
 
     for note in &outcome.notes {
         eprintln!("policy: {note}");
@@ -609,7 +609,7 @@ fn report_policy(outcome: &dependable_report::policy::PolicyOutcome) {
 /// When the policy sets `max_cvss`/`fail_on_severity` and scanning is disabled.
 #[cfg(feature = "report")]
 fn check_policy_is_enforceable(
-    policy: &dependable_report::policy::Policy,
+    policy: &crate::report::policy::Policy,
     check_vuln: bool,
 ) -> anyhow::Result<()> {
     if policy.requires_cvss() && !check_vuln {
@@ -668,9 +668,9 @@ fn check_fail_on_is_enforceable(fail_on: FailOn, check_vuln: bool) -> anyhow::Re
 /// config file that does not parse at all is also an error, but `run_check` never
 /// reaches this with one: [`read_config`] has already refused it.
 #[cfg(feature = "report")]
-fn resolve_policy(config: &Path) -> anyhow::Result<Option<dependable_report::policy::Policy>> {
+fn resolve_policy(config: &Path) -> anyhow::Result<Option<crate::report::policy::Policy>> {
+    use crate::report::policy::Policy;
     use dependable_fetch::core::result::Severity;
-    use dependable_report::policy::Policy;
 
     // The kill switch, mirroring `DEPENDABLE_NO_VULN`: read by value, so `=0`, `=false`
     // and the empty string an unset workflow expression expands to leave the policy on.
@@ -1354,7 +1354,7 @@ fn report_declined_fixes(manifest: &Path, declined: &[fix::Declined]) {
 /// Only files sitting directly in that directory and ending `.html` or `.css` are
 /// considered, so a `README.md` left there is ignored rather than rejected. A
 /// considered file whose name is not one of
-/// [`dependable_report::html::TEMPLATE_NAMES`] is a hard error naming the valid
+/// [`crate::report::html::TEMPLATE_NAMES`] is a hard error naming the valid
 /// set: an override with a typo that silently does nothing is the worst outcome
 /// of the three.
 ///
@@ -1364,7 +1364,7 @@ fn report_declined_fixes(manifest: &Path, declined: &[fix::Declined]) {
 /// not UTF-8, or a considered file is not a known template name.
 #[cfg(feature = "report")]
 fn load_template_overrides(root: &Path) -> anyhow::Result<BTreeMap<String, String>> {
-    use dependable_report::html::TEMPLATE_NAMES;
+    use crate::report::html::TEMPLATE_NAMES;
 
     let dir = root.join(TEMPLATE_DIR);
     if !dir.is_dir() {
@@ -1461,14 +1461,14 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     }
 
     let engine = Engine::new(&settings, &cfg, !args.quiet)?;
-    let mut report = dependable_report::Report::new(root.clone());
+    let mut report = crate::report::Report::new(root.clone());
     for manifest in &manifests {
         match engine.check_manifest(manifest).await? {
             Some(checked) => report.push({
                 // After the check, not before it: a skipped manifest's lockfile is
                 // not this report's business, exactly as on the console.
                 notes.extend(lockfile_notes(manifest));
-                dependable_report::ManifestResults::new(
+                crate::report::ManifestResults::new(
                     relative_to(&root, &checked.path),
                     checked.ecosystem,
                     checked.results,
@@ -1485,7 +1485,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         }
     }
 
-    let mut options = dependable_report::html::HtmlOptions::new()
+    let mut options = crate::report::html::HtmlOptions::new()
         .with_title(format!("dependable report — {}", root.display()));
     for (name, source) in overrides {
         options = options.with_override(name, source);
@@ -1499,7 +1499,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     }
 
     let document =
-        dependable_report::html::render(&report, &options).context("rendering the HTML report")?;
+        crate::report::html::render(&report, &options).context("rendering the HTML report")?;
 
     match args.output {
         // `--output` does not create parent directories: silently materializing a

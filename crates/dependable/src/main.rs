@@ -10,6 +10,8 @@ mod features;
 mod fix;
 mod licenses;
 mod output;
+#[cfg(feature = "report")]
+mod report;
 mod runner;
 
 use cli::{Cli, Command, TuiArgs};

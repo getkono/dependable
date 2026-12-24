@@ -75,8 +75,8 @@ use std::collections::BTreeMap;
 
 use minijinja::{AutoEscape, Environment, ErrorKind};
 
-use crate::error::ReportError;
-use crate::model::Report;
+use crate::report::error::ReportError;
+use crate::report::model::Report;
 
 /// The template that is rendered; every other template reaches the document
 /// through it.
@@ -196,6 +196,7 @@ impl HtmlOptions {
         self
     }
 
+    #[cfg(test)]
     /// Leave [`Report::generated_at`] out of the document.
     #[must_use]
     pub fn without_timestamp(mut self) -> Self {
@@ -263,7 +264,7 @@ mod tests {
     use time::OffsetDateTime;
 
     use super::*;
-    use crate::model::ManifestResults;
+    use crate::report::model::ManifestResults;
 
     /// 2023-11-14T22:13:20Z.
     const FIXED: i64 = 1_700_000_000;

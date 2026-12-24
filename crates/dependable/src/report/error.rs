@@ -12,14 +12,14 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum ReportError {
     /// A timestamp could not be formatted (see
-    /// [`Report::generated_at_rfc3339`](crate::Report::generated_at_rfc3339)).
+    /// [`Report::generated_at_rfc3339`](crate::report::Report::generated_at_rfc3339)).
     #[error("failed to format timestamp: {0}")]
     Format(#[from] time::error::Format),
-    /// A report could not be serialized (see [`sarif::render`](crate::sarif::render)).
+    /// A report could not be serialized (see [`sarif::render`](crate::report::sarif::render)).
     #[error("failed to serialize report: {0}")]
     Serialize(#[from] serde_json::Error),
     /// A template could not be compiled or rendered (see
-    /// [`html::render`](crate::html::render)).
+    /// [`html::render`](crate::report::html::render)).
     ///
     /// The wrapped [`minijinja::Error`] carries the template name and the line
     /// the failure occurred on, which is the whole point of surfacing it rather
