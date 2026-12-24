@@ -220,9 +220,6 @@ impl RegistryFetcher for CratesIoFetcher {
                     package: name.to_owned(),
                     detail,
                 },
-                FetchError::AllYanked { .. } => FetchError::AllYanked {
-                    package: name.to_owned(),
-                },
                 other => other,
             })
         }
@@ -329,11 +326,10 @@ fn is_absent(status: reqwest::StatusCode) -> bool {
 }
 
 /// Parse the newline-delimited JSON index body into versions, newest-first, with
-/// yanked releases filtered out. The newest version's declared feature flags are
+/// yanked releases set apart. The newest version's declared feature flags are
 /// attached for `list --features`.
 fn parse_index(body: &str) -> Result<FetchedVersions, FetchError> {
     let mut malformed = 0usize;
-    let mut listed = 0usize;
     let mut entries: Vec<IndexLine> = body
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -344,8 +340,6 @@ fn parse_index(body: &str) -> Result<FetchedVersions, FetchError> {
                 None
             }
         })
-        .inspect(|_| listed += 1)
-        .filter(|line| !line.yanked)
         .collect();
     // A partially corrupt body is the dangerous case, not a wholly broken one: dropping
     // the bad lines leaves a plausible-looking but *short* version list, and if the
@@ -357,21 +351,22 @@ fn parse_index(body: &str) -> Result<FetchedVersions, FetchError> {
             detail: format!("{malformed} malformed line(s) in the sparse index response"),
         });
     }
-    // Every listed release yanked is the registry's permanent answer about this crate,
-    // not a short or failed response: an empty list here reached the checker as "no
-    // parseable versions", which no registry was blamed for, and failed the gate.
-    if listed > 0 && entries.is_empty() {
-        return Err(FetchError::AllYanked {
-            package: String::new(),
-        });
-    }
     entries.sort_by(|a, b| cmp_vers_desc(&a.vers, &b.vers));
     let features = entries
-        .first()
+        .iter()
+        .find(|line| !line.yanked)
+        .or(entries.first())
         .map(IndexLine::feature_names)
         .unwrap_or_default();
+    let withdrawn = entries
+        .iter()
+        .filter(|line| line.yanked)
+        .map(|line| (line.vers.clone(), "yanked".to_owned()))
+        .collect();
     let versions: Vec<String> = entries.into_iter().map(|line| line.vers).collect();
-    Ok(FetchedVersions::new(versions).with_features(features))
+    Ok(FetchedVersions::new(versions)
+        .withdrawing(withdrawn)
+        .with_features(features))
 }
 
 /// Order two version strings newest-first, falling back to reverse lexical order
@@ -383,21 +378,24 @@ fn cmp_vers_desc(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Compute the crates.io sparse-index path for a crate name (PRD §5.4).
+/// The path of a crate in the sparse index. Lengths and splits are in characters: an
+/// alternate registry may hold a name that is not ASCII.
 #[must_use]
 pub fn index_path(name: &str) -> String {
     let lower = name.to_lowercase();
-    match lower.len() {
+    let part = |from: usize, len: usize| lower.chars().skip(from).take(len).collect::<String>();
+    match lower.chars().count() {
         0 => lower,
-        1 => format!("1/{lower}"),
-        2 => format!("2/{lower}"),
-        3 => format!("3/{}/{}", &lower[0..1], lower),
-        _ => format!("{}/{}/{}", &lower[0..2], &lower[2..4], lower),
+        n @ 1..=2 => format!("{n}/{lower}"),
+        3 => format!("3/{}/{lower}", part(0, 1)),
+        _ => format!("{}/{}/{lower}", part(0, 2), part(2, 2)),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use dependable_core::Ecosystem;
+
     use super::*;
 
     #[test]
@@ -419,7 +417,7 @@ mod tests {
         );
         let fetched = parse_index(body).expect("a well-formed index body");
         assert_eq!(fetched.versions, vec!["1.2.0", "1.0.0"]);
-        assert_eq!(fetched.latest_tag.as_deref(), Some("1.2.0"));
+        assert_eq!(fetched.versions.first().map(String::as_str), Some("1.2.0"));
         assert!(fetched.features.is_empty()); // no features declared
     }
 
@@ -471,20 +469,24 @@ mod tests {
         }
     }
 
-    /// A crate whose every release is yanked is the registry's permanent answer, not
-    /// an empty list the checker then cannot attribute to anyone.
+    /// With nothing else to offer, the yanked releases are what there is to compare with.
     #[test]
-    fn an_index_of_only_yanked_releases_is_a_permanent_absence() {
+    fn an_index_of_only_yanked_releases_still_answers() {
         let body = concat!(
             "{\"name\":\"x\",\"vers\":\"1.0.0\",\"yanked\":true}\n",
             "{\"name\":\"x\",\"vers\":\"1.1.0\",\"yanked\":true}\n",
         );
-        let error = parse_index(body).expect_err("nothing installable is listed");
-        assert!(matches!(error, FetchError::AllYanked { .. }), "{error:?}");
-        assert!(error.is_permanent_absence());
-        assert!(!error.is_transient());
-        // An empty body lists nothing at all, which is not the same answer.
-        assert!(parse_index("").is_ok_and(|f| f.versions.is_empty()));
+        let fetched = parse_index(body).unwrap();
+        assert_eq!(fetched.versions, ["1.1.0", "1.0.0"]);
+        assert_eq!(fetched.withdrawal(Ecosystem::Rust, "1.0.0"), Some("yanked"));
+        assert!(!fetched.lists(Ecosystem::Rust, "1.2.0"));
+    }
+
+    #[test]
+    fn a_name_that_is_not_ascii_has_a_path() {
+        assert_eq!(index_path("é"), "1/é");
+        assert_eq!(index_path("日本語"), "3/日/日本語");
+        assert_eq!(index_path("éàüö"), "éà/üö/éàüö");
     }
 
     /// Blank lines are not corruption; the index body ends with one.

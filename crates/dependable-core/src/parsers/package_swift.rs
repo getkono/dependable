@@ -36,6 +36,8 @@ impl Parser for PackageSwiftParser {
             items: Vec::new(),
             alternate_registries: Vec::new(),
             notices: Vec::new(),
+            gaps: Vec::new(),
+            requires_python: None,
         })
     }
 }

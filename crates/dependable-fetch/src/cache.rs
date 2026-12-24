@@ -11,11 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use dependable_core::{Item, ManifestKind};
 use moka::future::Cache;
 
-use crate::registries::PackageMetadata;
+use crate::registries::{FetchedVersions, PackageMetadata};
 use serde::{Deserialize, Serialize};
 
 /// Caches available versions, keyed by `(ecosystem, name)` → versions.
-pub type VersionsCache = Cache<(String, String), Vec<String>>;
+pub type VersionsCache = Cache<(String, String), Arc<FetchedVersions>>;
 
 /// A fresh versions cache with a 5-minute TTL.
 #[must_use]
@@ -75,16 +75,19 @@ pub fn workspace_cache() -> WorkspaceCache {
 /// CI runs cheap, short enough that a freshly published version shows up soon.
 pub(crate) const DISK_CACHE_TTL: Duration = Duration::from_secs(3600);
 
-/// One cached registry response: the version list plus the wall-clock time it was
+/// The layout of [`CacheEntry`]. An entry in any other layout is a miss.
+const ENTRY_FORMAT: u32 = 2;
+
+/// One cached registry response: what the registry listed plus the wall-clock time it was
 /// fetched (for TTL) and the package name (to detect the rare hash collision).
 #[derive(Serialize, Deserialize)]
 struct CacheEntry {
+    format: u32,
     /// Unix seconds at which the entry was written.
     fetched_at: u64,
     /// The package name the entry belongs to.
     name: String,
-    /// The registry-native version list, newest-first.
-    versions: Vec<String>,
+    fetched: FetchedVersions,
 }
 
 /// A persistent, on-disk registry-response cache.
@@ -132,24 +135,31 @@ impl DiskCache {
     /// Read a fresh, non-expired entry for `(ecosystem, name)`, or `None` on a
     /// miss, an expired entry, a name mismatch, or any IO/parse error.
     #[must_use]
-    pub(crate) async fn get(&self, ecosystem: &str, name: &str) -> Option<Vec<String>> {
+    pub(crate) async fn get(&self, ecosystem: &str, name: &str) -> Option<FetchedVersions> {
         let bytes = tokio::fs::read(self.path_for(ecosystem, name)).await.ok()?;
         let entry: CacheEntry = serde_json::from_slice(&bytes).ok()?;
-        if entry.name != name || now_secs().saturating_sub(entry.fetched_at) > self.ttl.as_secs() {
-            return None;
-        }
-        Some(entry.versions)
+        // An entry from the future was written under a clock that has since been set back,
+        // and would otherwise never expire.
+        let age = now_secs().checked_sub(entry.fetched_at)?;
+        (entry.format == ENTRY_FORMAT && entry.name == name && age <= self.ttl.as_secs())
+            .then_some(entry.fetched)
     }
 
     /// Write (or overwrite) the entry for `(ecosystem, name)`. Best-effort: parent
     /// creation or write failures are swallowed so a check never fails on the cache.
-    pub(crate) async fn put(&self, ecosystem: &str, name: &str, versions: &[String]) {
-        self.put_at(ecosystem, name, versions, now_secs()).await;
+    pub(crate) async fn put(&self, ecosystem: &str, name: &str, fetched: &FetchedVersions) {
+        self.put_at(ecosystem, name, fetched, now_secs()).await;
     }
 
     /// [`DiskCache::put`] with an explicit `fetched_at`, so tests can write an
     /// entry with a past timestamp to exercise expiry.
-    async fn put_at(&self, ecosystem: &str, name: &str, versions: &[String], fetched_at: u64) {
+    async fn put_at(
+        &self,
+        ecosystem: &str,
+        name: &str,
+        fetched: &FetchedVersions,
+        fetched_at: u64,
+    ) {
         let path = self.path_for(ecosystem, name);
         if let Some(parent) = path.parent()
             && tokio::fs::create_dir_all(parent).await.is_err()
@@ -157,9 +167,10 @@ impl DiskCache {
             return;
         }
         let entry = CacheEntry {
+            format: ENTRY_FORMAT,
             fetched_at,
             name: name.to_string(),
-            versions: versions.to_vec(),
+            fetched: fetched.clone(),
         };
         if let Ok(bytes) = serde_json::to_vec(&entry) {
             let _ = tokio::fs::write(&path, bytes).await;
@@ -235,11 +246,15 @@ mod tests {
 
         assert_eq!(cache.get("crates.io", "serde").await, None); // cold miss
         cache
-            .put("crates.io", "serde", &["1.0.0".into(), "1.2.0".into()])
+            .put(
+                "crates.io",
+                "serde",
+                &FetchedVersions::new(vec!["1.0.0".into(), "1.2.0".into()]),
+            )
             .await;
         assert_eq!(
             cache.get("crates.io", "serde").await,
-            Some(vec!["1.0.0".into(), "1.2.0".into()])
+            Some(FetchedVersions::new(vec!["1.0.0".into(), "1.2.0".into()]))
         );
     }
 
@@ -250,7 +265,12 @@ mod tests {
 
         // Written just over an hour ago -> older than the TTL -> a miss.
         cache
-            .put_at("npm", "react", &["18.0.0".into()], now_secs() - 3601)
+            .put_at(
+                "npm",
+                "react",
+                &FetchedVersions::new(vec!["18.0.0".into()]),
+                now_secs() - 3601,
+            )
             .await;
         assert_eq!(cache.get("npm", "react").await, None);
     }
@@ -260,15 +280,27 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCache::new(dir.path().to_path_buf(), DISK_CACHE_TTL);
 
-        cache.put("npm", "left-pad", &["1.3.0".into()]).await;
-        cache.put("npm", "right-pad", &["1.0.1".into()]).await;
+        cache
+            .put(
+                "npm",
+                "left-pad",
+                &FetchedVersions::new(vec!["1.3.0".into()]),
+            )
+            .await;
+        cache
+            .put(
+                "npm",
+                "right-pad",
+                &FetchedVersions::new(vec!["1.0.1".into()]),
+            )
+            .await;
         assert_eq!(
             cache.get("npm", "left-pad").await,
-            Some(vec!["1.3.0".into()])
+            Some(FetchedVersions::new(vec!["1.3.0".into()]))
         );
         assert_eq!(
             cache.get("npm", "right-pad").await,
-            Some(vec!["1.0.1".into()])
+            Some(FetchedVersions::new(vec!["1.0.1".into()]))
         );
     }
 

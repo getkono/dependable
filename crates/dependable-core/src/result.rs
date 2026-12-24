@@ -40,6 +40,9 @@ pub struct CheckResult {
     /// [`Self::current_vulnerabilities`], and notices such as "unmaintained" that do
     /// not make it vulnerable.
     pub advisories: Vec<Advisory>,
+    /// Why the version in use should not be, in its publisher's words: `yanked`,
+    /// `retracted: …`, `deprecated: …`. `None` when it was not withdrawn.
+    pub withdrawn: Option<String>,
     /// The license expression the registry declared, verbatim.
     ///
     /// `None` means "not collected, or the registry published none" — never
@@ -72,6 +75,7 @@ impl CheckResult {
             current_vulnerabilities: Vec::new(),
             all_vulnerabilities: HashMap::new(),
             advisories: Vec::new(),
+            withdrawn: None,
             license: None,
             via: Vec::new(),
             // Unrecorded provenance is not evidence that a registry answered, and the
@@ -111,6 +115,7 @@ impl CheckResult {
             current_vulnerabilities: Vec::new(),
             all_vulnerabilities: HashMap::new(),
             advisories: Vec::new(),
+            withdrawn: None,
             license: None,
             via: Vec::new(),
             error_origin: match &eval.status {

@@ -53,12 +53,7 @@ impl Parser for MixExsParser {
                 kind: DependencyKind::Normal,
             });
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::MixExs,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::MixExs, items))
     }
 }
 

@@ -9,15 +9,54 @@ use dependable_fetch::core::GapKind;
 use dependable_fetch::{
     Checker, DependencyKind, Ecosystem, ManifestCheck, NpmFetcher, build_client,
 };
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// An advisory source that knows one thing: `deep` 1.0.0 is vulnerable.
+/// An advisory source that knows one thing, that `deep` 1.0.0 is vulnerable, and the
+/// registries that publish `deep` and `middle`.
 async fn server() -> MockServer {
     let server = MockServer::start().await;
     let deep = |id, ecosystem| support::ranged(id, ecosystem, "deep", "1.0.1", &["1.0.0"]);
     let known = [deep("GHSA-deep", "crates.io"), deep("GHSA-npm-deep", "npm")];
     support::mount(&server, &known).await;
+    publish(&server).await;
     server
+}
+
+async fn publish(server: &MockServer) {
+    for (name, index, versions) in [
+        (
+            "deep",
+            "/de/ep/deep",
+            ["1.0.0", "1.0.1", "2.0.0"].as_slice(),
+        ),
+        ("middle", "/mi/dd/middle", &["2.0.0"]),
+    ] {
+        let lines: Vec<String> = versions
+            .iter()
+            .map(|v| format!(r#"{{"name":"{name}","vers":"{v}","yanked":false}}"#))
+            .collect();
+        let packument = serde_json::json!({
+            "name": name,
+            "versions": versions.iter().map(|v| ((*v).to_owned(), serde_json::json!({}))).collect::<serde_json::Map<_, _>>(),
+        });
+        for (at, answer) in [
+            (
+                index.to_owned(),
+                ResponseTemplate::new(200).set_body_string(lines.join("\n")),
+            ),
+            (
+                format!("/{name}"),
+                ResponseTemplate::new(200).set_body_json(packument),
+            ),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .respond_with(answer)
+                .mount(server)
+                .await;
+        }
+    }
 }
 
 async fn scan(name: &str, content: &str) -> ManifestCheck {
@@ -31,7 +70,11 @@ async fn check(server: &MockServer, lockfile: &Path) -> ManifestCheck {
     let client = build_client().unwrap();
     Checker::builder()
         .http_client(client.clone())
-        .registry(Ecosystem::Npm, Arc::new(NpmFetcher::new(client)))
+        .rust_registry(server.uri(), None)
+        .registry(
+            Ecosystem::Npm,
+            Arc::new(NpmFetcher::with_registry(client, server.uri())),
+        )
         .osv_url(format!("{}/v1/querybatch", server.uri()))
         .disk_cache(false)
         .build()
@@ -143,6 +186,7 @@ async fn the_first_npm_lockfile_format_is_scanned() {
 #[tokio::test]
 async fn an_unanswered_scan_of_a_lockfile_verifies_nothing() {
     let server = MockServer::start().await;
+    publish(&server).await;
     let dir = tempfile::tempdir().unwrap();
     let lock = format!(
         "version = 4\n\n[[package]]\nname = \"deep\"\nversion = \"1.0.0\"\nsource = \"{CRATES_IO}\"\n"

@@ -5,8 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 
 use dependable_fetch::{
-    Checker, Ecosystem, Evaluation, ManifestKind, UnstableFilter, WorkspaceGraphOptions,
-    build_project_graph, evaluate_versions,
+    Checker, Ecosystem, Evaluation, FetchedVersions, ManifestKind, UnstableFilter,
+    WorkspaceGraphOptions, build_project_graph, evaluate_versions,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -139,7 +139,7 @@ pub fn spawn_lookup(checker: Arc<Checker>, key: PackageKey, tx: UnboundedSender<
 /// spelling the registry publishes. Pre-releases stay candidates, as they always
 /// have in this pane.
 #[must_use]
-pub fn freshness(ecosystem: Ecosystem, published: &[String], version: &str) -> Evaluation {
+pub fn freshness(ecosystem: Ecosystem, published: &FetchedVersions, version: &str) -> Evaluation {
     evaluate_versions(
         ecosystem,
         "",

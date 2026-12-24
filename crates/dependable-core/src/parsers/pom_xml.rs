@@ -185,6 +185,8 @@ impl Parser for PomXmlParser {
                 .chain(plugin_notice(project))
                 .chain(unnameable_notice(&declared))
                 .collect(),
+            gaps: Vec::new(),
+            requires_python: None,
         })
     }
 }

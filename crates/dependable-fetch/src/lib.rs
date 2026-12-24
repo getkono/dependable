@@ -44,6 +44,7 @@ pub mod cache;
 pub mod check;
 pub mod discover;
 pub mod error;
+mod go_work;
 pub mod lock;
 pub mod osv;
 pub mod registries;

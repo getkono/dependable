@@ -27,7 +27,7 @@ async fn crates_io_fetch_parses_and_sorts() {
     let fetcher = CratesIoFetcher::with_registry(build_client().unwrap(), server.uri(), None);
     let fetched = fetcher.fetch_versions("serde").await.unwrap();
     assert_eq!(fetched.versions, vec!["1.2.0", "1.0.0"]);
-    assert_eq!(fetched.latest_tag.as_deref(), Some("1.2.0"));
+    assert_eq!(fetched.versions.first().map(String::as_str), Some("1.2.0"));
     // Feature names come from the newest version (1.2.0), merging features + features2.
     assert_eq!(fetched.features, vec!["default", "derive", "rc"]);
 }
@@ -203,7 +203,10 @@ async fn npm_fetch_parses_versions_and_latest_tag() {
     let fetcher = NpmFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("react").await.unwrap();
     assert_eq!(fetched.versions, vec!["18.2.0", "18.1.0", "18.0.0"]);
-    assert_eq!(fetched.latest_tag.as_deref(), Some("18.2.0"));
+    assert_eq!(
+        fetched.tags.get("latest").map(String::as_str),
+        Some("18.2.0")
+    );
 }
 
 #[tokio::test]
@@ -244,7 +247,10 @@ async fn npm_scoped_package_routes_to_private_registry_with_bearer() {
     // 2.0.0/1.0.0 come from the scoped registry; `9.9.9` would mean it wrongly hit
     // the default registry (proving both routing and bearer auth).
     assert_eq!(fetched.versions, vec!["2.0.0", "1.0.0"]);
-    assert_eq!(fetched.latest_tag.as_deref(), Some("2.0.0"));
+    assert_eq!(
+        fetched.tags.get("latest").map(String::as_str),
+        Some("2.0.0")
+    );
 }
 
 #[tokio::test]
@@ -261,7 +267,10 @@ async fn jsr_fetch_parses_versions_filtering_yanked() {
     let fetcher = JsrFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("@std/path").await.unwrap();
     assert_eq!(fetched.versions, vec!["1.0.0", "0.8.0"]); // 0.9.0 yanked
-    assert_eq!(fetched.latest_tag.as_deref(), Some("1.0.0"));
+    assert_eq!(
+        fetched.tags.get("latest").map(String::as_str),
+        Some("1.0.0")
+    );
 }
 
 #[tokio::test]
@@ -309,7 +318,10 @@ async fn pub_dev_fetch_parses_versions_and_latest() {
     let fetcher = PubDevFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("http").await.unwrap();
     assert_eq!(fetched.versions, vec!["1.1.0", "1.0.0", "0.13.5"]); // sorted newest-first
-    assert_eq!(fetched.latest_tag.as_deref(), Some("1.1.0"));
+    assert_eq!(
+        fetched.tags.get("latest").map(String::as_str),
+        Some("1.1.0")
+    );
 }
 
 #[tokio::test]
@@ -361,7 +373,7 @@ async fn nuget_fetch_lowercases_id_inlines_and_follows_pages() {
     let fetcher = NuGetFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("Newtonsoft.Json").await.unwrap();
     assert_eq!(fetched.versions, vec!["13.0.3", "13.0.1", "12.0.3"]); // sorted newest-first
-    assert_eq!(fetched.latest_tag.as_deref(), Some("13.0.3"));
+    assert_eq!(fetched.versions.first().map(String::as_str), Some("13.0.3"));
 }
 
 #[tokio::test]
@@ -393,7 +405,7 @@ async fn hex_fetch_parses_and_sorts_releases() {
     let fetcher = HexFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("phoenix").await.unwrap();
     assert_eq!(fetched.versions, vec!["1.7.10", "1.7.9", "1.6.0"]); // sorted newest-first
-    assert_eq!(fetched.latest_tag.as_deref(), Some("1.7.10"));
+    assert_eq!(fetched.versions.first().map(String::as_str), Some("1.7.10"));
 }
 
 #[tokio::test]
@@ -450,7 +462,10 @@ async fn maven_central_fetch_reads_metadata_and_sorts() {
             "32.0.0-android"
         ]
     );
-    assert_eq!(fetched.latest_tag.as_deref(), Some("33.0.0-jre"));
+    assert_eq!(
+        fetched.tags.get("latest").map(String::as_str),
+        Some("33.0.0-jre")
+    );
     // No metadata endpoint exists for Maven Central, so the default answers.
     assert!(
         fetcher

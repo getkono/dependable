@@ -25,12 +25,7 @@ impl Parser for DenoJsonParser {
                 items.push(item);
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::DenoJson,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::DenoJson, items))
     }
 }
 

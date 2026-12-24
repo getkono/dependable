@@ -48,18 +48,6 @@ pub enum FetchError {
         package: String,
     },
 
-    /// The registry listed the package, and every release it lists is yanked.
-    ///
-    /// A permanent answer about this one package, exactly as a 404 is: Cargo will not
-    /// resolve a yanked release for a new lockfile, and asking again returns the same
-    /// list. Unlike [`EmptyVersionList`](Self::EmptyVersionList) nothing about it
-    /// suggests the registry failed to answer.
-    #[error("every published version of `{package}` is yanked")]
-    AllYanked {
-        /// The package that was requested.
-        package: String,
-    },
-
     /// A successful registry response whose body could not be read as the expected
     /// document.
     #[error("failed to decode response for `{package}`: {detail}")]
@@ -99,7 +87,7 @@ impl FetchError {
     /// reached, so it neither marks the registry unreachable nor fails a gate.
     #[must_use]
     pub fn is_permanent_absence(&self) -> bool {
-        matches!(self, Self::NotFound(_) | Self::AllYanked { .. })
+        matches!(self, Self::NotFound(_))
     }
 
     /// Whether retrying might succeed.
@@ -122,7 +110,6 @@ impl FetchError {
             // reasoning as a decode failure. It is still not a 404, so the gate refuses
             // to certify through it.
             Self::NotFound(_)
-            | Self::AllYanked { .. }
             | Self::EmptyVersionList { .. }
             | Self::Decode { .. }
             | Self::Osv(_) => false,

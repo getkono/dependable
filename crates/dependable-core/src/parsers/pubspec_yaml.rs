@@ -67,12 +67,7 @@ impl Parser for PubspecYamlParser {
                 });
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::PubspecYaml,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::PubspecYaml, items))
     }
 }
 

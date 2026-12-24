@@ -41,7 +41,7 @@ pub use manifest::{
 pub use npmrc::{NpmrcConfig, parse_npmrc};
 pub use parsers::{
     AutoTargets, CargoPackageManifest, CargoTarget, CargoTargetKind, CargoTomlParser,
-    CfgDependencyTable, ComposerJsonParser, CsprojParser, DenoJsonParser, DependencySection,
+    CfgDependencyTable, ComposerJsonParser, CsprojParser, DenoJsonParser, DependencySection, GoMod,
     GoModParser, GradleCatalogParser, MixExsParser, PackageField, PackageJsonParser,
     PackageSwiftParser, Parser, PnpmWorkspaceParser, PomXmlParser, ProjectMeta, ProjectRole,
     PubspecYamlParser, PyprojectTomlParser, RequirementsTxtParser, WorkspaceDecl, parse,
@@ -50,6 +50,6 @@ pub use parsers::{
 };
 pub use result::{CheckResult, DependencyStatus, ErrorOrigin};
 pub use semver::{
-    Evaluation, UnstableFilter, check_version, check_version_for, exact_pin, is_prerelease,
-    to_semver_constraint, try_to_semver_constraint,
+    Evaluation, Offered, UnstableFilter, check_version, check_version_for, exact_pin,
+    is_prerelease, to_semver_constraint, try_to_semver_constraint,
 };

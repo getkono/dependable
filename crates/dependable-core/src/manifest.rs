@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::coverage::Gap;
 use crate::ecosystem::Ecosystem;
 use crate::item::Item;
 use crate::parsers::parse_workspace;
@@ -28,6 +29,26 @@ pub struct ParsedManifest {
     ///
     /// Empty for every parser that has nothing to declare, which is most of them.
     pub notices: Vec<String>,
+    /// What the parser could not turn into a package and a version. Their path is empty,
+    /// since a parser is given no path; whoever has it fills it in.
+    pub gaps: Vec<Gap>,
+    /// The Python versions the project supports, as it declares them.
+    pub requires_python: Option<String>,
+}
+
+impl ParsedManifest {
+    /// A manifest that declares `items` and nothing else.
+    #[must_use]
+    pub fn new(kind: ManifestKind, items: Vec<Item>) -> Self {
+        Self {
+            kind,
+            items,
+            alternate_registries: Vec::new(),
+            notices: Vec::new(),
+            gaps: Vec::new(),
+            requires_python: None,
+        }
+    }
 }
 
 /// A declared alternate registry (Rust only).

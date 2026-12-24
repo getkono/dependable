@@ -416,7 +416,12 @@ async fn agrees_with_osv(ecosystem: Ecosystem, names: &[&str]) {
         .unwrap();
     let osv = OsvClient::new(http);
     futures::future::join_all(names.iter().map(async |name| {
-        let versions = checker.fetch_versions(ecosystem, name).await.unwrap();
+        let fetched = checker.fetch_versions(ecosystem, name).await.unwrap();
+        let versions: Vec<&String> = fetched
+            .versions
+            .iter()
+            .chain(fetched.withdrawn.keys())
+            .collect();
         assert!(
             versions.len() > 20,
             "{name} has only {} versions",

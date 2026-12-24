@@ -207,15 +207,8 @@ fn strip_v(version: &str) -> String {
     version.strip_prefix('v').unwrap_or(version).to_string()
 }
 
-/// Sort raw versions newest-first.
-///
-/// The comparison is **total**: versions that compare equal are ordered by their
-/// own strings, so a list built in a nondeterministic order (a `HashMap`'s
-/// iteration, pages appended as their fetches complete) cannot come out of here in
-/// a nondeterministic one.
+/// Sort versions newest-first, those that cannot be read last. Equal versions are
+/// ordered by their text, so the order they arrived in never shows.
 fn sort_desc(versions: &mut [String]) {
-    versions.sort_by(|a, b| match (Version::parse(a), Version::parse(b)) {
-        (Ok(va), Ok(vb)) => vb.cmp(&va).then_with(|| b.cmp(a)),
-        _ => b.cmp(a),
-    });
+    versions.sort_by_cached_key(|v| std::cmp::Reverse((Version::parse(v).ok(), v.clone())));
 }

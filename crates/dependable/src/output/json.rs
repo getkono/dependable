@@ -115,6 +115,9 @@ struct ResultDto<'a> {
     /// included. `vulnerabilities` names the ones that make it vulnerable.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     advisories: Vec<AdvisoryDto<'a>>,
+    /// Why the version in use was withdrawn: yanked, retracted or deprecated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    withdrawn: Option<&'a str>,
     locked_at: Option<&'a str>,
     /// For a package no manifest declares: what pulls it in, outermost first.
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
@@ -180,6 +183,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 status: result.status.token(),
                 kind: result.item.kind.token(),
                 vulnerabilities: &result.current_vulnerabilities,
+                withdrawn: result.withdrawn.as_deref(),
                 advisories: result.advisories.iter().map(AdvisoryDto::from).collect(),
                 locked_at: result.item.locked_version.as_deref(),
                 via: &result.via,

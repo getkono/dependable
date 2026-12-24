@@ -36,12 +36,7 @@ impl Parser for PackageJsonParser {
                 items.push(build_item(key, kind, entry, &starts, &declared));
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::PackageJson,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::PackageJson, items))
     }
 }
 

@@ -1,18 +1,15 @@
 //! The PyPI fetcher (the JSON API at `pypi.org/pypi/<name>/json`).
 //!
-//! Versions are returned as raw PEP 440 strings (so pre-release detection sees the
-//! real markers); they are sorted newest-first by their semver interpretation. The
-//! evaluation layer converts them to semver for comparison.
+//! Versions are returned as the registry spells them, newest first in PEP 440's order.
 
 use std::collections::{BTreeMap, HashMap};
 
-use ::semver::Version;
-use dependable_core::semver::python::pep440_to_semver;
+use dependable_core::Ecosystem;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher};
+use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, newest_first};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://pypi.org/pypi";
@@ -34,6 +31,26 @@ struct Response {
 struct FileEntry {
     #[serde(default)]
     yanked: bool,
+    #[serde(default)]
+    yanked_reason: Option<String>,
+    #[serde(default)]
+    requires_python: Option<String>,
+}
+
+/// Why nothing should install this release: every file of it was yanked, or it has none.
+fn withdrawal(files: &[FileEntry]) -> Option<String> {
+    if files.is_empty() {
+        return Some("it has no files left to install".to_owned());
+    }
+    if files.iter().any(|file| !file.yanked) {
+        return None;
+    }
+    let reason = files
+        .iter()
+        .filter_map(|file| file.yanked_reason.as_deref())
+        .map(str::trim)
+        .find(|reason| !reason.is_empty());
+    Some(reason.map_or_else(|| "yanked".to_owned(), |why| format!("yanked: {why}")))
 }
 
 impl PyPiFetcher {
@@ -345,16 +362,24 @@ impl RegistryFetcher for PyPiFetcher {
                 detail: e.to_string(),
             })?;
 
-            // Keep a release if it has at least one non-yanked file (or no files at
-            // all — some sdist-only releases list none but are installable).
-            let mut versions: Vec<String> = body
+            let withdrawn = body
                 .releases
-                .into_iter()
-                .filter(|(_, files)| files.is_empty() || files.iter().any(|f| !f.yanked))
-                .map(|(v, _)| v)
+                .iter()
+                .filter_map(|(version, files)| Some((version.clone(), withdrawal(files)?)))
                 .collect();
-            sort_desc(&mut versions);
-            Ok(FetchedVersions::new(versions))
+            let requires_python = body
+                .releases
+                .iter()
+                .filter_map(|(version, files)| {
+                    let needs = files.iter().find_map(|f| f.requires_python.clone())?;
+                    Some((version.clone(), needs))
+                })
+                .collect();
+            let mut versions: Vec<String> = body.releases.into_keys().collect();
+            newest_first(Ecosystem::Python, &mut versions);
+            let mut fetched = FetchedVersions::new(versions).withdrawing(withdrawn);
+            fetched.requires_python = requires_python;
+            Ok(fetched)
         }
         .boxed()
     }
@@ -408,23 +433,6 @@ impl RegistryFetcher for PyPiFetcher {
     }
 }
 
-/// Sort raw PEP 440 versions newest-first by their semver interpretation.
-///
-/// The comparison is **total**: versions that compare equal are ordered by their
-/// own strings, so a list built in a nondeterministic order (a `HashMap`'s
-/// iteration, pages appended as their fetches complete) cannot come out of here in
-/// a nondeterministic one.
-fn sort_desc(versions: &mut [String]) {
-    versions.sort_by(|a, b| {
-        let va = pep440_to_semver(a).and_then(|s| Version::parse(&s).ok());
-        let vb = pep440_to_semver(b).and_then(|s| Version::parse(&s).ok());
-        match (va, vb) {
-            (Some(va), Some(vb)) => vb.cmp(&va).then_with(|| b.cmp(a)),
-            _ => b.cmp(a),
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,7 +450,7 @@ mod tests {
         let published = ["2.7.6.1", "2.7.6", "2.7.5"];
         let expected = {
             let mut first: Vec<String> = published.iter().map(|v| (*v).to_string()).collect();
-            sort_desc(&mut first);
+            newest_first(Ecosystem::Python, &mut first);
             first
         };
         // Every ordering of the same set, so nothing positional can survive.
@@ -451,7 +459,7 @@ mod tests {
         loop {
             let mut shuffled: Vec<String> =
                 order.iter().map(|i| published[*i].to_string()).collect();
-            sort_desc(&mut shuffled);
+            newest_first(Ecosystem::Python, &mut shuffled);
             assert_eq!(shuffled, expected, "arrived as {order:?}");
             seen += 1;
             // Next permutation, in place.

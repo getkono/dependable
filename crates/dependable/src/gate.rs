@@ -261,7 +261,8 @@ impl Verdict {
                 let clean = matches!(
                     result.status,
                     DependencyStatus::UpToDate | DependencyStatus::Local | DependencyStatus::Git
-                ) && result.advisories.is_empty();
+                ) && result.advisories.is_empty()
+                    && result.withdrawn.is_none();
                 match fail_on {
                     FailOn::None => false,
                     FailOn::Vulnerable => self.is_vulnerable(result),

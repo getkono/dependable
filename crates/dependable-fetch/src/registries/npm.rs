@@ -1,6 +1,6 @@
 //! The npm registry fetcher (`registry.npmjs.org` and compatible registries).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ::semver::Version;
 use futures::FutureExt;
@@ -40,9 +40,28 @@ pub struct NpmFetcher {
 #[derive(Deserialize)]
 struct Packument {
     #[serde(default)]
-    versions: HashMap<String, serde::de::IgnoredAny>,
+    versions: HashMap<String, PublishedVersion>,
     #[serde(default, rename = "dist-tags")]
-    dist_tags: DistTags,
+    dist_tags: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct PublishedVersion {
+    /// A message, or in old documents a boolean.
+    #[serde(default)]
+    deprecated: Option<serde_json::Value>,
+}
+
+impl PublishedVersion {
+    fn withdrawal(&self) -> Option<String> {
+        match self.deprecated.as_ref()? {
+            serde_json::Value::String(why) if !why.trim().is_empty() => {
+                Some(format!("deprecated: {}", why.trim()))
+            }
+            serde_json::Value::Bool(true) => Some("deprecated".to_owned()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -203,12 +222,15 @@ impl RegistryFetcher for NpmFetcher {
                 detail: e.to_string(),
             })?;
 
+            let withdrawn = packument
+                .versions
+                .iter()
+                .filter_map(|(version, entry)| Some((version.clone(), entry.withdrawal()?)))
+                .collect();
             let mut versions: Vec<String> = packument.versions.into_keys().collect();
             sort_desc(&mut versions);
-            let mut fetched = FetchedVersions::new(versions);
-            if let Some(latest) = packument.dist_tags.latest {
-                fetched = fetched.with_latest_tag(latest);
-            }
+            let mut fetched = FetchedVersions::new(versions).withdrawing(withdrawn);
+            fetched.tags = packument.dist_tags;
             Ok(fetched)
         }
         .boxed()
@@ -294,17 +316,10 @@ fn package_scope(name: &str) -> Option<&str> {
     name.split_once('/').map(|(scope, _)| scope)
 }
 
-/// Sort raw versions newest-first.
-///
-/// The comparison is **total**: versions that compare equal are ordered by their
-/// own strings, so a list built in a nondeterministic order (a `HashMap`'s
-/// iteration, pages appended as their fetches complete) cannot come out of here in
-/// a nondeterministic one.
+/// Sort versions newest-first, those that cannot be read last. Equal versions are
+/// ordered by their text, so the order they arrived in never shows.
 fn sort_desc(versions: &mut [String]) {
-    versions.sort_by(|a, b| match (Version::parse(a), Version::parse(b)) {
-        (Ok(va), Ok(vb)) => vb.cmp(&va).then_with(|| b.cmp(a)),
-        _ => b.cmp(a),
-    });
+    versions.sort_by_cached_key(|v| std::cmp::Reverse((Version::parse(v).ok(), v.clone())));
 }
 
 #[cfg(test)]

@@ -164,20 +164,14 @@ async fn fetch_page(
         .collect())
 }
 
-/// Sort raw NuGet versions newest-first by their semver interpretation.
-///
-/// The comparison is **total**: versions that compare equal are ordered by their
-/// own strings, so a list built in a nondeterministic order (a `HashMap`'s
-/// iteration, pages appended as their fetches complete) cannot come out of here in
-/// a nondeterministic one.
+/// Sort versions newest-first, those that cannot be read last. Equal versions are
+/// ordered by their text, so the order they arrived in never shows.
 fn sort_desc(versions: &mut [String]) {
-    versions.sort_by(|a, b| {
-        let va = nuget_to_semver(a).and_then(|s| Version::parse(&s).ok());
-        let vb = nuget_to_semver(b).and_then(|s| Version::parse(&s).ok());
-        match (va, vb) {
-            (Some(va), Some(vb)) => vb.cmp(&va).then_with(|| b.cmp(a)),
-            _ => b.cmp(a),
-        }
+    versions.sort_by_cached_key(|v| {
+        std::cmp::Reverse((
+            nuget_to_semver(v).and_then(|s| Version::parse(&s).ok()),
+            v.clone(),
+        ))
     });
 }
 

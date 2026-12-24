@@ -22,12 +22,7 @@ impl Parser for RequirementsTxtParser {
                 items.push(item);
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::RequirementsTxt,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::RequirementsTxt, items))
     }
 }
 

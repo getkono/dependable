@@ -61,12 +61,7 @@ impl Parser for PnpmWorkspaceParser {
                 });
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::PnpmWorkspaceYaml,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::PnpmWorkspaceYaml, items))
     }
 }
 

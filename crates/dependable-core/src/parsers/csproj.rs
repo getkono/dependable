@@ -64,12 +64,7 @@ impl Parser for CsprojParser {
             });
         }
 
-        Ok(ParsedManifest {
-            kind: ManifestKind::Csproj,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::Csproj, items))
     }
 }
 

@@ -40,7 +40,7 @@ pub use cargo_workspace::{
 pub use composer_json::ComposerJsonParser;
 pub use csproj::CsprojParser;
 pub use deno_json::DenoJsonParser;
-pub use go_mod::GoModParser;
+pub use go_mod::{GoMod, GoModParser};
 pub use gradle_catalog::GradleCatalogParser;
 pub use mix_exs::MixExsParser;
 pub use package_json::PackageJsonParser;

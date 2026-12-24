@@ -8,7 +8,7 @@
 //! `6.6.0.Final` was invisible, and a current version spelled `4.12` was read as no
 //! version at all and reported up to date.
 
-use dependable_fetch::{DependencyStatus, Ecosystem};
+use dependable_fetch::{DependencyStatus, Ecosystem, FetchedVersions};
 use dependable_tui::data::freshness;
 
 fn list(versions: &[&str]) -> Vec<String> {
@@ -20,7 +20,11 @@ fn list(versions: &[&str]) -> Vec<String> {
 #[test]
 fn a_jvm_list_with_no_strict_semver_reports_the_real_newest_release() {
     let published = list(&["6.6.0.Final", "6.5.2.Final", "6.4.4.Final"]);
-    let evaluation = freshness(Ecosystem::Jvm, &published, "6.4.4.Final");
+    let evaluation = freshness(
+        Ecosystem::Jvm,
+        &FetchedVersions::new(published.clone()),
+        "6.4.4.Final",
+    );
     assert_eq!(evaluation.status, DependencyStatus::UpdateAvailable);
     assert_eq!(
         evaluation.latest_available.as_deref(),
@@ -34,7 +38,11 @@ fn a_jvm_list_with_no_strict_semver_reports_the_real_newest_release() {
 #[test]
 fn a_nuget_revision_is_reported_as_the_newest_release() {
     let published = list(&["8.0.32.1", "8.0.32", "8.0.31"]);
-    let evaluation = freshness(Ecosystem::CSharp, &published, "8.0.31");
+    let evaluation = freshness(
+        Ecosystem::CSharp,
+        &FetchedVersions::new(published.clone()),
+        "8.0.31",
+    );
     assert_eq!(evaluation.status, DependencyStatus::PatchAvailable);
     assert_eq!(evaluation.latest_available.as_deref(), Some("8.0.32.1"));
 }
@@ -44,7 +52,11 @@ fn a_nuget_revision_is_reported_as_the_newest_release() {
 #[test]
 fn a_pep440_list_reports_the_real_newest_release() {
     let published = list(&["2.1", "2.1rc1", "2.0"]);
-    let evaluation = freshness(Ecosystem::Python, &published, "2.0");
+    let evaluation = freshness(
+        Ecosystem::Python,
+        &FetchedVersions::new(published.clone()),
+        "2.0",
+    );
     assert_eq!(evaluation.status, DependencyStatus::UpdateAvailable);
     assert_eq!(evaluation.latest_available.as_deref(), Some("2.1"));
 }
@@ -56,7 +68,11 @@ fn a_pep440_list_reports_the_real_newest_release() {
 fn a_current_version_in_the_ecosystems_own_dialect_is_compared_not_dropped() {
     let published = list(&["4.13.2", "4.13.1", "4.13", "4.12", "4.11"]);
 
-    let behind = freshness(Ecosystem::Jvm, &published, "4.12");
+    let behind = freshness(
+        Ecosystem::Jvm,
+        &FetchedVersions::new(published.clone()),
+        "4.12",
+    );
     assert_eq!(
         behind.status,
         DependencyStatus::UpdateAvailable,
@@ -64,7 +80,11 @@ fn a_current_version_in_the_ecosystems_own_dialect_is_compared_not_dropped() {
     );
     assert_eq!(behind.latest_available.as_deref(), Some("4.13.2"));
 
-    let current = freshness(Ecosystem::Jvm, &published, "4.13.2");
+    let current = freshness(
+        Ecosystem::Jvm,
+        &FetchedVersions::new(published.clone()),
+        "4.13.2",
+    );
     assert_eq!(current.status, DependencyStatus::UpToDate);
 }
 
@@ -74,7 +94,11 @@ fn a_current_version_in_the_ecosystems_own_dialect_is_compared_not_dropped() {
 fn a_pep440_current_version_is_compared_as_pypi_reads_it() {
     let published = list(&["2.1", "2.1rc1", "2.0"]);
 
-    let rc = freshness(Ecosystem::Python, &published, "2.1rc1");
+    let rc = freshness(
+        Ecosystem::Python,
+        &FetchedVersions::new(published.clone()),
+        "2.1rc1",
+    );
     assert_eq!(
         rc.status,
         DependencyStatus::PatchAvailable,
@@ -82,7 +106,11 @@ fn a_pep440_current_version_is_compared_as_pypi_reads_it() {
     );
     assert_eq!(rc.latest_available.as_deref(), Some("2.1"));
 
-    let newest = freshness(Ecosystem::Python, &published, "2.1");
+    let newest = freshness(
+        Ecosystem::Python,
+        &FetchedVersions::new(published.clone()),
+        "2.1",
+    );
     assert_eq!(newest.status, DependencyStatus::UpToDate);
 }
 
@@ -92,7 +120,11 @@ fn a_pep440_current_version_is_compared_as_pypi_reads_it() {
 #[test]
 fn a_pep440_newest_pre_release_in_use_is_up_to_date() {
     let published = list(&["3.0b1", "2.9"]);
-    let evaluation = freshness(Ecosystem::Python, &published, "3.0b1");
+    let evaluation = freshness(
+        Ecosystem::Python,
+        &FetchedVersions::new(published.clone()),
+        "3.0b1",
+    );
     assert_eq!(evaluation.status, DependencyStatus::UpToDate);
     assert_eq!(evaluation.latest_available.as_deref(), Some("3.0b1"));
 }
@@ -101,7 +133,11 @@ fn a_pep440_newest_pre_release_in_use_is_up_to_date() {
 #[test]
 fn a_semver_ecosystem_is_compared_as_before() {
     let published = list(&["1.0.200", "1.0.100"]);
-    let evaluation = freshness(Ecosystem::Rust, &published, "1.0.100");
+    let evaluation = freshness(
+        Ecosystem::Rust,
+        &FetchedVersions::new(published.clone()),
+        "1.0.100",
+    );
     assert_eq!(evaluation.status, DependencyStatus::PatchAvailable);
     assert_eq!(evaluation.latest_available.as_deref(), Some("1.0.200"));
 }

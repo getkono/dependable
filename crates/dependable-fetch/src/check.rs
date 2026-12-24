@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use dependable_core::parsers::go_mod::STDLIB;
+use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
@@ -29,9 +31,11 @@ use crate::cache::{
 };
 use crate::discover::label;
 use crate::error::FetchError;
+use crate::go_work::GoWork;
 use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
 use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
-use crate::registries::{CratesIoFetcher, PackageMetadata, RegistryFetcher};
+use crate::registries::go_proxy::NEXT_MAJOR;
+use crate::registries::{CratesIoFetcher, FetchedVersions, PackageMetadata, RegistryFetcher};
 
 /// Default OSV `querybatch` endpoint.
 const DEFAULT_OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
@@ -416,6 +420,8 @@ struct Origin {
     /// A lockfile is there and could not be used. That one gap covers every package
     /// whose version it would have settled.
     lock_unusable: bool,
+    /// The `go.work` that builds this module.
+    go_work: Option<GoWork>,
 }
 
 /// A manifest's lockfile, with the dependency list it holds where it is the only record
@@ -447,10 +453,16 @@ struct Standing {
     unpublished: HashMap<usize, String>,
     /// The lockfile exists and has nothing for this dependency.
     not_locked: HashSet<usize>,
+    /// The registry answered and does not have the version in use.
+    missing: HashSet<usize>,
     /// The lockfile's own path, for messages.
     lockfile: String,
     /// See [`Origin::lock_unusable`].
     lock_unusable: bool,
+}
+
+fn not_published(version: &str) -> String {
+    format!("the registry has no version {version}")
 }
 
 /// Record every result as verified or as a gap.
@@ -522,6 +534,9 @@ fn account_for(
                     item.version_constraint
                 ),
             ),
+            Some(version) if standing.missing.contains(&i) => {
+                gap(GapKind::NotInRegistry, not_published(version));
+            }
             Some(_) if problems.contains_key(&i) => {
                 let (kind, why) = &problems[&i];
                 gap(*kind, why.clone());
@@ -567,7 +582,7 @@ impl WorkspaceContext {
 /// The error is still typed here, and only stringified once
 /// [`Checker::fetch_all`] has read whether it was the registry answering "no such
 /// package" or the registry not answering at all.
-type FetchOutcome = (String, String, Result<Vec<String>, FetchError>);
+type FetchOutcome = (String, String, Result<Arc<FetchedVersions>, FetchError>);
 
 /// One fetch that produced no versions, with the provenance a gate turns on kept
 /// beside the message.
@@ -609,7 +624,7 @@ impl From<&FetchError> for FetchFailure {
 /// importing both `jsr:foo` and `npm:foo`, issues two tasks — and a name-keyed map
 /// collapsed them into one slot, so whichever request finished last silently answered
 /// for both.
-type FetchedMap = HashMap<(String, String), Result<Vec<String>, FetchFailure>>;
+type FetchedMap = HashMap<(String, String), Result<Arc<FetchedVersions>, FetchFailure>>;
 
 impl Checker {
     /// Start configuring a checker.
@@ -693,7 +708,7 @@ impl Checker {
         .await
     }
 
-    /// Fetch the available versions for one package, newest-first.
+    /// Fetch what the registry lists for one package.
     ///
     /// Shares the checker's version cache with `check_*`, so a package already
     /// seen in a check costs nothing here.
@@ -705,7 +720,7 @@ impl Checker {
         &self,
         ecosystem: Ecosystem,
         name: &str,
-    ) -> Result<Vec<String>, CheckError> {
+    ) -> Result<Arc<FetchedVersions>, CheckError> {
         let key = (ecosystem.osv_name().to_owned(), name.to_owned());
         if let Some(hit) = self.versions_cache.get(&key).await {
             return Ok(hit);
@@ -714,7 +729,7 @@ impl Checker {
             .registries
             .get(&ecosystem)
             .ok_or(CheckError::UnsupportedEcosystem(ecosystem))?;
-        let versions = fetcher.fetch_versions(name).await?.versions;
+        let versions = Arc::new(fetcher.fetch_versions(name).await?);
         self.versions_cache.insert(key, versions.clone()).await;
         Ok(versions)
     }
@@ -896,10 +911,19 @@ impl Checker {
             );
             lock_unusable |= lockfile.is_none();
         }
+        let go_work = if kind == ManifestKind::GoMod {
+            GoWork::above(path).unwrap_or_else(|gap| {
+                coverage.record(gap.in_ecosystem(kind.ecosystem()));
+                None
+            })
+        } else {
+            None
+        };
         let origin = Origin {
             manifest: label(path),
             coverage,
             lock_unusable,
+            go_work,
         };
         // A member's `dep.workspace = true` states no version of its own; the constraint
         // is in the root above it. Only a path can find that root, which is why this
@@ -1016,6 +1040,9 @@ impl Checker {
     /// checker is configured to fetch it from.
     fn routed_privately(&self, ecosystem: Ecosystem, name: &str) -> Option<String> {
         let fetcher = self.registries.get(&ecosystem)?;
+        if let Some(why) = fetcher.withheld(name) {
+            return Some(why);
+        }
         let own = fetcher.registry_root_for(name)?;
         let default = fetcher.registry_root()?;
         let public = ecosystem.default_registry();
@@ -1133,6 +1160,7 @@ impl Checker {
                 return Ok(check);
             }
         };
+        let missing = self.find_withdrawn(ecosystem, &mut check, &place).await;
         let chains = lock.chains();
         for (row, (result, &i)) in check.results.iter_mut().zip(&at).enumerate() {
             let name = &result.item.name;
@@ -1143,9 +1171,18 @@ impl Checker {
                         .in_ecosystem(ecosystem)
                         .for_package(name, Some(version.to_owned())),
                 ),
+                None if missing.contains(&row) => check.coverage.record(
+                    Gap::new(
+                        GapKind::NotInRegistry,
+                        place.as_str(),
+                        not_published(version),
+                    )
+                    .in_ecosystem(ecosystem)
+                    .for_package(name, Some(version.to_owned())),
+                ),
                 None => check.coverage.verify(ecosystem, name, version),
             }
-            if result.advisories.is_empty() {
+            if !worth_a_row(result) {
                 continue;
             }
             result.via = chains.to(&lock, i);
@@ -1153,8 +1190,72 @@ impl Checker {
                 result.status = DependencyStatus::Notice;
             }
         }
-        check.results.retain(|result| !result.advisories.is_empty());
+        check.results.retain(worth_a_row);
         Ok(check)
+    }
+
+    /// Mark each locked package whose version was withdrawn, and return the rows whose
+    /// version the registry does not have at all.
+    async fn find_withdrawn(
+        &self,
+        ecosystem: Ecosystem,
+        check: &mut ManifestCheck,
+        place: &str,
+    ) -> HashSet<usize> {
+        let mut missing = HashSet::new();
+        let Some(fetcher) = self
+            .registries
+            .get(&ecosystem)
+            .filter(|_| has_native_rules(ecosystem))
+        else {
+            return missing;
+        };
+        let mut seen = HashSet::new();
+        let tasks: Vec<FetchTask> = check
+            .results
+            .iter()
+            .filter(|result| seen.insert(result.item.name.clone()))
+            .map(|result| {
+                let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
+                FetchTask {
+                    name: result.item.name.clone(),
+                    fetcher,
+                    cache_key,
+                }
+            })
+            .collect();
+        let (fetched, unreachable) = self.fetch_all(tasks, ecosystem).await;
+        for registry in &unreachable {
+            check.coverage.record(
+                Gap::new(
+                    GapKind::RegistryUnavailable,
+                    place,
+                    format!("the {} registry did not answer", registry.label()),
+                )
+                .in_ecosystem(ecosystem),
+            );
+        }
+        check.registry_unreachable = !unreachable.is_empty();
+        check.unreachable_registries = unreachable;
+        for (row, result) in check.results.iter_mut().enumerate() {
+            let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
+            let name = &result.item.name;
+            let version = result.item.locked_version.as_deref().unwrap_or_default();
+            match fetched.get(&(cache_key, name.clone())) {
+                Some(Ok(listed)) => {
+                    if is_missing(&fetcher, listed, ecosystem, name, version).await {
+                        missing.insert(row);
+                    }
+                    result.withdrawn = listed.withdrawal(ecosystem, version).map(str::to_owned);
+                }
+                Some(Err(failure)) if failure.origin == ErrorOrigin::NotFound => {
+                    missing.insert(row);
+                }
+                // The registry did not answer, which is recorded above.
+                _ => {}
+            }
+        }
+        missing
     }
 
     async fn check_inner(
@@ -1169,6 +1270,7 @@ impl Checker {
             manifest: manifest_label,
             mut coverage,
             lock_unusable,
+            go_work,
         } = origin;
         let ecosystem = kind.ecosystem();
         // An ecosystem that publishes **no registry at all** is not an unsupported
@@ -1189,6 +1291,9 @@ impl Checker {
         };
 
         let mut parsed = parse(kind, manifest)?;
+        if let Some(go_work) = &go_work {
+            go_work.apply(&mut parsed.items);
+        }
 
         // Fill in what the workspace root declares, before anything asks which items are
         // checkable — an unresolved `dep.workspace = true` states no version, so it would
@@ -1197,6 +1302,10 @@ impl Checker {
         // nothing in this file.
         let mut warnings = Vec::new();
         warnings.extend(std::mem::take(&mut parsed.notices));
+        for mut gap in std::mem::take(&mut parsed.gaps) {
+            gap.path.clone_from(&manifest_label);
+            coverage.record(gap.in_ecosystem(ecosystem));
+        }
         match &workspace {
             WorkspaceContext::Found(root, declarations) => {
                 // The resolved names are the caller's business; the annotated items are ours.
@@ -1298,7 +1407,11 @@ impl Checker {
                 // by (cache_key, name).
                 let mut seen: HashSet<(String, String)> = HashSet::new();
                 let mut tasks: Vec<FetchTask> = Vec::new();
-                for item in parsed.items.iter().filter(|i| i.is_checkable()) {
+                for item in parsed
+                    .items
+                    .iter()
+                    .filter(|i| i.is_checkable() && !self.is_unasked(i, fetcher))
+                {
                     let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
                     if seen.insert((cache_key.clone(), item.name.clone())) {
                         tasks.push(FetchTask {
@@ -1310,10 +1423,25 @@ impl Checker {
                 }
 
                 let (fetched, unreachable_registries) = self.fetch_all(tasks, ecosystem).await;
+                for (i, item) in parsed.items.iter().enumerate() {
+                    if !item.is_checkable() || self.is_unasked(item, fetcher) {
+                        continue;
+                    }
+                    let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
+                    if let Some(version) = exact_version(item, ecosystem)
+                        && let Some(Ok(listed)) = fetched.get(&(cache_key, item.name.clone()))
+                        && is_missing(&task_fetcher, listed, ecosystem, &item.name, &version).await
+                    {
+                        standing.missing.insert(i);
+                    }
+                }
                 let results = parsed
                     .items
                     .iter()
                     .map(|item| {
+                        if item.is_checkable() && self.is_unasked(item, fetcher) {
+                            return CheckResult::new(item.clone(), DependencyStatus::Undetermined);
+                        }
                         let (_, cache_key) = self.route_item(item, fetcher, ecosystem);
                         evaluate_item(item, &fetched, &cache_key, ecosystem, self.unstable)
                     })
@@ -1444,6 +1572,16 @@ impl Checker {
         (default.clone(), key)
     }
 
+    /// Whether no registry here may be asked about `item`: it names a registry this run
+    /// has no address for, or its name is private. Asking the default registry instead
+    /// would answer for some other package, and publish the name.
+    fn is_unasked(&self, item: &Item, default: &Arc<dyn RegistryFetcher>) -> bool {
+        item.registry
+            .as_ref()
+            .is_some_and(|alias| !self.rust_registries.contains_key(alias))
+            || (item.source != PackageSource::Jsr && default.withheld(&item.name).is_some())
+    }
+
     /// Whether this checker reads and writes the on-disk registry cache.
     ///
     /// Exposed so a caller — and this crate's own tests — can assert that a checker it
@@ -1516,6 +1654,7 @@ impl Checker {
             } else if let Some(disk) = &self.disk_cache
                 && let Some(versions) = disk.get(&task.cache_key, &task.name).await
             {
+                let versions = Arc::new(versions);
                 // Disk hit: warm the in-process cache so sibling manifests in this
                 // run hit moka instead of re-reading the file.
                 self.versions_cache
@@ -1536,7 +1675,7 @@ impl Checker {
                     let result =
                         crate::retry::with_retry(|| task.fetcher.fetch_versions(&task.name))
                             .await
-                            .map(|fetched| fetched.versions);
+                            .map(Arc::new);
                     let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(p) = &progress {
                         p(ProgressEvent::Advanced {
@@ -1768,6 +1907,30 @@ fn currency_is_unknowable(
     ))
 }
 
+/// Whether a lockfile's package has anything to say about it.
+fn worth_a_row(result: &CheckResult) -> bool {
+    !result.advisories.is_empty() || result.withdrawn.is_some()
+}
+
+/// Whether the registry that listed `listed` for `name` does not have `version`.
+///
+/// Asked only where versions are compared by their own ecosystem's rules: elsewhere a
+/// different spelling would be taken for a missing release.
+async fn is_missing(
+    fetcher: &Arc<dyn RegistryFetcher>,
+    listed: &FetchedVersions,
+    ecosystem: Ecosystem,
+    name: &str,
+    version: &str,
+) -> bool {
+    has_native_rules(ecosystem)
+        && !listed.lists(ecosystem, version)
+        // An error here is not an answer, and the list already came back without it.
+        && !crate::retry::with_retry(|| fetcher.has_unlisted(name, version))
+            .await
+            .unwrap_or(false)
+}
+
 /// The verdict for an item nothing was ever going to fetch.
 fn unfetchable(item: &Item) -> CheckResult {
     let status = match item.source {
@@ -1852,16 +2015,37 @@ fn evaluate_item(
         return unfetchable(item);
     }
     match fetched.get(&(cache_key.to_owned(), item.name.clone())) {
-        Some(Ok(versions)) => CheckResult::from_evaluation(
-            item.clone(),
-            evaluate_versions(
-                ecosystem,
-                &item.version_constraint,
-                versions,
-                item.locked_version.as_deref(),
-                unstable,
-            ),
-        ),
+        Some(Ok(versions)) if versions.versions.is_empty() && item.name == STDLIB => {
+            CheckResult::new(item.clone(), DependencyStatus::Undetermined)
+        }
+        Some(Ok(versions)) => {
+            let mut result = CheckResult::from_evaluation(
+                item.clone(),
+                evaluate_versions(
+                    ecosystem,
+                    &item.version_constraint,
+                    versions,
+                    item.locked_version.as_deref(),
+                    unstable,
+                ),
+            );
+            result.withdrawn = exact_version(item, ecosystem)
+                .and_then(|version| versions.withdrawal(ecosystem, &version))
+                .map(str::to_owned);
+            // Go publishes a new major under a new path, which its own list never shows.
+            if item.kind.is_direct()
+                && let Some((_, newer)) = versions
+                    .tags
+                    .get(NEXT_MAJOR)
+                    .and_then(|next| next.split_once(' '))
+            {
+                result.latest_available = Some(newer.to_owned());
+                if result.status == DependencyStatus::UpToDate {
+                    result.status = DependencyStatus::UpdateAvailable;
+                }
+            }
+            result
+        }
         Some(Err(failure)) => {
             CheckResult::errored(item.clone(), failure.message.clone(), failure.origin)
         }
@@ -1871,41 +2055,31 @@ fn evaluate_item(
     }
 }
 
-/// Evaluate a registry's published `versions` against a declared `constraint` and
-/// the version in use, in the ecosystem's own version dialect.
+/// Evaluate what a registry lists against a declared `constraint` and the version in use,
+/// in the ecosystem's own version dialect. Every frontend compares through this.
 ///
-/// This is the one place the whole comparison happens, for every frontend: the
-/// [`Checker`] calls it for each manifest entry, and a caller holding only a
-/// version list from [`Checker::fetch_versions`] (the TUI's package pane) calls it
-/// directly. Python (PEP 440), C# (NuGet) and the JVM (Maven) publish versions that
-/// semver cannot parse, and [`check_version`](dependable_core::check_version) drops
-/// any string it cannot parse without saying so. Handing it untranslated strings
-/// hides a two-segment or `.Final` newest release, and reads a current version such
-/// as `4.12` as *no* current version — which it then reports as up to date.
+/// `constraint` is in the manifest's own dialect; `""` (no constraint declared) asks only
+/// whether `locked` is behind the newest release. `locked` is the version in use, in the
+/// registry's dialect.
 ///
-/// So the sequence is fixed here rather than repeated by each caller:
-///
-/// 1. `unstable` and the JVM flavour filter run over the **native** strings, where
-///    the pre-release and flavour markers are still readable.
-/// 2. The survivors, `locked`, and `constraint` are translated to semver with the
-///    same per-ecosystem translation, so both sides of the comparison agree.
-/// 3. The reported `latest_compatible` / `latest_available` / `latest_in_major` are mapped back to the
-///    spelling the registry actually publishes (see `in_native_versions`).
-///
-/// `constraint` is in the manifest's own dialect; `""` (no constraint declared)
-/// asks only whether `locked` is behind the newest release. Not `"*"`: that is a
-/// spelling some dialects do not have — Maven's is untranslatable and evaluates as
-/// [`DependencyStatus::Undetermined`]. `locked` is the version in use — a lockfile's
-/// resolved version, or a graph node's — in the registry's dialect. A `locked`
-/// string the translation cannot read is passed through as written.
+/// Rust, npm, Python and Go are compared under their own rules. The other ecosystems are
+/// translated to semver and back, which is approximate at the edges of each dialect.
 #[must_use]
 pub fn evaluate_versions(
     ecosystem: Ecosystem,
     constraint: &str,
-    versions: &[String],
+    fetched: &FetchedVersions,
     locked: Option<&str>,
     unstable: UnstableFilter,
 ) -> Evaluation {
+    let versions = fetched.versions.as_slice();
+    if has_native_rules(ecosystem) {
+        let offered = Offered {
+            versions,
+            tags: Some(&fetched.tags),
+        };
+        return evaluate(ecosystem, constraint, offered, locked, unstable);
+    }
     // The current version drives `IncludeIfCurrent` and the flavour filter: the
     // locked version if known, else the declared constraint (its pre-release
     // markers, if any, are detected by substring).
@@ -1934,7 +2108,6 @@ pub fn evaluate_versions(
 /// own translation.
 fn to_semver(version: &str, ecosystem: Ecosystem) -> Option<String> {
     match ecosystem {
-        Ecosystem::Python => dependable_core::semver::python::pep440_to_semver(version),
         Ecosystem::CSharp => dependable_core::semver::nuget::nuget_to_semver(version),
         Ecosystem::Jvm => dependable_core::semver::maven::maven_to_semver(version),
         _ => Some(version.to_owned()),
@@ -2000,18 +2173,14 @@ fn in_native_versions(
 /// **comparing** them rather than by taking the one the list happens to end with.
 /// The list position carries no information to take:
 ///
-/// - PyPI's `releases` object is a `HashMap`, whose iteration order is randomized
-///   per process, and the sort that follows compares translations and is stable —
-///   so a tie group such as `psycopg2-binary`'s `2.7.6`/`2.7.6.1` keeps whatever
-///   arbitrary order it was built in.
 /// - NuGet appends remote registration pages in the order their fetches complete.
 ///   `AWSSDK.Core` has 24 remote pages and its `4.0.7` group straddles a boundary,
 ///   so a positional answer reports `4.0.7.1` as the newest whenever the later page
 ///   lands first — the stale-revision defect this whole pairing exists to fix.
 ///
 /// The natives in one group differ by exactly what the translation discarded, so
-/// that is what decides: [`discarded_precision`] ranks a NuGet revision segment and
-/// a PEP 440 epoch or fourth segment, and the native string breaks what remains, so
+/// that is what decides: [`discarded_precision`] ranks a NuGet revision segment, and
+/// the native string breaks what remains, so
 /// the comparison is **total** and one answer comes out of any input order.
 fn native_for(
     semver: &str,
@@ -2042,7 +2211,6 @@ fn native_for(
 /// natives are their own translations and no two of them can collide.
 fn discarded_precision(native: &str, ecosystem: Ecosystem) -> Vec<u64> {
     match ecosystem {
-        Ecosystem::Python => dependable_core::semver::python::discarded_precision(native),
         Ecosystem::CSharp => dependable_core::semver::nuget::discarded_precision(native),
         _ => Vec::new(),
     }
@@ -3244,7 +3412,9 @@ mod tests {
         let mut fetched: FetchedMap = HashMap::new();
         fetched.insert(
             (CACHE_KEY.to_string(), item.name.clone()),
-            Ok(versions.iter().map(|v| (*v).to_string()).collect()),
+            Ok(Arc::new(FetchedVersions::new(
+                versions.iter().map(|v| (*v).to_string()).collect(),
+            ))),
         );
         evaluate_item(item, &fetched, CACHE_KEY, ecosystem, unstable)
     }

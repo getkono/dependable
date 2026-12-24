@@ -94,6 +94,8 @@ impl Parser for CargoTomlParser {
             items,
             alternate_registries,
             notices: Vec::new(),
+            gaps: Vec::new(),
+            requires_python: None,
         })
     }
 }

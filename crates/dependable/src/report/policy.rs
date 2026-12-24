@@ -882,7 +882,7 @@ fn current_version(result: &CheckResult) -> Option<String> {
 /// Parse a version string in `ecosystem`'s own spelling into a semver version.
 fn parse_version(raw: &str, ecosystem: Ecosystem) -> Option<semver::Version> {
     let normalized = match ecosystem {
-        Ecosystem::Python => python::pep440_to_semver(raw)?,
+        Ecosystem::Python => return python::numbers(raw),
         Ecosystem::CSharp => nuget::nuget_to_semver(raw)?,
         Ecosystem::Jvm => maven::maven_to_semver(raw)?,
         _ => normalize_version(raw),

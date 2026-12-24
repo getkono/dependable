@@ -51,12 +51,7 @@ impl Parser for ComposerJsonParser {
                 });
             }
         }
-        Ok(ParsedManifest {
-            kind: ManifestKind::ComposerJson,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::ComposerJson, items))
     }
 }
 

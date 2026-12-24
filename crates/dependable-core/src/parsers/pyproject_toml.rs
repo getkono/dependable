@@ -119,12 +119,7 @@ impl Parser for PyprojectTomlParser {
             }
         }
 
-        Ok(ParsedManifest {
-            kind: ManifestKind::PyprojectToml,
-            items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        Ok(ParsedManifest::new(ManifestKind::PyprojectToml, items))
     }
 }
 

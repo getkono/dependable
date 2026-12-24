@@ -61,9 +61,10 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// is rejected before translation: `maven::interval_range` keeps the last interval
 /// of a union, so the translated form would look like a pin.
 ///
-/// It is also `None` for a pin whose spelling the comparison engine cannot parse
+/// Python versions are read as PEP 440 has them, so `==0.20` is a pin. Elsewhere it is
+/// also `None` for a pin whose spelling the comparison engine cannot parse
 /// **as written** — a four-segment NuGet `1.2.3.4`, a Maven `6.4.4.Final`, and
-/// equally a two-segment Maven `4.12`, a NuGet `[1.0]`, or a PEP 440 `==0.20`.
+/// equally a two-segment Maven `4.12` or a NuGet `[1.0]`.
 /// Such a version is exact beyond doubt, but every consumer of it compares with
 /// `semver::Version` on the declared string, and one that fails to parse is
 /// silently treated as *no* version at all: the comparison falls back to the
@@ -79,7 +80,7 @@ const NOT_IN_A_VERSION: &[char] = &[
 ///
 /// Note that "exact" is the translator's reading, not the string's shape. A bare
 /// `1.2.3` translates to an exact version for Maven, Hex, NuGet, Dart, and npm, and
-/// a caret range for Cargo and Python — this reports a pin only where that
+/// a caret range for Cargo — this reports a pin only where that
 /// ecosystem's translator already says so.
 ///
 /// Pure: consults no registry, filesystem, or network.
@@ -99,7 +100,13 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// ```
 #[must_use]
 pub fn exact_pin(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
-    let literal = pin_literal(constraint)?;
+    if ecosystem == Ecosystem::Python {
+        return crate::semver::python::pinned(constraint);
+    }
+    let mut literal = pin_literal(constraint)?;
+    if ecosystem == Ecosystem::Npm {
+        literal = literal.strip_prefix('v').unwrap_or(literal);
+    }
 
     // The ecosystem's own translation decides. One comparator, `=`, at full
     // precision: anything else names a set, however exact it looks.
@@ -213,17 +220,15 @@ mod tests {
             ("1.2.3", Ecosystem::Npm, Some("1.2.3")),
             ("2.0.0-beta.1", Ecosystem::Npm, Some("2.0.0-beta.1")),
             ("=1.3.0", Ecosystem::Npm, Some("1.3.0")),
-            // Exact to npm, but `v1.2.3` is not a `semver::Version` as written.
-            ("v1.2.3", Ecosystem::Npm, None),
+            ("v1.2.3", Ecosystem::Npm, Some("1.2.3")),
             // A partial version is an X-range to npm, not a pin.
             ("1.2", Ecosystem::Npm, None),
             ("~1.2.3", Ecosystem::Npm, None),
             // -- Python -----------------------------------------------------
             ("==2.28.1", Ecosystem::Python, Some("2.28.1")),
-            // Exact under PEP 440, but `0.20` is not a `semver::Version`.
-            ("==0.20", Ecosystem::Python, None),
-            // A local version identifier is part of the distribution's version and
-            // parses, so it survives even though the translation drops it.
+            ("==0.20", Ecosystem::Python, Some("0.20")),
+            // Poetry's bare version.
+            ("1.2", Ecosystem::Python, Some("1.2")),
             ("==1.2.3+local", Ecosystem::Python, Some("1.2.3+local")),
             (">=2.0", Ecosystem::Python, None),
             ("==1.0.*", Ecosystem::Python, None),
@@ -279,12 +284,6 @@ mod tests {
             // Maven reads a release alias as contributing nothing, so this
             // translates to a bare `=1.0.0` the repository does not publish.
             ("1.0.0-RELEASE", Ecosystem::Jvm),
-            // PEP 440 local segments are dropped by the translation but are part of
-            // the version the index serves.
-            ("==1.2.3+local", Ecosystem::Python),
-            // The translation re-spells a pre-release into semver's dotted form;
-            // `1.2.3-rc.1` is not what the index has.
-            ("==1.2.3-rc1", Ecosystem::Python),
             // pub's build metadata is part of the published version, and the
             // translation drops it because a comparator cannot carry it.
             ("1.2.3+4", Ecosystem::Dart),
@@ -338,7 +337,6 @@ mod tests {
             Ecosystem::Rust,
             Ecosystem::Go,
             Ecosystem::Npm,
-            Ecosystem::Python,
             Ecosystem::Php,
             Ecosystem::Dart,
             Ecosystem::CSharp,

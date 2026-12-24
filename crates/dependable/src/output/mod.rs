@@ -77,7 +77,7 @@ pub struct Summary {
     /// an unresolved inheritance, an untranslatable constraint, or a reference to
     /// something never declared.
     pub undetermined: usize,
-    /// Results carrying an advisory that is not a vulnerability, such as "unmaintained".
+    /// Results with something to know besides vulnerabilities: see [`notices`].
     /// They are counted under their own status too.
     pub notices: usize,
     /// How many of the [`manifests`](Self::manifests) had their dependency list go
@@ -128,7 +128,8 @@ impl Summary {
     }
 }
 
-/// What an advisory says that is not a vulnerability: `unmaintained (RUSTSEC-…)`.
+/// What there is to know about the version in use besides vulnerabilities:
+/// `unmaintained (RUSTSEC-…)`, `yanked`, `deprecated: use x instead`.
 #[must_use]
 pub fn notices(result: &CheckResult) -> Vec<String> {
     result
@@ -142,6 +143,7 @@ pub fn notices(result: &CheckResult) -> Vec<String> {
                 printable(&advisory.id)
             )
         })
+        .chain(result.withdrawn.iter().map(|why| printable(why)))
         .collect()
 }
 

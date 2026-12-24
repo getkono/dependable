@@ -147,25 +147,19 @@ fn parse_metadata(body: &str, package: &str) -> Result<FetchedVersions, FetchErr
         .map(str::trim)
         .filter(|v| !v.is_empty());
     Ok(match release {
-        Some(tag) => fetched.with_latest_tag(tag),
+        Some(tag) => fetched.with_tag("latest", tag),
         None => fetched,
     })
 }
 
-/// Sort raw Maven versions newest-first by their semver interpretation.
-///
-/// The comparison is **total**: versions that compare equal are ordered by their
-/// own strings, so a list built in a nondeterministic order (a `HashMap`'s
-/// iteration, pages appended as their fetches complete) cannot come out of here in
-/// a nondeterministic one.
+/// Sort versions newest-first, those that cannot be read last. Equal versions are
+/// ordered by their text, so the order they arrived in never shows.
 fn sort_desc(versions: &mut [String]) {
-    versions.sort_by(|a, b| {
-        let va = maven_to_semver(a).and_then(|s| Version::parse(&s).ok());
-        let vb = maven_to_semver(b).and_then(|s| Version::parse(&s).ok());
-        match (va, vb) {
-            (Some(va), Some(vb)) => vb.cmp(&va).then_with(|| b.cmp(a)),
-            _ => b.cmp(a),
-        }
+    versions.sort_by_cached_key(|v| {
+        std::cmp::Reverse((
+            maven_to_semver(v).and_then(|s| Version::parse(&s).ok()),
+            v.clone(),
+        ))
     });
 }
 
@@ -224,7 +218,7 @@ mod tests {
             "1.10.0 is newer than 1.9.0, which a string sort would reverse"
         );
         assert_eq!(
-            fetched.latest_tag.as_deref(),
+            fetched.tags.get("latest").map(String::as_str),
             Some("1.10.0"),
             "`<release>` names the newest release, not the newest snapshot"
         );

@@ -70,19 +70,6 @@ const UNIVERSAL_PRERELEASE: &[&str] = &[
     "-nnbd",
 ];
 
-/// Additional dot-prefixed markers Python (PEP 440) uses.
-const PYTHON_PRERELEASE: &[&str] = &[
-    ".alpha",
-    ".beta",
-    ".rc",
-    ".dev",
-    ".snapshot",
-    ".preview",
-    ".experimental",
-    ".canary",
-    ".pre",
-];
-
 /// Whether `version` looks like a pre-release / unstable version for `ecosystem`.
 ///
 /// A version that parses as semver answers for itself — that is the definition, and it
@@ -91,8 +78,8 @@ const PYTHON_PRERELEASE: &[&str] = &[
 /// `1.2.3+build-rc` is a *stable* release whose build metadata happens to contain one.
 ///
 /// The marker list is the fallback for the many ecosystem versions that are *not*
-/// semver (PEP 440, NuGet's four-part versions, Go's `v` prefix), where a substring is
-/// the best available signal, plus Python's implicit forms (`1.0a1`, `1.0b2`, `1.0rc1`).
+/// semver (NuGet's four-part versions, Go's `v` prefix), where a substring is the best
+/// available signal. Python has its own reading, PEP 440.
 ///
 /// The JVM needs both exceptions. Maven separates a qualifier with a dot as readily as
 /// with a hyphen (`6.0.0.M1`, `8.0.0.Beta1`, `5.3.0.RC1`) and abbreviates the word
@@ -107,6 +94,10 @@ pub fn is_prerelease(version: &str, ecosystem: Ecosystem) -> bool {
     // The semver reading is skipped for the JVM: `32.1.3-android` parses as semver with
     // a pre-release segment, but under Maven's order that trailing word is a build
     // variant of a release. Maven's tokenizer, consulted below, is the authority there.
+    if ecosystem == Ecosystem::Python {
+        use std::str::FromStr as _;
+        return pep440_rs::Version::from_str(version).is_ok_and(|v| v.any_prerelease());
+    }
     if !matches!(ecosystem, Ecosystem::Jvm)
         && let Ok(parsed) = ::semver::Version::parse(version.trim_start_matches('v'))
     {
@@ -117,36 +108,12 @@ pub fn is_prerelease(version: &str, ecosystem: Ecosystem) -> bool {
         return true;
     }
     match ecosystem {
-        Ecosystem::Python => {
-            PYTHON_PRERELEASE.iter().any(|m| lower.contains(m))
-                || python_implicit_prerelease(&lower)
-        }
         // Maven's qualifiers are tokens, not suffixes, so they are recognized by the
         // tokenizer that already models Maven's order rather than by substring — which
         // would read `9.4.51.v20230217` (a dated build of a release) as unstable.
         Ecosystem::Jvm => crate::semver::maven::is_prerelease(version),
         _ => false,
     }
-}
-
-/// Detect PEP 440 implicit pre-release segments: `a`/`b` followed by a digit, or
-/// a `rc` segment adjacent to a digit (e.g. `1.0a1`, `1.0b2`, `1.0rc1`).
-fn python_implicit_prerelease(lower: &str) -> bool {
-    let bytes = lower.as_bytes();
-    for i in 0..bytes.len() {
-        let c = bytes[i];
-        if (c == b'a' || c == b'b') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
-            return true;
-        }
-        if c == b'r' && bytes.get(i + 1) == Some(&b'c') {
-            let after_digit = bytes.get(i + 2).is_some_and(u8::is_ascii_digit);
-            let before_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-            if after_digit || before_digit {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 /// Normalize a version requirement string into something `semver::VersionReq`
@@ -388,7 +355,7 @@ fn is_plain_version(c: &str) -> bool {
 }
 
 /// Convert a constraint into a `semver::VersionReq`-compatible string for the
-/// given ecosystem. Python, NuGet, Hex, Maven and Dart translate in dedicated
+/// given ecosystem. NuGet, Hex, Maven and Dart translate in dedicated
 /// modules; every other ecosystem writes a dialect close enough to Cargo's that
 /// [`normalize_range_constraint`] covers it. Dart's module and npm's arm read only
 /// the bare version themselves (exact to pub and to npm, a caret range to Cargo)
@@ -396,7 +363,6 @@ fn is_plain_version(c: &str) -> bool {
 #[must_use]
 pub fn to_semver_constraint(constraint: &str, ecosystem: Ecosystem) -> String {
     match ecosystem {
-        Ecosystem::Python => crate::semver::python::pep440_constraint_to_semver(constraint),
         Ecosystem::CSharp => crate::semver::nuget::nuget_constraint_to_semver(constraint),
         Ecosystem::Elixir => crate::semver::elixir::hex_constraint_to_semver(constraint),
         Ecosystem::Jvm => crate::semver::maven::maven_constraint_to_semver(constraint),
@@ -436,12 +402,11 @@ fn npm_constraint_to_semver(constraint: &str) -> String {
 /// Convert a constraint for `semver`, or `None` when the ecosystem's dialect could
 /// not be expressed as a `semver::VersionReq`.
 ///
-/// All four dedicated translators signal failure the same way — by returning an empty
+/// The dedicated translators signal failure the same way — by returning an empty
 /// string. [`maven_constraint_to_semver`](crate::semver::maven::maven_constraint_to_semver)
 /// and [`nuget_constraint_to_semver`](crate::semver::nuget::nuget_constraint_to_semver)
 /// do so for an unreadable version, a malformed interval, or a wildcard shape they do
-/// not recognise; [`pep440_constraint_to_semver`](crate::semver::python::pep440_constraint_to_semver)
-/// does so once every clause has been dropped; and
+/// not recognise; and
 /// [`hex_constraint_to_semver`](crate::semver::elixir::hex_constraint_to_semver) does so
 /// when no union branch converted. An empty result is therefore ambiguous on its own:
 /// it means "the author declared no constraint" *and* "we could not read the constraint
@@ -588,16 +553,6 @@ mod tests {
     #[test]
     fn a_constraint_that_states_something_never_translates_to_nothing() {
         let cases: &[(Ecosystem, &str)] = &[
-            (Ecosystem::Python, "*"),
-            (Ecosystem::Python, ">=1.0"),
-            (Ecosystem::Python, "==1.2.3"),
-            (Ecosystem::Python, "~=1.4"),
-            (Ecosystem::Python, "==1.0.*"),
-            (Ecosystem::Python, "^1.2"),
-            (Ecosystem::Python, "~1.2"),
-            (Ecosystem::Python, ">=1.0,<2.0"),
-            (Ecosystem::Python, "1.2.3"),
-            (Ecosystem::Python, "===1.0"),
             (Ecosystem::CSharp, "*"),
             (Ecosystem::CSharp, "1.0.0"),
             (Ecosystem::CSharp, "[1.0,2.0)"),
@@ -702,16 +657,10 @@ mod tests {
     #[test]
     fn a_dialect_with_no_front_end_is_never_mistaken_for_a_range() {
         // Failed translations: the translator drops everything it could not read.
-        for (ecosystem, constraint) in [
-            (Ecosystem::Elixir, "!= 1.0.0"),
-            (Ecosystem::Python, "!=2.31.0"),
-        ] {
-            assert_eq!(
-                try_to_semver_constraint(constraint, ecosystem),
-                None,
-                "{ecosystem:?} `{constraint}`"
-            );
-        }
+        assert_eq!(
+            try_to_semver_constraint("!= 1.0.0", Ecosystem::Elixir),
+            None
+        );
         // Names: handed back untouched, and recognised as names rather than as ranges
         // somebody got wrong.
         for (ecosystem, constraint) in [
@@ -778,7 +727,6 @@ mod tests {
         // Exclusion has no semver spelling; `$(Version)` is an MSBuild property, not a
         // version; `LATEST`/`RELEASE` are Maven's server-resolved tags.
         for (ecosystem, constraint) in [
-            (Ecosystem::Python, "!=1.5"),
             (Ecosystem::CSharp, "$(Version)"),
             (Ecosystem::Jvm, "LATEST"),
             (Ecosystem::Jvm, "RELEASE"),

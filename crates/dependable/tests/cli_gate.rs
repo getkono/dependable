@@ -586,7 +586,7 @@ fn the_ordinary_npm_ranges_are_evaluated() {
     fs::write(
         dir.join("package.json"),
         "{\"name\":\"app\",\"dependencies\":{\"react\":\"^15.0.0 || ^16.0.0\",\"lodash\":\
-         \">=4.17.20 <5.0.0\",\"express\":\"4.18.2 - 4.19.2\",\"symfony\":\"6.4.*@dev\"}}\n",
+         \">=4.17.20 <5.0.0\",\"express\":\"4.18.2 - 4.19.2\",\"symfony\":\"6.4.*\"}}\n",
     )
     .unwrap();
 
@@ -881,10 +881,20 @@ const NESTED_LOCK: &str = r#"{"name":"app","version":"1.0.0","lockfileVersion":3
 
 fn nested_project(name: &str) -> (TempDir, PathBuf, PathBuf) {
     let (tmp, dir) = workdir(name);
-    let base = registry(vec![(
-        "/middle".to_string(),
-        packument("middle", &["2.0.0"], "2.0.0"),
-    )]);
+    let base = registry(vec![
+        (
+            "/middle".to_string(),
+            packument("middle", &["2.0.0"], "2.0.0"),
+        ),
+        (
+            "/deep".to_string(),
+            packument("deep", &["1.0.0", "1.0.1"], "1.0.1"),
+        ),
+        (
+            "/stale".to_string(),
+            packument("stale", &["1.0.0"], "1.0.0"),
+        ),
+    ]);
     let config = write_config(&dir, &base);
     fs::create_dir(dir.join(".git")).unwrap();
     fs::write(

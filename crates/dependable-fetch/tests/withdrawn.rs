@@ -1,0 +1,217 @@
+//! A version that was withdrawn, or that its registry does not have, says so.
+
+mod support;
+
+use std::sync::Arc;
+
+use dependable_fetch::core::GapKind;
+use dependable_fetch::{
+    CheckResult, Checker, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher, PyPiFetcher,
+    RegistryFetcher, build_client,
+};
+use serde_json::json;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// A server holding `pages`, and an advisory source with nothing to say.
+async fn server(pages: &[(&str, String)]) -> MockServer {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    for (at, body) in pages {
+        Mock::given(method("GET"))
+            .and(path(*at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&server)
+            .await;
+    }
+    server
+}
+
+fn checker(server: &MockServer, private: &str) -> Checker {
+    let client = build_client().unwrap();
+    let uri = server.uri();
+    let go = GoProxyFetcher::with_proxy(client.clone(), &uri).with_go_env(None, &[private]);
+    Checker::builder()
+        .http_client(client.clone())
+        .rust_registry(&uri, None)
+        .registry(
+            Ecosystem::Npm,
+            Arc::new(NpmFetcher::with_registry(client.clone(), &uri)),
+        )
+        .registry(
+            Ecosystem::Python,
+            Arc::new(PyPiFetcher::with_registry(client, &uri)),
+        )
+        .registry(Ecosystem::Go, Arc::new(go))
+        .osv_url(format!("{uri}/v1/querybatch"))
+        .disk_cache(false)
+        .build()
+        .unwrap()
+}
+
+/// Check `files` as a project, through the first of them.
+async fn check(server: &MockServer, files: &[(&str, &str)]) -> ManifestCheck {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+    checker(server, "corp.example/*")
+        .check_path(dir.path().join(files[0].0))
+        .await
+        .unwrap()
+}
+
+fn find<'a>(check: &'a ManifestCheck, name: &str) -> &'a CheckResult {
+    let found = check.results.iter().find(|r| r.item.name == name);
+    found.unwrap_or_else(|| panic!("no {name} in {:?}", check.results))
+}
+
+fn gaps(check: &ManifestCheck) -> Vec<(GapKind, &str)> {
+    let gaps = check.coverage.gaps().iter();
+    gaps.map(|gap| {
+        let package = gap.package.as_ref().map_or("", |p| p.name.as_str());
+        (gap.kind, package)
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a_yanked_crate_is_named_and_never_offered() {
+    let index = r#"{"name":"tool","vers":"1.0.0","yanked":true}
+{"name":"tool","vers":"1.0.1","yanked":false}
+{"name":"tool","vers":"1.0.2","yanked":true}"#;
+    let server = server(&[("/to/ol/tool", index.to_owned())]).await;
+    let manifest =
+        "[package]\nname=\"a\"\nversion=\"0.1.0\"\n\n[dependencies]\ntool = \"=1.0.0\"\n";
+    let check = check(&server, &[("Cargo.toml", manifest)]).await;
+    let tool = find(&check, "tool");
+    assert_eq!(tool.withdrawn.as_deref(), Some("yanked"));
+    assert_eq!(tool.latest_available.as_deref(), Some("1.0.1"));
+    assert!(check.coverage.is_complete());
+}
+
+#[tokio::test]
+async fn an_npm_deprecation_and_an_unpublished_version_are_told_apart() {
+    let packument = |name: &str, versions: serde_json::Value| {
+        json!({"name": name, "dist-tags": {"latest": "2.0.0"}, "versions": versions}).to_string()
+    };
+    let server = server(&[
+        (
+            "/old",
+            packument(
+                "old",
+                json!({"1.0.0": {"deprecated": "use new"}, "2.0.0": {}}),
+            ),
+        ),
+        ("/pulled", packument("pulled", json!({"2.0.0": {}}))),
+    ])
+    .await;
+    let manifest = r#"{"name":"a","dependencies":{"old":"1.0.0","pulled":"1.0.0"}}"#;
+    let check = check(&server, &[("package.json", manifest)]).await;
+    let why = find(&check, "old").withdrawn.as_deref();
+    assert_eq!(why, Some("deprecated: use new"));
+    assert_eq!(gaps(&check), [(GapKind::NotInRegistry, "pulled")]);
+}
+
+#[tokio::test]
+async fn a_yanked_python_release_gives_its_reason() {
+    let file = |yanked: bool, why: serde_json::Value| json!([{"yanked": yanked, "yanked_reason": why, "requires_python": null}]);
+    let body = json!({
+        "info": {"name": "tool", "version": "1.1"},
+        "releases": {"1.0": file(true, json!("broken wheel")), "1.1": file(false, json!(null))},
+    });
+    let server = server(&[("/tool/json", body.to_string())]).await;
+    let check = check(&server, &[("requirements.txt", "tool==1.0\n")]).await;
+    let why = find(&check, "tool").withdrawn.as_deref();
+    assert_eq!(why, Some("yanked: broken wheel"));
+}
+
+#[tokio::test]
+async fn go_retractions_new_majors_and_commits_are_understood() {
+    let server = server(&[
+        ("/a.com/x/@v/list", "v1.0.0\nv1.1.0\n".to_owned()),
+        (
+            "/a.com/x/@v/v1.1.0.mod",
+            "module a.com/x\n\ngo 1.20\n\nretract v1.0.0 // leaks memory\n".to_owned(),
+        ),
+        ("/a.com/x/v2/@v/list", "v2.0.0\nv2.1.0-rc.1\n".to_owned()),
+        ("/a.com/x/v3/@v/list", "v3.0.1\n".to_owned()),
+        ("/a.com/c/@v/list", "v1.0.0\n".to_owned()),
+        (
+            "/a.com/c/@v/v1.0.1-0.20240101000000-abcdefabcdef.info",
+            "{}".to_owned(),
+        ),
+        ("/a.com/gone/@v/list", "v1.0.0\n".to_owned()),
+        (
+            "/golang.org/toolchain/@v/list",
+            "v0.0.1-go1.22.0.linux-amd64\nv0.0.1-go1.24.1.linux-amd64\nv0.0.1-go1.25rc1.linux-amd64\n"
+                .to_owned(),
+        ),
+    ])
+    .await;
+    let manifest = "module m\n\ngo 1.22\n\nrequire (\n\ta.com/x v1.0.0\n\ta.com/c v1.0.1-0.20240101000000-abcdefabcdef\n\ta.com/gone v1.0.9\n)\n";
+    let check = check(&server, &[("go.mod", manifest)]).await;
+    let x = find(&check, "a.com/x");
+    assert_eq!(x.withdrawn.as_deref(), Some("retracted: leaks memory"));
+    assert_eq!(x.latest_available.as_deref(), Some("3.0.1"));
+    let stdlib = find(&check, "stdlib");
+    assert_eq!(stdlib.latest_available.as_deref(), Some("1.24.1"));
+    assert_eq!(gaps(&check), [(GapKind::NotInRegistry, "a.com/gone")]);
+}
+
+/// The name of a private module is itself private: it goes to no proxy and no advisory
+/// source, and the module is listed as unverified.
+#[tokio::test]
+async fn a_private_go_module_is_never_named_to_anyone() {
+    let server = server(&[]).await;
+    let manifest = "module m\n\ngo 1.22\n\nrequire corp.example/secret/thing v1.0.0\n";
+    let check = check(&server, &[("go.mod", manifest)]).await;
+    assert_eq!(
+        gaps(&check),
+        [(GapKind::UnidentifiedSource, "corp.example/secret/thing")]
+    );
+    for request in server.received_requests().await.unwrap() {
+        let sent = format!("{} {}", request.url, String::from_utf8_lossy(&request.body));
+        assert!(!sent.contains("secret"), "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn a_go_workspace_decides_what_its_modules_are_built_from() {
+    let server = server(&[
+        ("/fork.com/x/@v/list", "v1.5.0\n".to_owned()),
+        ("/a.com/other/@v/list", "v1.0.0\n".to_owned()),
+    ])
+    .await;
+    let module = "module m.com/app\n\ngo 1.22\n\nrequire (\n\ta.com/x v1.0.0\n\tm.com/lib v0.0.0\n\ta.com/other v1.0.0\n)\n";
+    let files = [
+        ("app/go.mod", module),
+        ("lib/go.mod", "module m.com/lib\n\ngo 1.22\n"),
+        (
+            "go.work",
+            "go 1.22\n\nuse (\n\t./app\n\t./lib\n)\n\nreplace a.com/x => fork.com/x v1.5.0\n",
+        ),
+    ];
+    let checked = check(&server, &files).await;
+    let fork = find(&checked, "fork.com/x");
+    assert_eq!(fork.item.locked_version.as_deref(), Some("1.5.0"));
+    assert_eq!(gaps(&checked), []);
+
+    // One that does not use this module says nothing about it.
+    let files = [files[0], files[1], ("go.work", "go 1.22\n\nuse ./lib\n")];
+    let checked = check(&server, &files).await;
+    find(&checked, "a.com/x");
+
+    let files = [files[0], files[1], ("go.work", "use (\n")];
+    let checked = check(&server, &files).await;
+    assert!(gaps(&checked).contains(&(GapKind::Malformed, "")));
+}
+
+/// A fetcher that never had to say so has nothing withheld.
+#[test]
+fn public_names_are_not_withheld() {
+    let client = build_client().unwrap();
+    assert!(GoProxyFetcher::new(client).withheld("a.com/x").is_none());
+}

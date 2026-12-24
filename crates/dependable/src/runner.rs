@@ -29,7 +29,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::cli::{
     CheckArgs, CheckFormat, EcosystemArg, FailOn, FixArgs, Format, ListArgs, TreeArgs, TuiArgs,
 };
-use crate::config::{Config, load_config};
+use crate::config::{Config, GoConfig, load_config};
 #[cfg(feature = "report")]
 use crate::config::{PolicySource, load_policy};
 use crate::fix;
@@ -213,12 +213,20 @@ impl Engine {
         }
         // Register non-Rust ecosystem fetchers when enabled in config.
         if cfg.go.enabled {
+            let go = GoEnv::read();
+            // A proxy named in the config is a choice made for this tool.
+            let proxy = go
+                .get("GOPROXY")
+                .filter(|_| cfg.go.registry == GoConfig::default().registry);
+            // Go's own default for `GONOPROXY` is `GOPRIVATE`.
+            let private = [go.get("GOPRIVATE"), go.get("GONOPROXY")];
+            let private: Vec<&str> = private.iter().flatten().map(String::as_str).collect();
             builder = builder.registry(
                 Ecosystem::Go,
-                Arc::new(GoProxyFetcher::with_proxy(
-                    client.clone(),
-                    cfg.go.registry.clone(),
-                )),
+                Arc::new(
+                    GoProxyFetcher::with_proxy(client.clone(), cfg.go.registry.clone())
+                        .with_go_env(proxy.as_deref(), &private),
+                ),
             );
         }
         if cfg.npm.enabled {
@@ -2131,6 +2139,54 @@ fn home_dir() -> Option<PathBuf> {
     None
 }
 
+/// Go's settings: the environment, then the file `go env -w` writes.
+struct GoEnv {
+    file: Vec<(String, String)>,
+}
+
+impl GoEnv {
+    fn read() -> Self {
+        let path = match std::env::var("GOENV") {
+            Ok(path) if path == "off" => None,
+            Ok(path) if !path.is_empty() => Some(PathBuf::from(path)),
+            _ => go_config_dir().map(|dir| dir.join("go").join("env")),
+        };
+        let text = path.and_then(|path| std::fs::read_to_string(path).ok());
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
+        let file = text
+            .lines()
+            .filter(|line| !line.starts_with('#'))
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
+            .collect();
+        Self { file }
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        std::env::var(key)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                let set = self.file.iter().rfind(|(name, _)| name == key);
+                set.map(|(_, value)| value.clone())
+            })
+    }
+}
+
+/// Where Go keeps its settings: the platform's configuration directory.
+fn go_config_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        env_dir("AppData")
+    } else if cfg!(target_os = "macos") {
+        home_dir().map(|home| home.join("Library/Application Support"))
+    } else {
+        env_dir("XDG_CONFIG_HOME").or_else(|| home_dir().map(|home| home.join(".config")))
+    }
+}
+
 /// Resolve alternate Cargo registries (alias → index URL + token) from
 /// `$CARGO_HOME/config.toml` + `credentials.toml` (falling back to the extension-
 /// less legacy names). Best-effort: any missing or unparseable file simply yields
@@ -2246,6 +2302,13 @@ mod tests {
                 "{fail_on:?}"
             );
         }
+    }
+
+    #[test]
+    fn go_settings_are_read_from_the_file_go_writes() {
+        let env = GoEnv::parse("# comment\nDEPENDABLE_T=old\nDEPENDABLE_T=a.com/*,b.com\n");
+        assert_eq!(env.get("DEPENDABLE_T").as_deref(), Some("a.com/*,b.com"));
+        assert_eq!(env.get("DEPENDABLE_U"), None);
     }
 
     #[test]

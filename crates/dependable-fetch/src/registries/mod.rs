@@ -5,12 +5,15 @@
 //! string and can return its complete version list — see
 //! `docs/ECOSYSTEM-CANDIDATES.md` for why that assumption is load-bearing.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use dependable_core::Ecosystem;
+use dependable_core::semver::compare_versions;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
+use serde::{Deserialize, Serialize};
 
 use crate::error::FetchError;
 
@@ -169,32 +172,42 @@ impl PackageMetadata {
 ///
 /// `#[non_exhaustive]`: build via [`FetchedVersions::new`] so future fields don't
 /// break the registry fetchers that produce it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct FetchedVersions {
-    /// All available versions, newest-first.
+    /// The versions a new install may choose, newest first. Withdrawn ones are only here
+    /// when there is nothing else.
     pub versions: Vec<String>,
-    /// The registry's explicit "latest" tag, where available.
-    pub latest_tag: Option<String>,
+    /// Named channels: npm's dist-tags.
+    pub tags: BTreeMap<String, String>,
+    /// Versions their publisher withdrew, and why: `yanked`, `retracted: …`,
+    /// `deprecated: …`.
+    pub withdrawn: BTreeMap<String, String>,
+    /// The Python versions each release says it needs, where it says so.
+    pub requires_python: BTreeMap<String, String>,
     /// Available feature-flag names for the newest version, where the registry
     /// exposes them (crates.io). Empty otherwise; surfaced by `list --features`.
     pub features: Vec<String>,
-    /// A non-fatal note (e.g. deprecation), if any.
-    pub error: Option<String>,
 }
 
 impl FetchedVersions {
-    /// A result from a `versions` list (newest-first by convention); the latest
-    /// tag defaults to the first entry.
+    /// A result from a `versions` list, newest first.
     #[must_use]
     pub fn new(versions: Vec<String>) -> Self {
-        let latest_tag = versions.first().cloned();
         Self {
             versions,
-            latest_tag,
-            features: Vec::new(),
-            error: None,
+            ..Self::default()
         }
+    }
+
+    /// Take the `withdrawn` versions out of the choosable ones, unless that leaves none.
+    #[must_use]
+    pub fn withdrawing(mut self, withdrawn: BTreeMap<String, String>) -> Self {
+        if self.versions.iter().any(|v| !withdrawn.contains_key(v)) {
+            self.versions.retain(|v| !withdrawn.contains_key(v));
+        }
+        self.withdrawn = withdrawn;
+        self
     }
 
     /// Attach the available feature-flag names (crates.io sparse index).
@@ -204,19 +217,51 @@ impl FetchedVersions {
         self
     }
 
-    /// Override the explicit "latest" tag.
+    /// Name the version a channel points at.
     #[must_use]
-    pub fn with_latest_tag(mut self, tag: impl Into<String>) -> Self {
-        self.latest_tag = Some(tag.into());
+    pub fn with_tag(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
+        self.tags.insert(name.into(), version.into());
         self
     }
 
-    /// Attach a non-fatal note (e.g. a deprecation warning).
+    /// Why `version` was withdrawn, if it was.
     #[must_use]
-    pub fn with_note(mut self, note: impl Into<String>) -> Self {
-        self.error = Some(note.into());
-        self
+    pub fn withdrawal(&self, ecosystem: Ecosystem, version: &str) -> Option<&str> {
+        self.withdrawn.get(version).map(String::as_str).or_else(|| {
+            self.withdrawn
+                .iter()
+                .find(|(held, _)| same_version(ecosystem, held, version))
+                .map(|(_, why)| why.as_str())
+        })
     }
+
+    /// Whether the registry lists `version`, withdrawn or not.
+    #[must_use]
+    pub fn lists(&self, ecosystem: Ecosystem, version: &str) -> bool {
+        self.withdrawal(ecosystem, version).is_some()
+            || self
+                .versions
+                .iter()
+                .any(|held| held == version || same_version(ecosystem, held, version))
+    }
+}
+
+/// Sort versions newest-first by their ecosystem's rules, those it cannot read last.
+///
+/// Versions that compare equal are ordered by their text, so the order they arrived in
+/// never shows.
+fn newest_first(ecosystem: Ecosystem, versions: &mut [String]) {
+    let readable = |v: &str| compare_versions(ecosystem, v, v).is_some();
+    versions.sort_by(|a, b| {
+        readable(b)
+            .cmp(&readable(a))
+            .then_with(|| compare_versions(ecosystem, b, a).unwrap_or(Ordering::Equal))
+            .then_with(|| b.cmp(a))
+    });
+}
+
+fn same_version(ecosystem: Ecosystem, a: &str, b: &str) -> bool {
+    compare_versions(ecosystem, a, b) == Some(Ordering::Equal)
 }
 
 /// Fetches available versions for a package from a registry.
@@ -247,6 +292,28 @@ pub trait RegistryFetcher: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<PackageMetadata>, FetchError>> {
         let _ = name;
         futures::future::ready(Ok(None)).boxed()
+    }
+
+    /// Whether `version` of `name` exists although the version list does not have it.
+    ///
+    /// Asked before a version in use is reported as missing. Registries whose list is
+    /// complete keep the default.
+    ///
+    /// # Errors
+    /// Returns [`FetchError`] if the request fails.
+    fn has_unlisted<'a>(
+        &'a self,
+        name: &'a str,
+        version: &'a str,
+    ) -> BoxFuture<'a, Result<bool, FetchError>> {
+        let _ = (name, version);
+        futures::future::ready(Ok(false)).boxed()
+    }
+
+    /// Why `name` must not be looked up outside this machine's own registries, if so.
+    fn withheld(&self, name: &str) -> Option<String> {
+        let _ = name;
+        None
     }
 
     /// The registry root this fetcher talks to, for cache scoping.

@@ -128,12 +128,10 @@ impl Parser for GradleCatalogParser {
             items.push(item);
         }
 
-        Ok(ParsedManifest {
-            kind: ManifestKind::GradleVersionCatalog,
+        Ok(ParsedManifest::new(
+            ManifestKind::GradleVersionCatalog,
             items,
-            alternate_registries: Vec::new(),
-            notices: Vec::new(),
-        })
+        ))
     }
 }
 

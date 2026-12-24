@@ -17,7 +17,11 @@ fn parses_go_mod_fixture() {
     assert!(names.contains(&"github.com/spf13/cobra"));
     assert!(names.contains(&"golang.org/x/sync"));
 
-    for item in &parsed.items {
+    // `cobra` is replaced and the standard library comes from the `go` line, so neither
+    // has a version to rewrite.
+    let rewritable = parsed.items.iter().filter(|i| i.is_rewritable());
+    assert_eq!(rewritable.clone().count(), 2);
+    for item in rewritable {
         let line = content.lines().nth(item.version_line).unwrap();
         assert_eq!(
             &line[item.version_col_start..item.version_col_end],
