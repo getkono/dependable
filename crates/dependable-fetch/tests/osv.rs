@@ -294,7 +294,7 @@ async fn a_transient_failure_is_retried_and_a_lasting_one_is_an_error() {
     let down = MockServer::start().await;
     Mock::given(path("/v1/querybatch"))
         .respond_with(ResponseTemplate::new(503))
-        .expect(3)
+        .expect(4)
         .mount(&down)
         .await;
     assert!(fails(&down).await.contains("503"));

@@ -114,7 +114,9 @@ impl FetchError {
             Self::Status { code, .. } | Self::OsvStatus { code } => {
                 *code == 429 || (500..600).contains(code)
             }
-            Self::Http(error) => error.is_timeout() || error.is_connect(),
+            // Every request here only reads, so one that broke off can be repeated. A
+            // request that could not be built, or redirects in circles, cannot improve.
+            Self::Http(error) => !error.is_builder() && !error.is_redirect(),
             // An empty-but-well-formed document parses the same way next time, so a
             // retry only spends the user's time reaching the same conclusion — the same
             // reasoning as a decode failure. It is still not a 404, so the gate refuses

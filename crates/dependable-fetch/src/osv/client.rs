@@ -27,14 +27,18 @@ use crate::error::FetchError;
 
 const DEFAULT_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 
-/// Entries per batch request. OSV accepts 1000.
-const MAX_BATCH: usize = 500;
+/// Entries per batch request. OSV accepts 1000, and takes seconds over a single package
+/// with a long history, so a batch is kept to what it answers comfortably.
+const MAX_BATCH: usize = 200;
+
+/// How long one request may take, in place of the shared client's shorter limit.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Pages followed for one batch. Reaching it is an error, never a partial answer.
 const MAX_PAGES: usize = 100;
 
 /// Batches, and records, in flight at once.
-const BATCHES: usize = 4;
+const BATCHES: usize = 8;
 const RECORDS: usize = 32;
 
 /// One package version to look up.
@@ -409,7 +413,13 @@ impl Live {
                 .collect(),
         };
         let parsed: BatchResponse = crate::retry::with_retry(|| async {
-            let response = self.client.post(&self.batch_url).json(&body).send().await?;
+            let response = self
+                .client
+                .post(&self.batch_url)
+                .timeout(TIMEOUT)
+                .json(&body)
+                .send()
+                .await?;
             let text = body_of(response).await?;
             serde_json::from_str(&text).map_err(|e| FetchError::Osv(e.to_string()))
         })
@@ -451,7 +461,7 @@ impl Live {
             .map_or(self.batch_url.as_str(), |(base, _)| base);
         let url = format!("{base}/vulns/{id}");
         let text = crate::retry::with_retry(|| async {
-            body_of(self.client.get(&url).send().await?).await
+            body_of(self.client.get(&url).timeout(TIMEOUT).send().await?).await
         })
         .await?;
         let record = Record::parse(text, id)?;

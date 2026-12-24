@@ -12,10 +12,10 @@ use std::time::Duration;
 use crate::error::FetchError;
 
 /// How many times an operation is attempted in total.
-const MAX_ATTEMPTS: u32 = 3;
+const MAX_ATTEMPTS: u32 = 4;
 
-/// Delay before the second attempt; doubled for each one after.
-const BASE_DELAY: Duration = Duration::from_millis(200);
+/// Delay before the second attempt; tripled for each one after.
+const BASE_DELAY: Duration = Duration::from_millis(250);
 
 /// Run `operation`, retrying while it fails transiently.
 ///
@@ -36,7 +36,7 @@ where
             Err(error) if error.is_transient() => {
                 tracing::debug!(attempt, %error, "transient fetch failure; retrying");
                 tokio::time::sleep(delay).await;
-                delay *= 2;
+                delay *= 3;
             }
             settled => return settled,
         }
