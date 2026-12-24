@@ -25,8 +25,10 @@ pub enum GapKind {
     Malformed,
     /// A recognized format this tool does not parse.
     UnsupportedFormat,
-    /// The search stopped at its depth limit with directories still unvisited.
+    /// A manifest lies deeper than the search was told to go.
     DepthLimit,
+    /// A symlink leads out of the scanned directory to a manifest that was not read.
+    OutsideRoot,
     /// The file describes only part of the dependency tree.
     PartialTree,
     /// A package has no exact version, so there was nothing to compare.
@@ -56,6 +58,7 @@ impl GapKind {
             Self::Malformed => "malformed",
             Self::UnsupportedFormat => "unsupported-format",
             Self::DepthLimit => "depth-limit",
+            Self::OutsideRoot => "outside-root",
             Self::PartialTree => "partial-tree",
             Self::NoExactVersion => "no-exact-version",
             Self::UnidentifiedSource => "unidentified-source",
@@ -79,6 +82,7 @@ impl GapKind {
             | Self::Malformed
             | Self::UnsupportedFormat
             | Self::DepthLimit
+            | Self::OutsideRoot
             | Self::PartialTree
             | Self::NoExactVersion
             | Self::UnidentifiedSource

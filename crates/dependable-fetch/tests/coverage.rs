@@ -150,3 +150,32 @@ async fn a_package_the_registry_does_not_have_is_a_gap() {
     let check = check(&server, dir.path()).await;
     assert_eq!(kinds(&check), [GapKind::NotInRegistry]);
 }
+
+#[tokio::test]
+async fn a_yarn_lockfile_is_named_as_unsupported() {
+    let server = clean_server().await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+    std::fs::write(dir.path().join("yarn.lock"), "# yarn lockfile v1\n").unwrap();
+    let check = Checker::builder()
+        .http_client(build_client().unwrap())
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .registry(
+            dependable_fetch::Ecosystem::Npm,
+            std::sync::Arc::new(dependable_fetch::NpmFetcher::with_registry(
+                build_client().unwrap(),
+                server.uri(),
+            )),
+        )
+        .disk_cache(false)
+        .build()
+        .unwrap()
+        .check_path(dir.path().join("package.json"))
+        .await
+        .unwrap();
+    let gap = &check.coverage.gaps()[0];
+    assert_eq!(gap.kind, GapKind::UnsupportedFormat);
+    assert!(gap.path.ends_with("yarn.lock"));
+    assert!(gap.detail.contains("not supported"), "{}", gap.detail);
+}

@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 
 use dependable_core::{
-    DependencyKind, Ecosystem, Item, LockfileData, LockfileKind, ManifestKind,
+    DependencyKind, Ecosystem, Gap, GapKind, Item, LockfileData, LockfileKind, ManifestKind,
     UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, parse, parse_lockfile_kind,
 };
 
@@ -60,6 +60,11 @@ pub struct Discovered {
     /// Every recognized-but-unreadable manifest, sorted, for the enabled
     /// ecosystems only.
     pub notices: Vec<LockfileNotice>,
+    /// Everything the walk could not look at, plus the [`notices`](Self::notices):
+    /// a root that does not exist, a directory that cannot be listed, a manifest
+    /// deeper than the limit, a symlink out of the tree. A caller that drops these
+    /// cannot tell "no manifests" from "did not look".
+    pub gaps: Vec<Gap>,
 }
 
 /// Walk `root` once for both the manifests to read and the manifests that cannot be
@@ -77,46 +82,165 @@ pub fn discover(root: &Path, max_depth: usize, enabled: impl Fn(Ecosystem) -> bo
     // Canonicalized once here rather than per unreadable file: it is the bound the
     // supersession walk stops at, and it is the same answer every time.
     let scan_root = std::fs::canonicalize(root).ok();
-    walk(root, scan_root.as_deref(), max_depth, &enabled, &mut found);
+    if scan_root.is_some() {
+        walk(
+            root,
+            scan_root.as_deref(),
+            0,
+            max_depth,
+            &enabled,
+            &mut found,
+        );
+    } else {
+        found.gaps.push(Gap::new(
+            GapKind::PathMissing,
+            label(root),
+            "this path does not exist or cannot be opened",
+        ));
+    }
     found.manifests.sort();
     found.notices.sort_by(|a, b| a.path.cmp(&b.path));
+    for notice in &found.notices {
+        found.gaps.push(Gap::new(
+            GapKind::UnsupportedFormat,
+            label(&notice.path),
+            &notice.reason,
+        ));
+    }
+    found
+        .gaps
+        .sort_by(|a, b| (&a.path, a.kind).cmp(&(&b.path, b.kind)));
     found
 }
+
+/// How deep the walk goes looking for manifests past the caller's limit. Real trees do
+/// not reach it; it only stops a pathological one from exhausting the stack.
+const HARD_DEPTH: usize = 128;
 
 fn walk(
     dir: &Path,
     scan_root: Option<&Path>,
-    depth_left: usize,
+    depth: usize,
+    max_depth: usize,
     enabled: &dyn Fn(Ecosystem) -> bool,
     found: &mut Discovered,
 ) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let unreadable = |error: &std::io::Error| {
+        Gap::new(
+            GapKind::Unreadable,
+            label(dir),
+            format!("this directory could not be listed: {error}"),
+        )
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            if depth_left == 0 {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            found.gaps.push(unreadable(&error));
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                found.gaps.push(unreadable(&error));
                 continue;
             }
-            if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                && is_skipped_dir(name)
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_skipped_dir)
             {
                 continue;
             }
-            walk(&path, scan_root, depth_left - 1, enabled, found);
-        } else if ManifestKind::detect(&path).is_some() {
-            found.manifests.push(path);
+            // Not followed. A link into the scanned tree leads somewhere the walk
+            // visits anyway, and following it could loop forever.
+            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                if let Some(manifest) = manifest_outside(&path, scan_root) {
+                    found.gaps.push(Gap::new(
+                        GapKind::OutsideRoot,
+                        label(&manifest),
+                        "this is reached through a symlink out of the scanned directory, \
+                         which is not followed; scan its target separately",
+                    ));
+                }
+                continue;
+            }
+            if depth >= HARD_DEPTH {
+                found.gaps.push(Gap::new(
+                    GapKind::DepthLimit,
+                    label(&path),
+                    format!("this directory is more than {HARD_DEPTH} levels deep"),
+                ));
+                continue;
+            }
+            walk(&path, scan_root, depth + 1, max_depth, enabled, found);
+        } else if let Some(kind) = ManifestKind::detect(&path) {
+            if depth <= max_depth {
+                found.manifests.push(path);
+            } else if enabled(kind.ecosystem()) {
+                found
+                    .gaps
+                    .push(too_deep(&path, kind.ecosystem(), max_depth));
+            }
         } else if let Some(unreadable) = unreadable_manifest(&path)
             && enabled(unreadable.ecosystem)
             && !is_superseded(dir, scan_root, unreadable)
         {
-            found.notices.push(LockfileNotice {
-                path,
-                reason: unreadable.reason.to_owned(),
-                dependency_list_unread: false,
-            });
+            if depth <= max_depth {
+                found.notices.push(LockfileNotice {
+                    path,
+                    reason: unreadable.reason.to_owned(),
+                    kind: GapKind::UnsupportedFormat,
+                    dependency_list_unread: false,
+                });
+            } else {
+                found
+                    .gaps
+                    .push(too_deep(&path, unreadable.ecosystem, max_depth));
+            }
         }
+    }
+}
+
+/// The gap for a manifest past the caller's limit. The walk still looks past it, so the
+/// limit costs a check and never the knowledge that something was left out.
+fn too_deep(path: &Path, ecosystem: Ecosystem, max_depth: usize) -> Gap {
+    Gap::new(
+        GapKind::DepthLimit,
+        label(path),
+        format!("not checked: deeper than --depth {max_depth}"),
+    )
+    .in_ecosystem(ecosystem)
+}
+
+/// The first manifest directly inside `link`, when `link` resolves to a directory
+/// outside `scan_root`.
+fn manifest_outside(link: &Path, scan_root: Option<&Path>) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(link).ok()?;
+    if scan_root.is_some_and(|root| target.starts_with(root)) {
+        return None;
+    }
+    let mut manifests: Vec<PathBuf> = std::fs::read_dir(link)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| ManifestKind::detect(path).is_some())
+        .collect();
+    manifests.sort();
+    manifests.into_iter().next()
+}
+
+/// A path as the coverage ledger spells it: `/` separators on every platform.
+pub(crate) fn label(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
     }
 }
 
@@ -545,6 +669,8 @@ pub struct LockfileNotice {
     pub path: PathBuf,
     /// What is wrong with it, phrased for the person who has to fix it.
     pub reason: String,
+    /// The same thing as a [`GapKind`], for the coverage ledger.
+    pub kind: GapKind,
     /// Whether this file *is* the project's dependency list rather than an
     /// annotation on one, so that failing to read it leaves the dependency list
     /// itself unknown — not merely unannotated.
@@ -582,6 +708,7 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
             notices.push(LockfileNotice {
                 path,
                 reason: unreadable.reason.to_owned(),
+                kind: GapKind::UnsupportedFormat,
                 dependency_list_unread: false,
             });
         }
@@ -608,27 +735,39 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
                             .map_or_else(|| "the manifest".into(), |n| n.to_string_lossy())
                     ),
                     path,
+                    kind: GapKind::PartialTree,
                     dependency_list_unread: true,
                 });
             }
             continue;
         }
-        let (reason, unread) = match std::fs::read_to_string(&path) {
-            Err(error) => (format!("could not be read: {error}"), source),
+        let (kind, reason, unread) = match std::fs::read_to_string(&path) {
+            Err(error) => (
+                GapKind::Unreadable,
+                format!("could not be read: {error}"),
+                source,
+            ),
             Ok(content) => match parse_lockfile_kind(*lockfile, &content) {
-                Err(error) => (format!("could not be parsed: {error}"), source),
+                Err(error) => (
+                    GapKind::Malformed,
+                    format!("could not be parsed: {error}"),
+                    source,
+                ),
                 // The file read: it simply pins nothing with a version. The
                 // dependency list is as complete as it was ever going to be, so
                 // this is not the unread case even for a dependency source.
-                Ok(data) if data.versions.is_empty() => {
-                    ("was read but records no versions".to_owned(), false)
-                }
+                Ok(data) if data.versions.is_empty() => (
+                    GapKind::NoExactVersion,
+                    "was read but records no versions".to_owned(),
+                    false,
+                ),
                 Ok(_) => continue,
             },
         };
         notices.push(LockfileNotice {
             path,
             reason,
+            kind,
             dependency_list_unread: unread,
         });
     }
@@ -686,6 +825,59 @@ mod tests {
             vec![root.join("Cargo.toml"), root.join("web/package.json")],
             "expected only the two real manifests, sorted"
         );
+    }
+
+    #[test]
+    fn a_manifest_past_the_depth_limit_is_a_gap_and_not_silence() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("a/b/c/Cargo.toml"), "[package]\n");
+        let found = discover(dir.path(), 2, |_| true);
+        assert!(found.manifests.is_empty());
+        assert_eq!(found.gaps.len(), 1);
+        assert_eq!(found.gaps[0].kind, GapKind::DepthLimit);
+        assert!(found.gaps[0].path.ends_with("a/b/c/Cargo.toml"));
+        assert!(discover(dir.path(), 3, |_| true).gaps.is_empty());
+    }
+
+    #[test]
+    fn a_root_that_does_not_exist_is_a_gap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let found = discover(&dir.path().join("nope"), 3, |_| true);
+        assert_eq!(found.gaps[0].kind, GapKind::PathMissing);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_cannot_be_listed_is_a_gap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let locked = dir.path().join("locked");
+        write(&locked.join("Cargo.toml"), "[package]\n");
+        let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits));
+        mode(0o000).expect("chmod");
+        // Root ignores the mode bits, so there is nothing to observe under it.
+        let root = std::fs::read_dir(&locked).is_ok();
+        let found = discover(dir.path(), 3, |_| true);
+        mode(0o755).expect("chmod");
+        if !root {
+            assert_eq!(found.gaps[0].kind, GapKind::Unreadable);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_loop_terminates_and_a_link_out_of_the_tree_is_a_gap() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(&outside.path().join("package.json"), "{}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("a/Cargo.toml"), "[package]\n");
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("a/loop")).expect("link");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("web")).expect("link");
+        let found = discover(dir.path(), 64, |_| true);
+        assert_eq!(found.manifests, [dir.path().join("a/Cargo.toml")]);
+        assert_eq!(found.gaps.len(), 1, "{:?}", found.gaps);
+        assert_eq!(found.gaps[0].kind, GapKind::OutsideRoot);
+        assert!(found.gaps[0].path.ends_with("web/package.json"));
     }
 
     #[test]

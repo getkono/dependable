@@ -167,11 +167,18 @@ impl ManifestKind {
     #[must_use]
     pub fn unreadable_lockfiles(self) -> &'static [UnreadableLockfile] {
         match self {
-            ManifestKind::PackageJson => &[UnreadableLockfile {
-                file_name: "bun.lockb",
-                reason: "Bun's legacy binary lockfile, which cannot be read as text. \
+            ManifestKind::PackageJson => &[
+                UnreadableLockfile {
+                    file_name: "bun.lockb",
+                    reason: "Bun's legacy binary lockfile, which cannot be read as text. \
                          Run `bun install --save-text-lockfile` to migrate it to bun.lock.",
-            }],
+                },
+                UnreadableLockfile {
+                    file_name: "yarn.lock",
+                    reason: "yarn.lock is not supported, so the installed versions are unknown. \
+                         npm, pnpm and Bun lockfiles are supported.",
+                },
+            ],
             _ => &[],
         }
     }

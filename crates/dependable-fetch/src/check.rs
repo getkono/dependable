@@ -26,6 +26,7 @@ use crate::cache::{
     DISK_CACHE_TTL, DiskCache, MetadataCache, VersionsCache, WorkspaceCache, metadata_cache,
     versions_cache, workspace_cache,
 };
+use crate::discover::label;
 use crate::error::FetchError;
 use crate::osv::{Advisory, OsvClient, OsvQuery};
 use crate::registries::{CratesIoFetcher, PackageMetadata, RegistryFetcher};
@@ -406,11 +407,6 @@ struct Origin {
     /// The lockfile's path, in the same form.
     lockfile: String,
     coverage: Coverage,
-}
-
-/// A path as the ledger spells it: `/` separators on every platform.
-fn label(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 /// The one version of `item` that is known to be in use: the locked one, else an exact
@@ -895,6 +891,19 @@ impl Checker {
                 None
             }
         };
+        // Unreadable and malformed lockfiles are recorded where they are read. What is
+        // left is a format nothing here reads, and a dependency list that is missing.
+        for notice in crate::discover::lockfile_notices(path, kind) {
+            if matches!(
+                notice.kind,
+                GapKind::UnsupportedFormat | GapKind::PartialTree
+            ) {
+                coverage.record(
+                    Gap::new(notice.kind, label(&notice.path), notice.reason)
+                        .in_ecosystem(kind.ecosystem()),
+                );
+            }
+        }
         let lock_label = lockfile.as_ref().map(|(_, _, path)| label(path));
         let lockfile = lockfile
             .as_ref()
