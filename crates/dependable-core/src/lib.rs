@@ -6,6 +6,7 @@
 
 #![warn(missing_docs)]
 
+pub mod coverage;
 pub mod ecosystem;
 pub mod error;
 pub mod graph;
@@ -17,6 +18,7 @@ pub mod parsers;
 pub mod result;
 pub mod semver;
 
+pub use coverage::{Acknowledgement, Coverage, Gap, GapKind, GapPackage};
 pub use ecosystem::{BareVersion, Ecosystem};
 pub use error::ParseError;
 pub use graph::{
