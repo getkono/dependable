@@ -21,6 +21,9 @@ pub struct Query {
     pub version: String,
     /// The package to look it up for.
     pub package: Package,
+    /// The continuation token from a previous page, omitted on the first page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page_token: Option<String>,
 }
 
 /// A package as OSV identifies it: a name within an ecosystem.
@@ -46,6 +49,9 @@ pub struct QueryResult {
     /// The advisories affecting the queried version; empty when there are none.
     #[serde(default)]
     pub vulns: Vec<VulnRef>,
+    /// A token for the next page, when this list was cut short.
+    #[serde(default)]
+    pub next_page_token: Option<String>,
 }
 
 /// An advisory as `querybatch` reports it: its ID alone.
@@ -57,8 +63,6 @@ pub struct VulnRef {
 
 /// A `POST /v1/query` body: the full advisory records for one exact version.
 ///
-/// Deliberately a separate struct from [`Query`] so the `querybatch` body is
-/// provably unchanged by the paging field.
 #[derive(Debug, Serialize)]
 pub struct DetailRequest {
     /// The exact version to look up.

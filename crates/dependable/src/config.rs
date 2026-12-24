@@ -101,7 +101,10 @@ impl Config {
 #[serde(default, deny_unknown_fields)]
 pub struct GlobalConfig {
     pub concurrency: usize,
-    pub include_ghsa: bool,
+    /// Deprecated and ignored: advisories from every source are always included. Kept
+    /// so an existing file still loads, with a warning.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_ghsa: Option<bool>,
     pub lock_file: bool,
     pub fail_on: FailOn,
     pub unstable: UnstableFilter,
@@ -111,7 +114,7 @@ impl Default for GlobalConfig {
     fn default() -> Self {
         Self {
             concurrency: 20,
-            include_ghsa: false,
+            include_ghsa: None,
             lock_file: true,
             fail_on: FailOn::None,
             unstable: UnstableFilter::Exclude,

@@ -59,11 +59,9 @@ fn status(code: u16) -> Response {
 /// codes and about documents that are not JSON. Every response closes the connection, so
 /// no keep-alive state has to be modelled. An unrouted path is a plain `404`.
 fn registry(routes: Vec<(String, Response)>) -> String {
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::net::TcpListener;
 
-    let mut routes = routes;
-    routes.push((OSV_BATCH_PATH.to_string(), clean_advisory_batch()));
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
     let addr = listener.local_addr().expect("read the bound port");
     std::thread::spawn(move || {
@@ -80,15 +78,29 @@ fn registry(routes: Vec<(String, Response)>) -> String {
                 // nobody is reading, which some stacks report as a reset rather than as
                 // the response we are about to send.
                 let mut line = String::new();
+                let mut length = 0usize;
                 while reader.read_line(&mut line).is_ok_and(|n| n > 2) {
+                    if let Some((name, value)) = line.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap_or(0);
+                    }
                     line.clear();
                 }
+                let mut sent = vec![0; length];
+                if reader.read_exact(&mut sent).is_err() {
+                    return;
+                }
                 let path = request.split_whitespace().nth(1).unwrap_or("").to_string();
-                let (code, content_type, body) = routes
-                    .iter()
-                    .find(|(route, _)| *route == path)
-                    .map(|(_, response)| response.clone())
-                    .unwrap_or_else(|| status(404));
+                let (code, content_type, body) = if path == OSV_BATCH_PATH {
+                    clean_advisory_batch(&String::from_utf8_lossy(&sent))
+                } else {
+                    routes
+                        .iter()
+                        .find(|(route, _)| *route == path)
+                        .map(|(_, response)| response.clone())
+                        .unwrap_or_else(|| status(404))
+                };
                 let reason = match code {
                     200 => "OK",
                     404 => "Not Found",
@@ -117,11 +129,14 @@ const OSV_BATCH_PATH: &str = "/v1/querybatch";
 /// scanning off, so a fixture that turned it off could not exercise the gate at all —
 /// and turning it off is precisely the configuration error the guard now rejects.
 ///
-/// `querybatch` promises one result per query and the client rejects a short body as a
-/// truncated answer rather than a clean bill, so the fixture serves more empty results
-/// than any manifest here has dependencies; the extras are ignored.
-fn clean_advisory_batch() -> Response {
-    json(format!("{{\"results\":[{}]}}", ["{}"; 64].join(",")))
+/// `querybatch` promises exactly one result per query and the client rejects any other
+/// count, so the answer is sized from the request.
+fn clean_advisory_batch(request: &str) -> Response {
+    let queries = request.matches("\"package\":").count();
+    json(format!(
+        "{{\"results\":[{}]}}",
+        vec!["{}"; queries].join(",")
+    ))
 }
 
 /// An npm abbreviated packument: the version keys and the `latest` dist-tag are all the

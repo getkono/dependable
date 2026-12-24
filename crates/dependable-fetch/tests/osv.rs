@@ -54,11 +54,10 @@ fn query() -> OsvQuery {
 
 /// A client whose batch URL points at `server`; the detail URL is derived from
 /// it, so every test also exercises that derivation end to end.
-fn client(server: &MockServer, include_ghsa: bool) -> OsvClient {
+fn client(server: &MockServer) -> OsvClient {
     OsvClient::with_url(
         build_client().unwrap(),
         format!("{}/v1/querybatch", server.uri()),
-        include_ghsa,
     )
 }
 
@@ -75,7 +74,7 @@ async fn query_detail_parses_a_cvss_record_and_a_labelled_record() {
     let server = MockServer::start().await;
     mount_query(&server, format!(r#"{{"vulns":[{RUSTSEC},{GHSA}]}}"#)).await;
 
-    let advisories = client(&server, true).query_detail(&query()).await.unwrap();
+    let advisories = client(&server).query_detail(&query()).await.unwrap();
     assert_eq!(advisories.len(), 2);
 
     // A vector but no severity word: the score is computed, the band follows it.
@@ -120,17 +119,11 @@ async fn query_detail_parses_a_cvss_record_and_a_labelled_record() {
 }
 
 #[tokio::test]
-async fn query_detail_filters_ghsa_when_disabled() {
+async fn query_detail_returns_records_from_every_source() {
     let server = MockServer::start().await;
     mount_query(&server, format!(r#"{{"vulns":[{RUSTSEC},{GHSA}]}}"#)).await;
 
-    let excluded = client(&server, false).query_detail(&query()).await.unwrap();
-    assert_eq!(
-        excluded.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
-        vec!["RUSTSEC-2020-0071"]
-    );
-
-    let included = client(&server, true).query_detail(&query()).await.unwrap();
+    let included = client(&server).query_detail(&query()).await.unwrap();
     assert_eq!(included.len(), 2);
 }
 
@@ -143,7 +136,7 @@ async fn query_detail_reports_an_unrated_advisory() {
     )
     .await;
 
-    let advisories = client(&server, false).query_detail(&query()).await.unwrap();
+    let advisories = client(&server).query_detail(&query()).await.unwrap();
     assert_eq!(advisories.len(), 1);
     assert!(advisories[0].severity.is_unrated());
     assert_eq!(advisories[0].severity.score, None);
@@ -166,7 +159,7 @@ async fn query_detail_serves_the_second_call_from_cache() {
         .mount(&server)
         .await;
 
-    let client = client(&server, false);
+    let client = client(&server);
     let first = client.query_detail(&query()).await.unwrap();
     let second = client.query_detail(&query()).await.unwrap();
     assert_eq!(first, second);
@@ -184,7 +177,7 @@ async fn query_detail_skips_the_request_when_the_batch_found_nothing() {
         .mount(&server)
         .await;
 
-    let client = client(&server, false);
+    let client = client(&server);
     let ids = client
         .query_batch(std::slice::from_ref(&query()))
         .await
@@ -219,7 +212,7 @@ async fn query_batch_retries_a_transient_failure() {
         .mount(&server)
         .await;
 
-    let ids = client(&server, false)
+    let ids = client(&server)
         .query_batch(std::slice::from_ref(&query()))
         .await
         .expect("the retry answers");
@@ -238,7 +231,7 @@ async fn query_batch_gives_up_after_three_attempts() {
         .mount(&server)
         .await;
 
-    let result = client(&server, false)
+    let result = client(&server)
         .query_batch(std::slice::from_ref(&query()))
         .await;
     assert!(result.is_err(), "{result:?}");
@@ -266,7 +259,7 @@ async fn query_detail_follows_pagination() {
         .mount(&server)
         .await;
 
-    let advisories = client(&server, true).query_detail(&query()).await.unwrap();
+    let advisories = client(&server).query_detail(&query()).await.unwrap();
     assert_eq!(
         advisories.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(),
         vec!["RUSTSEC-2020-0071", "GHSA-3gxf-9r58-2ghg"]
@@ -294,7 +287,7 @@ async fn query_detail_keeps_only_the_queried_packages_ranges() {
     )
     .await;
 
-    let advisories = client(&server, false).query_detail(&query()).await.unwrap();
+    let advisories = client(&server).query_detail(&query()).await.unwrap();
     let advisory = &advisories[0];
     // The npm entry and the commit-hash range are both gone.
     assert_eq!(advisory.ranges.len(), 1);
@@ -311,10 +304,7 @@ async fn query_detail_surfaces_a_status_error() {
         .mount(&server)
         .await;
 
-    let err = client(&server, false)
-        .query_detail(&query())
-        .await
-        .unwrap_err();
+    let err = client(&server).query_detail(&query()).await.unwrap_err();
     assert!(
         err.to_string().contains("status 500"),
         "unexpected error: {err}"
@@ -324,7 +314,7 @@ async fn query_detail_surfaces_a_status_error() {
 #[tokio::test]
 #[ignore = "hits the network (OSV)"]
 async fn live_query_detail_enriches_a_known_advisory() {
-    let client = OsvClient::new(build_client().unwrap(), true);
+    let client = OsvClient::new(build_client().unwrap());
     let advisories = client.query_detail(&query()).await.unwrap();
 
     assert!(
@@ -363,7 +353,6 @@ async fn a_short_querybatch_response_is_an_error_not_a_clean_bill() {
     let client = OsvClient::with_url(
         build_client().unwrap(),
         format!("{}/v1/querybatch", server.uri()),
-        false,
     );
     let queries = vec![
         OsvQuery {

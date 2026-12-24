@@ -96,8 +96,8 @@ pub struct CheckArgs {
     /// Ignore the on-disk registry cache (always fetch fresh).
     #[arg(long)]
     pub no_cache: bool,
-    /// Include GHSA advisories in the vulnerability scan.
-    #[arg(long)]
+    /// Deprecated and ignored: GHSA advisories are always included.
+    #[arg(long, hide = true)]
     pub include_ghsa: bool,
     /// Output format.
     #[arg(long, value_enum, default_value_t = CheckFormat::Table)]

@@ -46,7 +46,6 @@ struct Settings {
     /// `check` sets it, and only when `[policy] allowed_licenses` needs it.
     licenses: bool,
     cache: bool,
-    include_ghsa: bool,
     fail_on: FailOn,
     unstable: UnstableFilter,
     registry: String,
@@ -96,7 +95,6 @@ fn env_concurrency() -> anyhow::Result<Option<usize>> {
 fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Settings> {
     let env_no_vuln = env_flag("DEPENDABLE_NO_VULN");
     let env_no_cache = env_flag("DEPENDABLE_NO_CACHE");
-    let env_ghsa = env_flag("DEPENDABLE_INCLUDE_GHSA");
     let env_concurrency = env_concurrency()?;
     let env_fail_on = env_override(
         "DEPENDABLE_FAIL_ON",
@@ -121,10 +119,6 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
         check_vuln: cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln,
         licenses: policy_requires_licenses(cfg),
         cache: !args.no_cache && !env_no_cache,
-        // `--include-ghsa` is a flag, so absence is indistinguishable from `false` and
-        // it can only ever widen the scan. OR-ing is therefore the whole contract: any
-        // layer asking for GHSA gets it, and no layer can silently take it away.
-        include_ghsa: args.include_ghsa || cfg.global.include_ghsa || env_ghsa,
         fail_on,
         unstable: args
             .unstable
@@ -170,7 +164,6 @@ impl Engine {
             // License collection costs one metadata request per dependency, so
             // it rides on a `[policy] allowed_licenses` that will consume it.
             .licenses(settings.licenses)
-            .include_ghsa(settings.include_ghsa)
             .osv_url(settings.osv_url.clone())
             .concurrency(settings.concurrency)
             .read_lockfiles(settings.check_lockfile)
@@ -420,6 +413,16 @@ fn progress_sink() -> Arc<dyn Fn(ProgressEvent) + Send + Sync> {
     })
 }
 
+/// Say that a setting which used to hide GitHub's advisories no longer does anything.
+///
+/// Accepted rather than rejected so an existing config keeps loading, and named out loud
+/// because a file saying `include_ghsa = false` now means the opposite of what it says.
+fn warn_include_ghsa(setting: &str) {
+    eprintln!(
+        "warning: {setting} is deprecated and has no effect; GHSA advisories are always included"
+    );
+}
+
 /// The config file read when `--config` is not given.
 const DEFAULT_CONFIG: &str = ".dependable.toml";
 
@@ -443,12 +446,21 @@ fn read_config(named: Option<&Path>) -> anyhow::Result<(PathBuf, Config)> {
         None => PathBuf::from(DEFAULT_CONFIG),
     };
     let cfg = load_config(&path).with_context(|| format!("reading {}", path.display()))?;
+    if cfg.global.include_ghsa.is_some() {
+        warn_include_ghsa(&format!("`include_ghsa` in {}", path.display()));
+    }
+    if std::env::var_os("DEPENDABLE_INCLUDE_GHSA").is_some() {
+        warn_include_ghsa("`DEPENDABLE_INCLUDE_GHSA`");
+    }
     Ok((path, cfg))
 }
 
 /// `dependable check`
 pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     let (config, cfg) = read_config(args.config.as_deref())?;
+    if args.include_ghsa {
+        warn_include_ghsa("`--include-ghsa`");
+    }
     let settings = resolve_check_settings(&args, &cfg)?;
     check_fail_on_is_enforceable(settings.fail_on, settings.check_vuln)?;
     // Both policy steps run before discovery, so a misconfigured gate costs a
@@ -1038,7 +1050,6 @@ fn tui_settings(cfg: &Config) -> Settings {
         check_vuln: cfg.vulnerability.enabled,
         licenses: false,
         cache: true,
-        include_ghsa: cfg.global.include_ghsa,
         fail_on: FailOn::None,
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
@@ -1094,7 +1105,6 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         // answer. Without this it decided what to write from an hour-old cache with no
         // way to bypass it.
         cache: !args.no_cache,
-        include_ghsa: cfg.global.include_ghsa,
         fail_on: FailOn::None,
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
@@ -1250,7 +1260,6 @@ fn resolve_report_settings(
     // scan on here too, rather than disabling it because the variable merely exists.
     let env_no_vuln = env_flag("DEPENDABLE_NO_VULN");
     let env_no_cache = env_flag("DEPENDABLE_NO_CACHE");
-    let env_ghsa = env_flag("DEPENDABLE_INCLUDE_GHSA");
     let env_concurrency = env_concurrency()?;
 
     Ok(Settings {
@@ -1260,7 +1269,6 @@ fn resolve_report_settings(
         check_vuln: cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln,
         licenses: false,
         cache: !env_no_cache,
-        include_ghsa: cfg.global.include_ghsa || env_ghsa,
         // Reserved and unwired: a report exits 0 whatever it finds. Gating a
         // build is `check`'s job, and exit 1 belongs to the policy engine.
         fail_on: FailOn::None,

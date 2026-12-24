@@ -551,64 +551,6 @@ async fn no_cache_forces_a_refetch() {
     );
 }
 
-#[tokio::test]
-async fn ghsa_filtering_respects_include_flag() {
-    let server = MockServer::start().await;
-    mount_index(&server).await;
-    // OSV reports only a GHSA advisory for time (slot 1; serde slot 0 is empty).
-    Mock::given(method("POST"))
-        .and(path("/v1/querybatch"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(r#"{"results":[{},{"vulns":[{"id":"GHSA-aaaa-bbbb-cccc"}]}]}"#),
-        )
-        .mount(&server)
-        .await;
-
-    let osv_url = format!("{}/v1/querybatch", server.uri());
-
-    // Default: GHSA excluded -> the advisory is filtered out, time is not vulnerable.
-    let excluding = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(osv_url.clone())
-        .build()
-        .unwrap();
-    let check = excluding
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    let time = check
-        .results
-        .iter()
-        .find(|r| r.item.name == "time")
-        .unwrap();
-    assert_eq!(time.status, DependencyStatus::UpToDate);
-
-    // include_ghsa(true): the GHSA advisory counts, time is vulnerable.
-    let including = Checker::builder()
-        .http_client(build_client().unwrap())
-        .rust_registry(server.uri(), None)
-        .osv_url(osv_url)
-        .include_ghsa(true)
-        .build()
-        .unwrap();
-    let check = including
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    let time = check
-        .results
-        .iter()
-        .find(|r| r.item.name == "time")
-        .unwrap();
-    assert_eq!(time.status, DependencyStatus::Vulnerable);
-    assert_eq!(
-        time.current_vulnerabilities,
-        vec!["GHSA-aaaa-bbbb-cccc".to_string()]
-    );
-}
-
 /// The OSV batch response that flags `time` (slot 1) and clears `serde` (slot 0).
 const BATCH_FLAGS_TIME: &str = r#"{"results":[{},{"vulns":[{"id":"RUSTSEC-2020-0071"}]}]}"#;
 
@@ -725,7 +667,7 @@ async fn advisory_details_enriches_only_vulnerable_results() {
 }
 
 #[tokio::test]
-async fn advisory_details_respects_include_ghsa() {
+async fn advisory_details_describe_every_id_the_scan_reported() {
     let server = MockServer::start().await;
     mount_index(&server).await;
     Mock::given(method("POST"))
@@ -742,16 +684,13 @@ async fn advisory_details_respects_include_ghsa() {
         .await;
 
     let osv_url = format!("{}/v1/querybatch", server.uri());
-    let build = |include_ghsa: bool| {
-        Checker::builder()
-            .http_client(build_client().unwrap())
-            .rust_registry(server.uri(), None)
-            .osv_url(osv_url.clone())
-            .advisory_details(true)
-            .include_ghsa(include_ghsa)
-            .build()
-            .unwrap()
-    };
+    let checker = Checker::builder()
+        .http_client(build_client().unwrap())
+        .rust_registry(server.uri(), None)
+        .osv_url(osv_url.clone())
+        .advisory_details(true)
+        .build()
+        .unwrap();
     let ids = |check: &dependable_fetch::ManifestCheck| {
         let time = check
             .results
@@ -767,17 +706,7 @@ async fn advisory_details_respects_include_ghsa() {
         )
     };
 
-    // Default: the GHSA record is filtered out of the details exactly as it is
-    // out of the IDs, so the two never disagree.
-    let check = build(false)
-        .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
-        .await
-        .unwrap();
-    let (vulnerabilities, advisories) = ids(&check);
-    assert_eq!(vulnerabilities, vec!["RUSTSEC-2020-0071".to_string()]);
-    assert_eq!(advisories, vec!["RUSTSEC-2020-0071".to_string()]);
-
-    let check = build(true)
+    let check = checker
         .check_manifest(ManifestKind::CargoToml, MANIFEST, Some(LOCK))
         .await
         .unwrap();
@@ -1269,7 +1198,6 @@ async fn a_mixed_case_swift_pin_unions_both_spellings_without_duplicates() {
         .rust_registry("http://127.0.0.1:1".to_string(), None)
         .registryless(Ecosystem::Swift)
         .osv_url(format!("{}/v1/querybatch", server.uri()))
-        .include_ghsa(true)
         .advisory_details(true)
         .disk_cache(false)
         .build()

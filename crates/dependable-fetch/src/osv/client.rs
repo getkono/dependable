@@ -7,6 +7,7 @@
 //! one exact version — one request per package version, not per advisory — and is
 //! only issued when a caller asks for enriched advisories.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,10 @@ const DEFAULT_QUERY_URL: &str = "https://api.osv.dev/v1/query";
 
 /// Maximum version-entries per batch request (PRD §5.6).
 const MAX_BATCH: usize = 500;
+
+/// Maximum pages followed for one batch. Reaching it is an error, never a partial
+/// answer.
+const MAX_PAGES: usize = 100;
 
 /// Maximum detail pages followed for one package version. OSV has never paginated
 /// a single-version query in practice; the bound exists so a server that starts
@@ -84,20 +89,18 @@ pub struct OsvClient {
     query_url: String,
     cache: OsvCache,
     detail_cache: OsvDetailCache,
-    include_ghsa: bool,
 }
 
 impl OsvClient {
     /// A client against the public OSV API.
     #[must_use]
-    pub fn new(client: reqwest::Client, include_ghsa: bool) -> Self {
+    pub fn new(client: reqwest::Client) -> Self {
         Self {
             client,
             batch_url: DEFAULT_BATCH_URL.to_string(),
             query_url: DEFAULT_QUERY_URL.to_string(),
             cache: osv_cache(),
             detail_cache: osv_detail_cache(),
-            include_ghsa,
         }
     }
 
@@ -107,11 +110,7 @@ impl OsvClient {
     /// a mock or a mirror configures both queries at once. Override it with
     /// [`OsvClient::with_query_url`] if the two do not sit side by side.
     #[must_use]
-    pub fn with_url(
-        client: reqwest::Client,
-        batch_url: impl Into<String>,
-        include_ghsa: bool,
-    ) -> Self {
+    pub fn with_url(client: reqwest::Client, batch_url: impl Into<String>) -> Self {
         let batch_url = batch_url.into();
         let query_url = derive_query_url(&batch_url);
         Self {
@@ -120,7 +119,6 @@ impl OsvClient {
             query_url,
             cache: osv_cache(),
             detail_cache: osv_detail_cache(),
-            include_ghsa,
         }
     }
 
@@ -151,59 +149,35 @@ impl OsvClient {
         }
 
         for chunk in pending.chunks(MAX_BATCH) {
-            let body = BatchRequest {
-                queries: chunk
-                    .iter()
-                    .map(|&i| {
-                        let q = &queries[i];
-                        Query {
-                            version: q.version.clone(),
-                            package: Package {
-                                name: q.name.clone(),
-                                ecosystem: q.ecosystem.clone(),
-                            },
-                        }
-                    })
-                    .collect(),
-            };
-
-            let parsed: BatchResponse = crate::retry::with_retry(|| async {
-                let resp = self.client.post(&self.batch_url).json(&body).send().await?;
-                if !resp.status().is_success() {
-                    return Err(FetchError::OsvStatus {
-                        code: resp.status().as_u16(),
-                    });
+            // Every slot starts on its first page. A slot OSV truncated comes round
+            // again with the token it was given, until none is left: a list cut short
+            // is a list with advisories missing, not a shorter list.
+            let mut open: Vec<(usize, Option<String>)> = chunk.iter().map(|&i| (i, None)).collect();
+            let mut ids: HashMap<usize, Vec<String>> = HashMap::new();
+            let mut rounds = 0usize;
+            while !open.is_empty() {
+                rounds += 1;
+                if rounds > MAX_PAGES {
+                    return Err(FetchError::Osv(format!(
+                        "querybatch still had more results after {MAX_PAGES} pages"
+                    )));
                 }
-                resp.json::<BatchResponse>()
-                    .await
-                    .map_err(|e| FetchError::Osv(e.to_string()))
-            })
-            .await?;
-
-            // One result per query, in order, is the API's contract. A short body used
-            // to leave the unanswered slots empty — recorded as "no vulnerabilities" and
-            // written into the cache for ten minutes, so even a retry in the same process
-            // could not recover. A truncated answer is an error, not a clean bill.
-            if parsed.results.len() < chunk.len() {
-                return Err(FetchError::Osv(format!(
-                    "querybatch answered {} of {} queries",
-                    parsed.results.len(),
-                    chunk.len()
-                )));
+                let parsed = self.post_batch(queries, &open).await?;
+                let mut next = Vec::new();
+                for ((i, _), result) in open.into_iter().zip(parsed.results) {
+                    let found = ids.entry(i).or_default();
+                    for vuln in result.vulns {
+                        if !found.contains(&vuln.id) {
+                            found.push(vuln.id);
+                        }
+                    }
+                    if let Some(token) = result.next_page_token.filter(|t| !t.is_empty()) {
+                        next.push((i, Some(token)));
+                    }
+                }
+                open = next;
             }
-
-            for (slot, &i) in chunk.iter().enumerate() {
-                let ids: Vec<String> = parsed
-                    .results
-                    .get(slot)
-                    .map(|r| {
-                        r.vulns
-                            .iter()
-                            .map(|v| v.id.clone())
-                            .filter(|id| self.include_ghsa || !id.starts_with("GHSA-"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+            for (i, ids) in ids {
                 let q = &queries[i];
                 let key = (q.ecosystem.clone(), q.name.clone(), q.version.clone());
                 self.cache.insert(key, ids.clone()).await;
@@ -214,17 +188,61 @@ impl OsvClient {
         Ok(results)
     }
 
+    /// POST one page of a batch: each entry is an index into `queries` and the token
+    /// its previous page ended on.
+    async fn post_batch(
+        &self,
+        queries: &[OsvQuery],
+        open: &[(usize, Option<String>)],
+    ) -> Result<BatchResponse, FetchError> {
+        let body = BatchRequest {
+            queries: open
+                .iter()
+                .map(|(i, page_token)| {
+                    let q = &queries[*i];
+                    Query {
+                        version: q.version.clone(),
+                        package: Package {
+                            name: q.name.clone(),
+                            ecosystem: q.ecosystem.clone(),
+                        },
+                        page_token: page_token.clone(),
+                    }
+                })
+                .collect(),
+        };
+        let parsed: BatchResponse = crate::retry::with_retry(|| async {
+            let resp = self.client.post(&self.batch_url).json(&body).send().await?;
+            if !resp.status().is_success() {
+                return Err(FetchError::OsvStatus {
+                    code: resp.status().as_u16(),
+                });
+            }
+            resp.json::<BatchResponse>()
+                .await
+                .map_err(|e| FetchError::Osv(e.to_string()))
+        })
+        .await?;
+        // One result per query, in order, is the API's contract. Any other count means
+        // the answers cannot be matched to the questions, which is an error and not a
+        // clean bill.
+        if parsed.results.len() != open.len() {
+            return Err(FetchError::Osv(format!(
+                "querybatch answered {} of {} queries",
+                parsed.results.len(),
+                open.len()
+            )));
+        }
+        Ok(parsed)
+    }
+
     /// Fetch the full advisory records for one exact package version.
     ///
     /// One HTTP request per uncached `(ecosystem, name, version)` — OSV returns
     /// every advisory affecting that version in a single response, so this does
     /// not scale with the advisory count. Two cheaper paths come first: an entry
     /// in the detail cache, and an *empty* entry in the ID cache, which already
-    /// proves the version is clean under the identical GHSA filter and so needs
-    /// no request at all.
-    ///
-    /// The same GHSA filter as [`OsvClient::query_batch`] applies, so an enriched
-    /// result never disagrees with the check that produced it.
+    /// proves the version is clean and so needs no request at all.
     ///
     /// # Errors
     /// Returns [`FetchError::Osv`] / [`FetchError::Http`] on request failure.
@@ -268,9 +286,6 @@ impl OsvClient {
                 .map_err(|e| FetchError::Osv(e.to_string()))?;
 
             for vuln in parsed.vulns {
-                if !self.include_ghsa && vuln.id.starts_with("GHSA-") {
-                    continue;
-                }
                 advisories.push(advisory_from_wire(vuln, &query.ecosystem, &query.name));
             }
 
@@ -328,11 +343,8 @@ mod tests {
 
     #[test]
     fn an_explicit_detail_url_overrides_the_derived_one() {
-        let client = OsvClient::with_url(
-            reqwest::Client::new(),
-            "https://api.osv.dev/v1/querybatch",
-            false,
-        );
+        let client =
+            OsvClient::with_url(reqwest::Client::new(), "https://api.osv.dev/v1/querybatch");
         assert_eq!(client.query_url, "https://api.osv.dev/v1/query");
         let client = client.with_query_url("https://elsewhere.test/lookup");
         assert_eq!(client.query_url, "https://elsewhere.test/lookup");

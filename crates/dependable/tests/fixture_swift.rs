@@ -605,7 +605,6 @@ fn live_osv_reports_a_known_vulnerable_swift_package() {
         "check",
         "--manifest",
         manifest.to_str().unwrap(),
-        "--include-ghsa",
         "--format",
         "json",
     ]);

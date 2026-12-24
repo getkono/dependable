@@ -90,7 +90,7 @@ async fn crates_io_alt_registry_strips_sparse_prefix_and_sends_auth() {
 }
 
 #[tokio::test]
-async fn osv_querybatch_aligns_and_filters_ghsa() {
+async fn osv_querybatch_aligns_results_and_keeps_every_source() {
     let server = MockServer::start().await;
     let resp =
         r#"{"results":[{"vulns":[{"id":"RUSTSEC-2020-0001"},{"id":"GHSA-aaaa-bbbb-cccc"}]},{}]}"#;
@@ -103,7 +103,6 @@ async fn osv_querybatch_aligns_and_filters_ghsa() {
     let osv = OsvClient::with_url(
         build_client().unwrap(),
         format!("{}/v1/querybatch", server.uri()),
-        false, // exclude GHSA
     );
     let queries = vec![
         OsvQuery {
@@ -118,7 +117,7 @@ async fn osv_querybatch_aligns_and_filters_ghsa() {
         },
     ];
     let out = osv.query_batch(&queries).await.unwrap();
-    assert_eq!(out[0], vec!["RUSTSEC-2020-0001"]); // GHSA filtered out
+    assert_eq!(out[0], vec!["RUSTSEC-2020-0001", "GHSA-aaaa-bbbb-cccc"]);
     assert!(out[1].is_empty());
 }
 
@@ -570,7 +569,7 @@ async fn live_crates_io_serde_has_versions() {
 #[tokio::test]
 #[ignore = "hits the network (OSV API)"]
 async fn live_osv_known_vulnerable_crate() {
-    let osv = OsvClient::new(build_client().unwrap(), true);
+    let osv = OsvClient::new(build_client().unwrap());
     // `time` 0.2.7 has a well-known advisory (RUSTSEC-2020-0071).
     let queries = vec![OsvQuery {
         ecosystem: "crates.io".into(),

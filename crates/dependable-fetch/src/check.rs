@@ -1851,7 +1851,6 @@ pub struct CheckerBuilder {
     jsr: Option<Arc<dyn RegistryFetcher>>,
     registryless: Vec<Ecosystem>,
     vulnerabilities: bool,
-    include_ghsa: bool,
     advisory_details: bool,
     licenses: bool,
     osv_url: String,
@@ -1875,7 +1874,6 @@ impl Default for CheckerBuilder {
             jsr: None,
             registryless: Vec::new(),
             vulnerabilities: true,
-            include_ghsa: false,
             advisory_details: false,
             licenses: false,
             osv_url: DEFAULT_OSV_BATCH_URL.to_string(),
@@ -1957,12 +1955,6 @@ impl CheckerBuilder {
     /// Enable or disable OSV vulnerability scanning (default: enabled).
     pub fn vulnerabilities(mut self, enabled: bool) -> Self {
         self.vulnerabilities = enabled;
-        self
-    }
-
-    /// Include GHSA-prefixed advisories in vulnerability results (default: false).
-    pub fn include_ghsa(mut self, include: bool) -> Self {
-        self.include_ghsa = include;
         self
     }
 
@@ -2095,13 +2087,9 @@ impl CheckerBuilder {
             );
         }
 
-        let osv = self.vulnerabilities.then(|| {
-            Arc::new(OsvClient::with_url(
-                client.clone(),
-                self.osv_url,
-                self.include_ghsa,
-            ))
-        });
+        let osv = self
+            .vulnerabilities
+            .then(|| Arc::new(OsvClient::with_url(client.clone(), self.osv_url)));
 
         // Resolve the disk cache: enabled + a usable directory (explicit override
         // or the OS default). If no directory resolves, the disk cache is simply off.
