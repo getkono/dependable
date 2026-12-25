@@ -50,6 +50,6 @@ pub use parsers::{
 };
 pub use result::{CheckResult, DependencyStatus, ErrorOrigin};
 pub use semver::{
-    Evaluation, Offered, UnstableFilter, check_version, check_version_for, exact_pin,
-    is_prerelease, to_semver_constraint, try_to_semver_constraint,
+    Evaluation, Offered, UnstableFilter, check_version, check_version_for, exact_declared_version,
+    exact_pin, is_prerelease, to_semver_constraint, try_to_semver_constraint,
 };

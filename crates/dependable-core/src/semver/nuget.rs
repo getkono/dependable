@@ -150,6 +150,44 @@ pub fn discarded_precision(version: &str) -> Vec<u64> {
         .collect()
 }
 
+/// Whether `version` has the shape of a NuGet version: one to four numbers, then an
+/// optional pre-release and build suffix. [`nuget_to_semver`] ignores what follows the
+/// third number.
+#[must_use]
+pub(crate) fn is_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    core.split('.').count() <= 4
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && !version.ends_with(['-', '+'])
+}
+
+/// Whether two spellings name one NuGet release: `4.8`, `4.8.0` and `4.8.0.0` do, and
+/// `4.8.0.1` is another. Case and build metadata make no difference, as in NuGet.
+///
+/// `false` when either cannot be read.
+#[must_use]
+pub fn same_version(a: &str, b: &str) -> bool {
+    let key = |version: &str| {
+        if !is_version(version.trim()) {
+            return None;
+        }
+        let semver = nuget_to_semver(&version.to_ascii_lowercase())?;
+        let parsed = ::semver::Version::parse(&semver).ok()?;
+        // At most the fourth number, where leaving it out means zero.
+        let revision = discarded_precision(version).first().copied().unwrap_or(0);
+        Some((
+            parsed.major,
+            parsed.minor,
+            parsed.patch,
+            revision,
+            parsed.pre,
+        ))
+    };
+    key(a).is_some_and(|a| key(b) == Some(a))
+}
+
 /// Split on the first occurrence of `sep`, returning the head and an optional tail.
 fn split_once(s: &str, sep: char) -> (&str, Option<&str>) {
     match s.split_once(sep) {
@@ -210,6 +248,24 @@ mod tests {
             discarded_precision("1.0.0.4-beta1"),
             discarded_precision("1.0.0.4")
         );
+    }
+
+    #[test]
+    fn one_release_has_several_spellings() {
+        for (a, b, same) in [
+            ("4.8", "4.8.0", true),
+            ("4", "4.0.0.0", true),
+            ("4.8.0-RC1", "4.8-rc1", true),
+            ("4.8.0+abc", "4.8.0", true),
+            ("4.8.0.1", "4.8.0", false),
+            ("4.8.0.1", "4.8.0.2", false),
+            ("4.8.0-rc1", "4.8.0", false),
+            ("4.8", "4.8.1", false),
+            ("$(V)", "$(V)", false),
+        ] {
+            assert_eq!(same_version(a, b), same, "{a} {b}");
+            assert_eq!(same_version(b, a), same, "{b} {a}");
+        }
     }
 
     #[test]

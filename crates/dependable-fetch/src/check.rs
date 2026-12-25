@@ -22,8 +22,9 @@ use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
-    UnstableFilter, WorkspaceRoots, check_version_for, exact_pin, lockfile_items, parse,
-    parse_lockfile, parse_project, resolve_workspace_inheritance, swift_package_name_variants,
+    UnstableFilter, WorkspaceRoots, check_version_for, exact_declared_version, lockfile_items,
+    parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
+    swift_package_name_variants,
 };
 use futures::stream::{self, StreamExt};
 use semver::Version as SemverVersion;
@@ -446,12 +447,15 @@ type LockCache = Arc<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Resolv
 /// The one version of `item` that is known to be in use: the locked one, else an exact
 /// pin. `None` for a range, whose resolution this run never saw.
 ///
+/// It is spelled as declared, which need not be semver: a Maven `1.87` is as exact as a
+/// `1.87.0`. This says which release to look up, not that it can be compared.
+///
 /// A pin counts even where the registry no longer lists it. A release pulled for being
 /// malicious is exactly the one worth asking about, and it is the one that is missing.
 fn exact_version(item: &Item, ecosystem: Ecosystem) -> Option<String> {
     item.locked_version
         .clone()
-        .or_else(|| exact_pin(&item.version_constraint, ecosystem).map(str::to_owned))
+        .or_else(|| exact_declared_version(&item.version_constraint, ecosystem).map(str::to_owned))
 }
 
 /// What the lockfile and the registry configuration say about each result, by index.
@@ -2460,11 +2464,11 @@ fn same_flavour_only(
 
 /// The OSV query for one result, or `None` if there is nothing to ask about.
 ///
-/// The version is the locked one if the lockfile resolved it, else the best
-/// version satisfying the constraint — which is what an unlocked project would
-/// actually install. Shared by the batch scan and the advisory-enrichment pass so
-/// the two produce identical cache keys, and so the advisories describe the exact
-/// version that was flagged.
+/// The version is the locked one if the lockfile resolved it, else the one the
+/// manifest pins, exactly as it is spelled there, else the best version satisfying the
+/// constraint — which is what an unlocked project would actually install. Shared by the
+/// batch scan and the advisory-enrichment pass so the two produce identical cache keys,
+/// and so the advisories describe the exact version that was flagged.
 fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> {
     if !result.item.is_checkable() {
         return Vec::new();
