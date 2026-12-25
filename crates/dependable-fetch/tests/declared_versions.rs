@@ -252,3 +252,60 @@ async fn a_short_nuget_version_finds_the_withdrawn_release_it_names() {
         );
     }
 }
+
+/// A bare NuGet version is a minimum: where it was never published, restore installs a
+/// later release, which is not the one that was looked up.
+#[tokio::test]
+async fn a_nuget_version_that_was_never_published_is_a_gap() {
+    for (declared, detail) in [
+        (
+            "16.0",
+            "the registry has no version 16.0, so NuGet looks for a later one",
+        ),
+        (
+            "16.0.0",
+            "the registry has no version 16.0.0, so NuGet looks for a later one",
+        ),
+        ("[16.0]", "the registry has no version 16.0"),
+        ("[16.0.0]", "the registry has no version 16.0.0"),
+        // The fourth number tells two releases apart.
+        ("[16.0.461.1]", "the registry has no version 16.0.461.1"),
+    ] {
+        let server = server(&["16.0.461", "17.0.0"], &[]).await;
+        let check = check(&server, ManifestKind::Csproj, &csproj(declared)).await;
+        assert_eq!(kinds(&check), [GapKind::NotInRegistry], "{declared}");
+        assert_eq!(check.coverage.gaps()[0].detail, detail);
+        assert_eq!(check.coverage.verified(), 0, "{declared}");
+    }
+}
+
+/// NuGet hides an unlisted release from search and still installs it.
+#[tokio::test]
+async fn an_unlisted_nuget_release_is_not_missing() {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    let index =
+        json!({"items": [{"items": [{"catalogEntry": {"version": "4.8.0", "listed": false}}]}]});
+    Mock::given(method("GET"))
+        .and(path("/v3/registration5-gz-semver2/a/index.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
+        .mount(&server)
+        .await;
+    let check = check(&server, ManifestKind::Csproj, &csproj("4.8")).await;
+    assert_eq!(check.coverage.gaps(), []);
+    assert_eq!(check.coverage.verified(), 1);
+}
+
+/// No answer is not "no such version", and is a gap of its own.
+#[tokio::test]
+async fn a_nuget_registry_that_does_not_answer_is_the_gap() {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    Mock::given(method("GET"))
+        .and(path("/v3/registration5-gz-semver2/a/index.json"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    let check = check(&server, ManifestKind::Csproj, &csproj("4.8")).await;
+    assert_eq!(kinds(&check), [GapKind::RegistryUnavailable]);
+}

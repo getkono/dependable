@@ -548,7 +548,13 @@ fn account_for(
                 ),
             ),
             Some(version) if standing.missing.contains(&i) => {
-                gap(GapKind::NotInRegistry, not_published(version));
+                let mut why = not_published(version);
+                // A bare NuGet version is a minimum, so the build does not fail: it gets
+                // a release that was not looked up.
+                if ecosystem == Ecosystem::CSharp && !item.version_constraint.contains('[') {
+                    why.push_str(", so NuGet looks for a later one");
+                }
+                gap(GapKind::NotInRegistry, why);
             }
             Some(_) if problems.contains_key(&i) => {
                 let (kind, why) = &problems[&i];
@@ -2103,8 +2109,9 @@ fn worth_a_row(result: &CheckResult) -> bool {
 
 /// Whether the registry that listed `listed` for `name` does not have `version`.
 ///
-/// Asked only where versions are compared by their own ecosystem's rules: elsewhere a
-/// different spelling would be taken for a missing release.
+/// Asked only where two spellings of one version can be told from two versions: elsewhere
+/// a different spelling would be taken for a missing release. NuGet's list has every
+/// release, unlisted ones too.
 async fn is_missing(
     fetcher: &Arc<dyn RegistryFetcher>,
     listed: &FetchedVersions,
@@ -2112,7 +2119,7 @@ async fn is_missing(
     name: &str,
     version: &str,
 ) -> bool {
-    has_native_rules(ecosystem)
+    (has_native_rules(ecosystem) || ecosystem == Ecosystem::CSharp)
         && !listed.lists(ecosystem, version)
         // An error here is not an answer, and the list already came back without it.
         && !crate::retry::with_retry(|| fetcher.has_unlisted(name, version))
