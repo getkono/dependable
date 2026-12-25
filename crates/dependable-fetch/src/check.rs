@@ -42,7 +42,9 @@ use crate::go_work::GoWork;
 use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
 use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
 use crate::registries::go_proxy::NEXT_MAJOR;
-use crate::registries::{CratesIoFetcher, FetchedVersions, PackageMetadata, RegistryFetcher};
+use crate::registries::{
+    CratesIoFetcher, FetchedVersions, PackageMetadata, RegistryFetcher, Repository,
+};
 
 /// Default OSV `querybatch` endpoint.
 const DEFAULT_OSV_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
@@ -466,16 +468,88 @@ struct Standing {
     unpublished: HashMap<usize, String>,
     /// The lockfile exists and has nothing for this dependency.
     not_locked: HashSet<usize>,
-    /// The registry answered and does not have the version in use.
-    missing: HashSet<usize>,
+    /// The registry answered and does not have the version in use, in words.
+    missing: HashMap<usize, String>,
+    /// Asked of several repositories, and why it is not known which one has it.
+    unplaced: HashMap<usize, (GapKind, String)>,
     /// The lockfile's own path, for messages.
     lockfile: String,
     /// See [`Origin::lock_unusable`].
     lock_unusable: bool,
 }
 
+impl Standing {
+    /// The results not to look up in advisory data. Where a private repository is listed,
+    /// `private`, a name no repository is known to have may be a private one.
+    fn withheld(&self, private: bool) -> HashSet<usize> {
+        let unplaced = self.unplaced.keys().filter(|_| private);
+        self.unpublished.keys().chain(unplaced).copied().collect()
+    }
+}
+
 fn not_published(version: &str) -> String {
     format!("the registry has no version {version}")
+}
+
+/// [`not_published`], naming the one of `repositories` that has the package. The order
+/// settles where a package comes from, so the version is not looked for in the others.
+fn not_in_repository(
+    repositories: &[Repository],
+    listed: &FetchedVersions,
+    version: &str,
+) -> Option<String> {
+    let at = listed.repository?;
+    let mut why = format!(
+        "{} has this package without version {version}",
+        repositories.get(at)?.host()
+    );
+    if at + 1 < repositories.len() {
+        why.push_str(", and the repositories after it are not asked");
+    }
+    Some(why)
+}
+
+/// Where a package asked of several repositories comes from.
+enum Place {
+    /// A public repository, so advisories published under the name describe it.
+    Public,
+    /// A private one, and what to say about that.
+    Private(String),
+    /// Not known, and why.
+    Unknown(GapKind, String),
+}
+
+/// Which of `repositories` the package comes from, going by what asking them gave.
+fn place(repositories: &[Repository], outcome: Result<&FetchedVersions, &FetchFailure>) -> Place {
+    match outcome {
+        Ok(fetched) => match fetched.repository.and_then(|at| repositories.get(at)) {
+            Some(repository) if repository.is_public() => Place::Public,
+            Some(repository) => Place::Private(from_private(&repository.host())),
+            None => Place::Private(from_private("a private repository")),
+        },
+        Err(failure) if failure.origin == ErrorOrigin::NotFound => Place::Unknown(
+            GapKind::NotInRegistry,
+            "none of the configured repositories has this package".to_owned(),
+        ),
+        Err(failure) => Place::Unknown(
+            GapKind::RegistryUnavailable,
+            format!(
+                "{}, so which repository has this package is not known",
+                failure.message
+            ),
+        ),
+    }
+}
+
+fn from_private(host: &str) -> String {
+    format!("comes from {host}, and advisories describe public packages")
+}
+
+/// Whether what `repositories` do not settle may be a private name.
+fn any_private(repositories: &[Repository]) -> bool {
+    repositories
+        .iter()
+        .any(|repository| !repository.is_public())
 }
 
 /// Record every result as verified or as a gap.
@@ -514,6 +588,10 @@ fn account_for(
             gap(GapKind::UnidentifiedSource, why);
             continue;
         }
+        if let Some((kind, why)) = standing.unplaced.get(&i) {
+            gap(*kind, why.clone());
+            continue;
+        }
         if result.error_origin == ErrorOrigin::NotFound {
             gap(
                 GapKind::NotInRegistry,
@@ -547,8 +625,8 @@ fn account_for(
                     item.version_constraint
                 ),
             ),
-            Some(version) if standing.missing.contains(&i) => {
-                let mut why = not_published(version);
+            Some(_) if standing.missing.contains_key(&i) => {
+                let mut why = standing.missing[&i].clone();
                 // A bare NuGet version is a minimum, so the build does not fail: it gets
                 // a release that was not looked up.
                 if ecosystem == Ecosystem::CSharp && !item.version_constraint.contains('[') {
@@ -740,14 +818,14 @@ impl Checker {
         ecosystem: Ecosystem,
         name: &str,
     ) -> Result<Arc<FetchedVersions>, CheckError> {
-        let key = (ecosystem.osv_name().to_owned(), name.to_owned());
-        if let Some(hit) = self.versions_cache.get(&key).await {
-            return Ok(hit);
-        }
         let fetcher = self
             .registries
             .get(&ecosystem)
             .ok_or(CheckError::UnsupportedEcosystem(ecosystem))?;
+        let key = (default_cache_key(fetcher, name, ecosystem), name.to_owned());
+        if let Some(hit) = self.versions_cache.get(&key).await {
+            return Ok(hit);
+        }
         let versions = Arc::new(fetcher.fetch_versions(name).await?);
         self.versions_cache.insert(key, versions.clone()).await;
         Ok(versions)
@@ -770,18 +848,43 @@ impl Checker {
             return Ok(None);
         };
         // A private package's name is not sent anywhere.
-        if let Some(why) = self.routed_privately(ecosystem, name) {
-            return Ok(Some(Answer {
+        let withheld = |kind, why| {
+            Ok(Some(Answer {
                 advisories: Vec::new(),
-                problem: Some((GapKind::UnidentifiedSource, why)),
-            }));
+                problem: Some((kind, why)),
+            }))
+        };
+        let fetcher = self.registries.get(&ecosystem);
+        let repositories = fetcher.map_or(&[][..], |fetcher| fetcher.repositories());
+        let mut unplaced = None;
+        if let Some(why) = self.withheld_by_name(ecosystem, name) {
+            return withheld(GapKind::UnidentifiedSource, why);
+        }
+        if !repositories.is_empty() {
+            let fetched = match self.fetch_versions(ecosystem, name).await {
+                Ok(fetched) => Ok(fetched),
+                Err(CheckError::Fetch(error)) => Err(FetchFailure::from(&error)),
+                Err(other) => return Err(other),
+            };
+            match place(repositories, fetched.as_deref()) {
+                Place::Public => {}
+                Place::Private(why) => return withheld(GapKind::UnidentifiedSource, why),
+                Place::Unknown(kind, why) if any_private(repositories) => {
+                    return withheld(kind, why);
+                }
+                Place::Unknown(kind, why) => unplaced = Some((kind, why)),
+            }
         }
         let query = OsvQuery {
             ecosystem,
             name: name.to_owned(),
             version: version.to_owned(),
         };
-        Ok(osv.check(&[query]).await?.pop())
+        let answer = osv.check(&[query]).await?.pop();
+        Ok(answer.map(|mut answer| {
+            answer.problem = unplaced.or(answer.problem);
+            answer
+        }))
     }
 
     /// The advisory data every check so far relied on, to print its hash or save it.
@@ -1086,19 +1189,27 @@ impl Checker {
     }
 
     /// Why `name` is not the public registry's package of that name, going by where this
-    /// checker is configured to fetch it from.
+    /// checker is configured to fetch it from, before anything is fetched.
     fn routed_privately(&self, ecosystem: Ecosystem, name: &str) -> Option<String> {
-        let fetcher = self.registries.get(&ecosystem)?;
-        if let Some(why) = fetcher.withheld(name) {
+        if let Some(why) = self.withheld_by_name(ecosystem, name) {
             return Some(why);
+        }
+        let fetcher = self.registries.get(&ecosystem)?;
+        // Only their answers tell: see [`place`].
+        if any_private(fetcher.repositories()) {
+            return Some("may come from a private repository, which was not asked".to_owned());
         }
         let own = fetcher.registry_root_for(name)?;
         let default = fetcher.registry_root()?;
         let public = ecosystem.default_registry();
         (own != default && authority_of(own) != authority_of(public)).then(|| {
-            let host = authority_of(own).unwrap_or_else(|| "a private registry".to_owned());
-            format!("comes from {host}, and advisories describe public packages")
+            from_private(&authority_of(own).unwrap_or_else(|| "a private registry".to_owned()))
         })
+    }
+
+    /// Why the configuration keeps `name` on this machine, wherever it would be fetched from.
+    fn withheld_by_name(&self, ecosystem: Ecosystem, name: &str) -> Option<String> {
+        self.registries.get(&ecosystem)?.withheld(name)
     }
 
     /// Check every package a lockfile holds, declared or not, against known advisories.
@@ -1202,7 +1313,7 @@ impl Checker {
             }
         }
         check.locked_packages = Some(seen.len());
-        let scan = scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashMap::new()).await;
+        let scan = scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashSet::new()).await;
         let problems = match scan {
             Ok(problems) => problems,
             Err(e) => {
@@ -1457,6 +1568,7 @@ impl Checker {
             }
             lockfile_path = Some(project.path);
         }
+        let repositories = fetcher.as_ref().map_or(&[][..], |f| f.repositories());
         for (i, item) in parsed.items.iter().enumerate() {
             if !item.is_checkable() || standing.unpublished.contains_key(&i) {
                 continue;
@@ -1465,6 +1577,8 @@ impl Checker {
                 Some(alias) => Some(format!(
                     "comes from the registry `{alias}`, and advisories describe public packages"
                 )),
+                // Decided below, by which of them answers.
+                None if !repositories.is_empty() => self.withheld_by_name(ecosystem, &item.name),
                 None => self.routed_privately(ecosystem, &item.name),
             };
             standing.unpublished.extend(why.map(|why| (i, why)));
@@ -1512,11 +1626,29 @@ impl Checker {
                         continue;
                     }
                     let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
+                    let Some(outcome) = fetched.get(&(cache_key, item.name.clone())) else {
+                        continue;
+                    };
+                    let outcome = outcome.as_deref();
+                    let from = task_fetcher.repositories();
+                    if !from.is_empty() {
+                        match place(from, outcome) {
+                            Place::Public => {}
+                            Place::Private(why) => {
+                                standing.unpublished.entry(i).or_insert(why);
+                            }
+                            Place::Unknown(kind, why) => {
+                                standing.unplaced.insert(i, (kind, why));
+                            }
+                        }
+                    }
                     if let Some(version) = exact_version(item, ecosystem)
-                        && let Some(Ok(listed)) = fetched.get(&(cache_key, item.name.clone()))
+                        && let Ok(listed) = outcome
                         && is_missing(&task_fetcher, listed, ecosystem, &item.name, &version).await
                     {
-                        standing.missing.insert(i);
+                        let why = not_in_repository(from, listed, &version)
+                            .unwrap_or_else(|| not_published(&version));
+                        standing.missing.insert(i, why);
                     }
                 }
                 let mut results: Vec<CheckResult> = parsed
@@ -1551,11 +1683,10 @@ impl Checker {
                 )
             };
 
+        let withheld = standing.withheld(any_private(repositories));
         let mut vulnerability_scan_failed = false;
         let scan = match &self.osv {
-            Some(osv) => {
-                scan_vulnerabilities(osv, ecosystem, &mut results, &standing.unpublished).await
-            }
+            Some(osv) => scan_vulnerabilities(osv, ecosystem, &mut results, &withheld).await,
             None => Ok(HashMap::new()),
         };
         let problems = scan.unwrap_or_else(|e| {
@@ -1572,7 +1703,7 @@ impl Checker {
             HashMap::new()
         });
         if let Some(osv) = self.osv.as_ref().filter(|_| self.vet_upgrades)
-            && let Err(e) = vet_upgrades(osv, ecosystem, &mut results, &standing.unpublished).await
+            && let Err(e) = vet_upgrades(osv, ecosystem, &mut results, &withheld).await
             && !vulnerability_scan_failed
         {
             coverage.record(
@@ -1677,11 +1808,7 @@ impl Checker {
             );
             return (fetcher.clone(), key);
         }
-        let key = scoped_cache_key(
-            ecosystem.osv_name(),
-            default.registry_root_for(&item.name),
-            ecosystem.default_registry(),
-        );
+        let key = default_cache_key(default, &item.name, ecosystem);
         (default.clone(), key)
     }
 
@@ -1818,7 +1945,8 @@ impl Checker {
             .collect()
             .await;
 
-        let mut unreachable: HashMap<String, UnreachableRegistry> = HashMap::new();
+        let mut unreachable: HashMap<(String, Option<String>), UnreachableRegistry> =
+            HashMap::new();
         for (name, cache_key, result) in fetched {
             if let Err(e) = &result
                 && !e.is_permanent_absence()
@@ -1826,11 +1954,15 @@ impl Checker {
                 // Every task contributed a route, so the lookup always hits; the
                 // fallback is there because losing an entry must degrade to a
                 // less precise report, never to a certified run.
-                let route = routes
+                let mut route = routes
                     .get(&cache_key)
                     .cloned()
                     .unwrap_or_else(|| UnreachableRegistry::new(ecosystem, None));
-                unreachable.insert(cache_key.clone(), route);
+                // Of several repositories, the one that failed.
+                if let FetchError::Repository { repository, .. } = e {
+                    route.root = Some(repository.root().to_owned());
+                }
+                unreachable.insert((cache_key.clone(), route.root.clone()), route);
             }
             out.insert(
                 (cache_key, name),
@@ -2111,7 +2243,8 @@ fn worth_a_row(result: &CheckResult) -> bool {
 ///
 /// Asked only where two spellings of one version can be told from two versions: elsewhere
 /// a different spelling would be taken for a missing release. NuGet's list has every
-/// release, unlisted ones too.
+/// release, unlisted ones too. It is also asked of one of several repositories: another of
+/// them may have the version, and what it serves under this name was never looked at.
 async fn is_missing(
     fetcher: &Arc<dyn RegistryFetcher>,
     listed: &FetchedVersions,
@@ -2119,7 +2252,9 @@ async fn is_missing(
     name: &str,
     version: &str,
 ) -> bool {
-    (has_native_rules(ecosystem) || ecosystem == Ecosystem::CSharp)
+    (has_native_rules(ecosystem)
+        || ecosystem == Ecosystem::CSharp
+        || listed.repository.is_some())
         && !listed.lists(ecosystem, version)
         // An error here is not an answer, and the list already came back without it.
         && !crate::retry::with_retry(|| fetcher.has_unlisted(name, version))
@@ -2173,8 +2308,6 @@ fn without_a_registry(item: &Item) -> CheckResult {
     CheckResult::new(item.clone(), DependencyStatus::Undetermined)
 }
 
-/// Evaluate one parsed item against the fetched version lists, applying the
-/// configured pre-release filter before classification.
 /// The cache key for a lookup that queried `root`: `base` alone when `root` is
 /// `default_root` (or unknown), otherwise `base` scoped by a hash of `root`.
 ///
@@ -2200,6 +2333,29 @@ fn scoped_cache_key(base: &str, root: Option<&str>, default_root: &str) -> Strin
     }
 }
 
+/// The cache key for a lookup of `name` in the ecosystem's own `fetcher`. Several
+/// repositories are scoped by all of them in order, since that decides which one answers.
+fn default_cache_key(
+    fetcher: &Arc<dyn RegistryFetcher>,
+    name: &str,
+    ecosystem: Ecosystem,
+) -> String {
+    let repositories = fetcher.repositories();
+    if repositories.is_empty() {
+        return scoped_cache_key(
+            ecosystem.osv_name(),
+            fetcher.registry_root_for(name),
+            ecosystem.default_registry(),
+        );
+    }
+    let roots: Vec<&str> = repositories.iter().map(Repository::root).collect();
+    let mut hasher = DefaultHasher::new();
+    roots.hash(&mut hasher);
+    format!("{}-{:016x}", ecosystem.osv_name(), hasher.finish())
+}
+
+/// Evaluate one parsed item against the fetched version lists, applying the
+/// configured pre-release filter before classification.
 fn evaluate_item(
     item: &Item,
     fetched: &FetchedMap,
@@ -2539,12 +2695,12 @@ async fn scan_vulnerabilities(
     osv: &OsvClient,
     ecosystem: Ecosystem,
     results: &mut [CheckResult],
-    withheld: &HashMap<usize, String>,
+    withheld: &HashSet<usize>,
 ) -> Result<HashMap<usize, (GapKind, String)>, FetchError> {
     let mut queries = Vec::new();
     let mut index_for = Vec::new();
     for (i, result) in results.iter().enumerate() {
-        if withheld.contains_key(&i) {
+        if withheld.contains(&i) {
             continue;
         }
         for query in osv_queries_for(result, ecosystem) {
@@ -2584,7 +2740,7 @@ async fn vet_upgrades(
     osv: &OsvClient,
     ecosystem: Ecosystem,
     results: &mut [CheckResult],
-    unpublished: &HashMap<usize, String>,
+    withheld: &HashSet<usize>,
 ) -> Result<(), FetchError> {
     let mut queries = Vec::new();
     let mut index_for = Vec::new();
@@ -2592,7 +2748,7 @@ async fn vet_upgrades(
         let mut known = HashMap::new();
         let offered = [&result.latest_compatible, &result.latest_available];
         for version in offered.into_iter().flatten() {
-            if unpublished.contains_key(&i) || result.item.source == PackageSource::Jsr {
+            if withheld.contains(&i) || result.item.source == PackageSource::Jsr {
                 // No advisory describes it, and its name may be private.
                 known.insert(version.clone(), Vec::new());
             } else {

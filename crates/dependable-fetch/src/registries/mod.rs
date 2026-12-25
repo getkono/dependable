@@ -29,6 +29,7 @@ pub mod nuget;
 pub mod packagist;
 pub mod pub_dev;
 pub mod pypi;
+mod repository;
 
 pub use crates_io::CratesIoFetcher;
 pub use go_proxy::GoProxyFetcher;
@@ -40,6 +41,7 @@ pub use nuget::NuGetFetcher;
 pub use packagist::PackagistFetcher;
 pub use pub_dev::PubDevFetcher;
 pub use pypi::PyPiFetcher;
+pub use repository::Repository;
 
 /// How a registry classifies an owner.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -190,6 +192,10 @@ pub struct FetchedVersions {
     /// Available feature-flag names for the newest version, where the registry
     /// exposes them (crates.io). Empty otherwise; surfaced by `list --features`.
     pub features: Vec<String>,
+    /// Which of [`RegistryFetcher::repositories`] answered, by position. `None` for a
+    /// fetcher that asks one registry.
+    #[serde(default)]
+    pub repository: Option<usize>,
 }
 
 impl FetchedVersions {
@@ -216,6 +222,13 @@ impl FetchedVersions {
     #[must_use]
     pub fn with_features(mut self, features: Vec<String>) -> Self {
         self.features = features;
+        self
+    }
+
+    /// Say which of [`RegistryFetcher::repositories`] answered.
+    #[must_use]
+    pub fn from_repository(mut self, position: usize) -> Self {
+        self.repository = Some(position);
         self
     }
 
@@ -371,6 +384,18 @@ pub trait RegistryFetcher: Send + Sync {
     fn registry_root_for(&self, name: &str) -> Option<&str> {
         let _ = name;
         self.registry_root()
+    }
+
+    /// The repositories this fetcher asks in order, taking each package from the first that
+    /// has it. Empty for a fetcher that asks one registry about a name.
+    ///
+    /// Whether a name is private is then known only from the answer, so a fetcher that
+    /// returns any must say which one gave it ([`FetchedVersions::from_repository`]), and
+    /// report one that did not answer as [`FetchError::Repository`]. A package of a
+    /// repository that is not [public](Repository::is_public) is never looked up in advisory
+    /// data. The list and its order also scope the cache.
+    fn repositories(&self) -> &[Repository] {
+        &[]
     }
 }
 

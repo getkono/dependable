@@ -1,0 +1,421 @@
+//! Several Maven repositories, asked in order. What the answer means depends on which one
+//! gave it: only a package of a public repository is looked up in advisory data.
+//!
+//! The public repositories are reached through a local proxy, under their real addresses.
+
+mod support;
+
+use std::path::Path;
+use std::sync::Arc;
+
+use dependable_fetch::core::{DependencyStatus, GapKind, ManifestKind};
+use dependable_fetch::{Checker, Ecosystem, ManifestCheck, MavenCentralFetcher};
+use serde_json::Value;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+const CENTRAL: &str = "http://repo1.maven.org/maven2";
+const GOOGLE: &str = "http://dl.google.com/dl/android/maven2";
+
+fn metadata(versions: &[&str]) -> ResponseTemplate {
+    let listed: String = versions
+        .iter()
+        .map(|v| format!("<version>{v}</version>"))
+        .collect();
+    ResponseTemplate::new(200).set_body_string(format!(
+        "<metadata><versioning><versions>{listed}</versions></versioning></metadata>"
+    ))
+}
+
+fn status(code: u16) -> ResponseTemplate {
+    ResponseTemplate::new(code)
+}
+
+/// Answer for `g:<artifact>` in the repository at `root`, a URL or a path.
+async fn serve(server: &MockServer, root: &str, artifact: &str, answer: ResponseTemplate) {
+    let under = match root.split_once("://") {
+        Some((_, rest)) => &rest[rest.find('/').unwrap_or(rest.len())..],
+        None => root,
+    };
+    Mock::given(method("GET"))
+        .and(path(format!("{under}/g/{artifact}/maven-metadata.xml")))
+        .respond_with(answer)
+        .mount(server)
+        .await;
+}
+
+/// A stand-in for the internet: advisories, and whatever [`serve`] adds.
+async fn internet() -> MockServer {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    server
+}
+
+fn client(server: &MockServer) -> reqwest::Client {
+    // Only the two public hosts go through the proxy; the rest is on this machine.
+    let to = server.uri();
+    let proxy = reqwest::Proxy::custom(move |url| {
+        url.host_str()
+            .is_some_and(|host| host != "127.0.0.1")
+            .then(|| to.clone())
+    });
+    reqwest::Client::builder().proxy(proxy).build().unwrap()
+}
+
+fn checker(server: &MockServer, repositories: &[&str], cache: Option<&Path>) -> Checker {
+    let client = client(server);
+    let maven = MavenCentralFetcher::with_registries(client.clone(), repositories.iter().copied());
+    let mut builder = Checker::builder()
+        .http_client(client)
+        .registry(Ecosystem::Jvm, Arc::new(maven))
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .disk_cache(cache.is_some());
+    if let Some(dir) = cache {
+        builder = builder.disk_cache_dir(dir.to_path_buf());
+    }
+    builder.build().unwrap()
+}
+
+/// A catalog of `(artifact, version)` in the group `g`.
+fn catalog(libraries: &[(&str, &str)]) -> String {
+    let mut out = "[libraries]\n".to_owned();
+    for (name, version) in libraries {
+        out.push_str(&format!(
+            "{name} = {{ module = \"g:{name}\", version = \"{version}\" }}\n"
+        ));
+    }
+    out
+}
+
+async fn check(checker: &Checker, libraries: &[(&str, &str)]) -> ManifestCheck {
+    checker
+        .check_manifest(
+            ManifestKind::GradleVersionCatalog,
+            &catalog(libraries),
+            None,
+        )
+        .await
+        .unwrap()
+}
+
+/// Every name the advisory source was asked about.
+async fn names_sent_to_osv(server: &MockServer) -> Vec<String> {
+    let mut names = Vec::new();
+    for request in server.received_requests().await.unwrap() {
+        if request.url.path() != "/v1/querybatch" {
+            continue;
+        }
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        for query in body["queries"].as_array().unwrap() {
+            names.push(query["package"]["name"].as_str().unwrap().to_owned());
+        }
+    }
+    names
+}
+
+/// How many requests the repository at `root` got.
+async fn asked(server: &MockServer, root: &str) -> usize {
+    let under = |request: &&Request| request.url.path().starts_with(root);
+    let all = server.received_requests().await.unwrap();
+    all.iter().filter(under).count()
+}
+
+fn gaps(check: &ManifestCheck) -> Vec<(GapKind, Option<&str>, &str)> {
+    check
+        .coverage
+        .gaps()
+        .iter()
+        .map(|gap| {
+            let package = gap.package.as_ref().map(|p| p.name.as_str());
+            (gap.kind, package, gap.detail.as_str())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_catalog_split_over_two_public_repositories_is_verified() {
+    let net = internet().await;
+    serve(&net, GOOGLE, "appcompat", metadata(&["1.7.0"])).await;
+    serve(&net, CENTRAL, "junit", metadata(&["4.13.2"])).await;
+    for order in [[CENTRAL, GOOGLE], [GOOGLE, CENTRAL]] {
+        let check = check(
+            &checker(&net, &order, None),
+            &[("appcompat", "1.7.0"), ("junit", "4.13.2")],
+        )
+        .await;
+        assert_eq!(gaps(&check), [], "{order:?}");
+        assert_eq!(check.coverage.verified(), 2, "{order:?}");
+        let sent = names_sent_to_osv(&net).await;
+        assert!(sent.iter().any(|n| n == "g:appcompat"), "{sent:?}");
+        assert!(sent.iter().any(|n| n == "g:junit"), "{sent:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_coordinate_no_repository_has_is_a_gap() {
+    let net = internet().await;
+    let check = check(
+        &checker(&net, &[CENTRAL, GOOGLE], None),
+        &[("misspelt", "1.0.0")],
+    )
+    .await;
+    assert_eq!(
+        gaps(&check),
+        [(
+            GapKind::NotInRegistry,
+            Some("g:misspelt"),
+            "none of the configured repositories has this package"
+        )]
+    );
+    assert_eq!(check.coverage.verified(), 0);
+    assert!(!check.registry_unreachable);
+}
+
+#[tokio::test]
+async fn a_package_in_the_first_repository_is_not_looked_up_in_the_second() {
+    let net = internet().await;
+    serve(&net, "/a", "x", metadata(&["1.0.0"])).await;
+    serve(&net, "/b", "x", metadata(&["1.0.0", "9.0.0"])).await;
+    let (a, b) = (format!("{}/a", net.uri()), format!("{}/b", net.uri()));
+    let first = check(&checker(&net, &[&a, &b], None), &[("x", "1.0.0")]).await;
+    assert_eq!(first.results[0].status, DependencyStatus::UpToDate);
+    assert_eq!((asked(&net, "/a").await, asked(&net, "/b").await), (1, 0));
+
+    let second = check(&checker(&net, &[&b, &a], None), &[("x", "1.0.0")]).await;
+    assert_eq!(second.results[0].latest_available.as_deref(), Some("9.0.0"));
+    assert_eq!((asked(&net, "/a").await, asked(&net, "/b").await), (1, 1));
+}
+
+/// The first repository might be the one that serves the package, so what a later one says
+/// about it proves nothing.
+#[tokio::test]
+async fn a_failure_in_the_first_is_not_hidden_by_the_second() {
+    for (answer, says) in [
+        (status(401), "401"),
+        (status(403), "403"),
+        (status(503), "503"),
+        (
+            ResponseTemplate::new(200).set_body_string("<html>"),
+            "decode",
+        ),
+        (metadata(&[]), "no versions"),
+    ] {
+        let net = internet().await;
+        serve(&net, GOOGLE, "x", answer).await;
+        serve(&net, CENTRAL, "x", metadata(&["1.0.0"])).await;
+        let check = check(&checker(&net, &[GOOGLE, CENTRAL], None), &[("x", "1.0.0")]).await;
+        assert_eq!(check.coverage.verified(), 0, "{says}");
+        assert_eq!(asked(&net, "/maven2").await, 0, "{says}");
+        let found = gaps(&check);
+        assert!(
+            found.iter().all(|g| g.0 == GapKind::RegistryUnavailable),
+            "{found:?}"
+        );
+        let own = found.iter().find(|g| g.1 == Some("g:x")).expect(says);
+        assert!(own.2.starts_with("dl.google.com: "), "{own:?}");
+        assert!(own.2.contains(says), "{own:?}");
+        // The one that failed is named, not the first or the default.
+        assert_eq!(check.unreachable_registries.len(), 1);
+        assert_eq!(
+            check.unreachable_registries[0].root.as_deref(),
+            Some(GOOGLE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreachable_later_repository_is_not_no_such_package() {
+    let net = internet().await;
+    serve(&net, CENTRAL, "junit", metadata(&["4.13.2"])).await;
+    // Nothing listens on port 1.
+    let check = check(
+        &checker(&net, &[CENTRAL, "http://127.0.0.1:1/m"], None),
+        &[("junit", "4.13.2"), ("x", "1.0.0")],
+    )
+    .await;
+    assert_eq!(check.coverage.verified(), 1);
+    assert!(
+        gaps(&check)
+            .iter()
+            .all(|g| g.0 == GapKind::RegistryUnavailable),
+        "{:?}",
+        gaps(&check)
+    );
+    assert_eq!(
+        check.unreachable_registries[0].root.as_deref(),
+        Some("http://127.0.0.1:1/m")
+    );
+    // A private repository did not answer, so the name may be private.
+    let sent = names_sent_to_osv(&net).await;
+    assert!(!sent.contains(&"g:x".to_owned()), "{sent:?}");
+}
+
+/// Which repository serves a package is settled by the first that has it, so a version only
+/// a later one has is not the version this build would get.
+#[tokio::test]
+async fn a_version_only_a_later_repository_has_is_a_gap() {
+    let net = internet().await;
+    serve(&net, GOOGLE, "x", metadata(&["1.0.0"])).await;
+    serve(&net, CENTRAL, "x", metadata(&["2.0.0"])).await;
+    let check = check(&checker(&net, &[GOOGLE, CENTRAL], None), &[("x", "2.0.0")]).await;
+    assert_eq!(
+        gaps(&check),
+        [(
+            GapKind::NotInRegistry,
+            Some("g:x"),
+            "dl.google.com has this package without version 2.0.0, and the repositories after \
+             it are not asked"
+        )]
+    );
+    assert_eq!(check.coverage.verified(), 0);
+}
+
+#[tokio::test]
+async fn a_name_a_private_repository_answered_never_reaches_osv() {
+    let net = internet().await;
+    serve(&net, "/corp", "secret", metadata(&["1.0.0", "2.0.0"])).await;
+    serve(&net, CENTRAL, "junit", metadata(&["4.13.2"])).await;
+    let corp = format!("{}/corp", net.uri());
+    let private = corp.replace("http://", "http://ci:hunter2@");
+    for order in [[private.as_str(), CENTRAL], [CENTRAL, private.as_str()]] {
+        let checker = checker(&net, &order, None);
+        let check = check(&checker, &[("secret", "1.0.0"), ("junit", "4.13.2")]).await;
+        assert_eq!(check.coverage.verified(), 1, "{order:?}");
+        let host = corp.trim_start_matches("http://").trim_end_matches("/corp");
+        assert_eq!(
+            gaps(&check),
+            [(
+                GapKind::UnidentifiedSource,
+                Some("g:secret"),
+                format!("comes from {host}, and advisories describe public packages").as_str()
+            )],
+            "{order:?}"
+        );
+        assert!(!format!("{check:?}").contains("hunter2"));
+        // The terminal UI asks about one package at a time.
+        let answer = checker
+            .scan_package(Ecosystem::Jvm, "g:secret", "1.0.0")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.problem.unwrap().0, GapKind::UnidentifiedSource);
+        let sent = names_sent_to_osv(&net).await;
+        assert!(sent.contains(&"g:junit".to_owned()), "{sent:?}");
+        assert!(!sent.contains(&"g:secret".to_owned()), "{sent:?}");
+    }
+    // Listed first, the private repository also keeps the name from the public one.
+    let to_central = net.received_requests().await.unwrap();
+    let leaked = to_central
+        .iter()
+        .filter(|r| r.url.path() == "/maven2/g/secret/maven-metadata.xml")
+        .count();
+    assert_eq!(leaked, 1, "only the run that lists Central first asks it");
+}
+
+#[tokio::test]
+async fn an_unresolved_name_is_not_sent_where_a_private_repository_is_listed() {
+    let net = internet().await;
+    serve(&net, "/corp", "failing", status(403)).await;
+    serve(&net, CENTRAL, "failing", metadata(&["1.0.0"])).await;
+    let corp = format!("{}/corp", net.uri());
+    let checker = checker(&net, &[&corp, CENTRAL], None);
+    let check = check(&checker, &[("nowhere", "1.0.0"), ("failing", "1.0.0")]).await;
+    assert_eq!(check.coverage.verified(), 0);
+    for (name, kind) in [
+        ("g:nowhere", GapKind::NotInRegistry),
+        ("g:failing", GapKind::RegistryUnavailable),
+    ] {
+        assert!(
+            gaps(&check)
+                .iter()
+                .any(|g| (g.0, g.1) == (kind, Some(name))),
+            "{:?}",
+            gaps(&check)
+        );
+        let answer = checker
+            .scan_package(Ecosystem::Jvm, name, "1.0.0")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.problem.unwrap().0, kind);
+    }
+    assert_eq!(names_sent_to_osv(&net).await, Vec::<String>::new());
+    assert_eq!(
+        asked(&net, "/maven2/g/failing").await,
+        0,
+        "a failure does not send the name on to a public host"
+    );
+}
+
+/// One repository stands in for Maven Central, in either spelling: an exact version is
+/// looked up in advisory data, whatever its host.
+#[tokio::test]
+async fn one_repository_is_treated_as_it_always_was() {
+    let net = internet().await;
+    serve(&net, "/mirror", "x", metadata(&["1.0.0"])).await;
+    let root = format!("{}/mirror", net.uri());
+    let slash = format!("{root}/");
+    for list in [vec![root.as_str()], vec![root.as_str(), slash.as_str()]] {
+        let check = check(
+            &checker(&net, &list, None),
+            &[("x", "1.0.0"), ("gone", "1.0.0")],
+        )
+        .await;
+        assert_eq!(check.coverage.verified(), 1, "{list:?}");
+        assert_eq!(
+            gaps(&check),
+            [(
+                GapKind::NotInRegistry,
+                Some("g:gone"),
+                "the registry has no such package"
+            )]
+        );
+        assert!(names_sent_to_osv(&net).await.contains(&"g:x".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn no_repository_means_maven_central() {
+    let net = internet().await;
+    let none = MavenCentralFetcher::with_registries(client(&net), Vec::<String>::new());
+    let default = MavenCentralFetcher::new(client(&net));
+    use dependable_fetch::RegistryFetcher as _;
+    assert!(none.registry_root().is_some());
+    assert_eq!(none.registry_root(), default.registry_root());
+}
+
+/// The answer depends on the whole list and its order, so each list has its own entries.
+#[tokio::test]
+async fn the_disk_cache_keeps_different_lists_apart() {
+    let net = internet().await;
+    let dir = tempfile::tempdir().unwrap();
+    serve(&net, "/a", "x", metadata(&["1.0.0"])).await;
+    serve(&net, "/b", "x", metadata(&["1.0.0", "2.0.0"])).await;
+    let (a, b) = (format!("{}/a", net.uri()), format!("{}/b", net.uri()));
+    let lists: [(&[&str], &str); 5] = [
+        (&[&a], "1.0.0"),
+        (&[&a, &b], "1.0.0"),
+        (&[&b, &a], "2.0.0"),
+        (&[&b], "2.0.0"),
+        (&[&a, &b, CENTRAL], "1.0.0"),
+    ];
+    let mut requests = 0;
+    for (list, newest) in lists {
+        for _ in 0..2 {
+            let check = check(&checker(&net, list, Some(dir.path())), &[("x", "1.0.0")]).await;
+            assert_eq!(
+                check.results[0].latest_available.as_deref(),
+                Some(newest),
+                "{list:?}"
+            );
+            // Which repository answered is remembered with the answer.
+            assert_eq!(check.coverage.verified(), usize::from(list.len() == 1));
+        }
+        requests += 1;
+        assert_eq!(
+            asked(&net, "/a").await + asked(&net, "/b").await,
+            requests,
+            "{list:?} is fetched once and then read back"
+        );
+    }
+}

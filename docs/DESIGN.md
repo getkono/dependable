@@ -46,12 +46,41 @@ advisory requests and refuses packages it does not cover. Registry lookups still
 those OSV's answer is used without a second opinion. That is one reason they are
 experimental.
 
+## Several Maven repositories
+
+`[jvm] registry` may be a list, asked in order for each package.
+
+- **The first that has the package serves it**, as in Gradle, and no later one is asked.
+- **Only "no such package" moves on to the next.** A timeout, a refusal, an error status or an
+  unreadable answer ends the lookup, and the package is a gap naming that repository. It may be
+  the one that serves the package, so a later answer would prove nothing.
+- **No repository has it:** a gap, as with one.
+- **The first that has the package lacks the declared version:** a gap, and the others are not
+  asked. Gradle would go on to look for an exact version in them. That could be another
+  publisher's package under the same name, so it is not taken as verified. Put the repository
+  that has the version first.
+- An empty list is an error. A repeated address counts once. A list of one is the same as the
+  plain form.
+
+The cache keeps answers for each list, in its order, apart.
+
 ## Privacy
 
 Package names go to their registry and to OSV. Packages from a private registry, a git
 repository or a local path are never sent to OSV, nor are names routed elsewhere by
 `.npmrc`, Cargo config, a Python index or `GOPRIVATE`. They are listed as not verified. A
 scanned project's own `.npmrc` cannot read your environment unless you run from inside it.
+
+A single registry set in `.dependable.toml` is taken for a mirror of the public one, so its
+names do go to OSV. In a list of Maven repositories, each is judged by its own address. Maven
+Central and Google's repository are public, unless the address has credentials, a port or
+another path, and every other is private. The repository that answered decides:
+
+- A package from a private one is never sent to OSV.
+- When the list has a private one, a name that no repository has, or that one failed to answer
+  for, may be private, so it is not sent either.
+- Each name goes to the repositories in order until one answers for it. A public repository
+  listed before a private one is therefore asked about private names. List private ones first.
 
 ## Adding an ecosystem
 
