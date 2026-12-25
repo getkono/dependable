@@ -1305,9 +1305,343 @@ impl Checker {
                     Route::ByAnswer => self
                         .registries
                         .get(&ecosystem)
-                        .is_some_and(|f| any_private(f.repositories()))
+                        .is_some_and(|fetcher| any_private(fetcher.repositories()))
                         .then(|| "may come from a private repository".to_owned()),
-                });
+                }
+            });
+            if !seen.insert((&package.name, version)) && why.is_none() {
+                continue;
+            }
+            let gap = |kind, why| {
+                Gap::new(kind, place.as_str(), why)
+                    .in_ecosystem(ecosystem)
+                    .for_package(&package.name, package.version.clone())
+            };
+            match (why, version) {
+                (Some(why), _) => check.coverage.record(gap(GapKind::UnidentifiedSource, why)),
+                (None, None) => check.coverage.record(gap(
+                    GapKind::NoExactVersion,
+                    "the lockfile records no version for it".to_owned(),
+                )),
+                (None, Some(_)) => {
+                    let mut item = Item::locked(&package.name, package.version.clone());
+                    if direct(&lock, i) {
+                        item.kind = DependencyKind::Normal;
+                    }
+                    at.push(i);
+                    check
+                        .results
+                        .push(CheckResult::new(item, DependencyStatus::Undetermined));
+                }
+            }
+        }
+        check.locked_packages = Some(seen.len());
+        let scan = scan_vulnerabilities(osv, ecosystem, &mut check.results, &HashSet::new()).await;
+        let problems = match scan {
+            Ok(problems) => problems,
+            Err(e) => {
+                check.vulnerability_scan_failed = true;
+                check.results.clear();
+                check.coverage.record(
+                    Gap::new(
+                        GapKind::AdvisoriesUnavailable,
+                        place.as_str(),
+                        format!("the vulnerability scan did not complete: {e}"),
+                    )
+                    .in_ecosystem(ecosystem),
+                );
+                return Ok(check);
+            }
+        };
+        let missing = self.find_withdrawn(ecosystem, &mut check, &place).await;
+        let chains = lock.chains();
+        for (row, (result, &i)) in check.results.iter_mut().zip(&at).enumerate() {
+            let name = &result.item.name;
+            let version = result.item.locked_version.as_deref().unwrap_or_default();
+            match problems.get(&row) {
+                Some((kind, why)) => check.coverage.record(
+                    Gap::new(*kind, place.as_str(), why)
+                        .in_ecosystem(ecosystem)
+                        .for_package(name, Some(version.to_owned())),
+                ),
+                None if missing.contains(&row) => check.coverage.record(
+                    Gap::new(
+                        GapKind::NotInRegistry,
+                        place.as_str(),
+                        not_published(version),
+                    )
+                    .in_ecosystem(ecosystem)
+                    .for_package(name, Some(version.to_owned())),
+                ),
+                None => check.coverage.verify(ecosystem, name, version),
+            }
+            if !worth_a_row(result) {
+                continue;
+            }
+            result.via = chains.to(&lock, i);
+            if result.status != DependencyStatus::Vulnerable {
+                result.status = DependencyStatus::Notice;
+            }
+        }
+        check.results.retain(worth_a_row);
+        Ok(check)
+    }
+
+    /// Mark each locked package whose version was withdrawn, and return the rows whose
+    /// version the registry does not have at all.
+    async fn find_withdrawn(
+        &self,
+        ecosystem: Ecosystem,
+        check: &mut ManifestCheck,
+        place: &str,
+    ) -> HashSet<usize> {
+        let mut missing = HashSet::new();
+        let Some(fetcher) = self
+            .registries
+            .get(&ecosystem)
+            .filter(|_| has_native_rules(ecosystem))
+        else {
+            return missing;
+        };
+        let mut seen = HashSet::new();
+        let tasks: Vec<FetchTask> = check
+            .results
+            .iter()
+            .filter(|result| seen.insert(result.item.name.clone()))
+            .map(|result| {
+                let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
+                FetchTask {
+                    name: result.item.name.clone(),
+                    fetcher,
+                    cache_key,
+                }
+            })
+            .collect();
+        let (fetched, unreachable) = self.fetch_all(tasks, ecosystem).await;
+        for registry in &unreachable {
+            check.coverage.record(
+                Gap::new(
+                    GapKind::RegistryUnavailable,
+                    place,
+                    format!("the {} registry did not answer", registry.label()),
+                )
+                .in_ecosystem(ecosystem),
+            );
+        }
+        check.registry_unreachable = !unreachable.is_empty();
+        check.unreachable_registries = unreachable;
+        for (row, result) in check.results.iter_mut().enumerate() {
+            let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
+            let name = &result.item.name;
+            let version = result.item.locked_version.as_deref().unwrap_or_default();
+            match fetched.get(&(cache_key, name.clone())) {
+                Some(Ok(listed)) => {
+                    if is_missing(&fetcher, listed, ecosystem, name, version).await {
+                        missing.insert(row);
+                    }
+                    result.withdrawn = listed.withdrawal(ecosystem, version).map(str::to_owned);
+                }
+                Some(Err(failure)) if failure.origin == ErrorOrigin::NotFound => {
+                    missing.insert(row);
+                }
+                // The registry did not answer, which is recorded above.
+                _ => {}
+            }
+        }
+        missing
+    }
+
+    async fn check_inner(
+        &self,
+        kind: ManifestKind,
+        manifest: &str,
+        lockfile: Option<LockInput>,
+        workspace: WorkspaceContext,
+        origin: Origin,
+    ) -> Result<ManifestCheck, CheckError> {
+        let Origin {
+            path,
+            manifest: manifest_label,
+            mut coverage,
+            lock_unusable,
+            go_work,
+            catalogs,
+        } = origin;
+        let ecosystem = kind.ecosystem();
+        // An ecosystem that publishes **no registry at all** is not an unsupported
+        // one: there is nothing to register, and its dependencies are still worth
+        // scanning for vulnerabilities. Returning `UnsupportedEcosystem` here would
+        // drop the manifest before the OSV scan ran, which is the whole feature
+        // silently absent.
+        //
+        // Every other ecosystem keeps the contract it has always had, and that is
+        // the point of asking [`Ecosystem::has_registry`] rather than merely
+        // observing that no fetcher is registered: a *config-disabled* ecosystem
+        // has a registry and is switched off, so it must still be skipped with
+        // "is not enabled or not yet supported" rather than half-checked.
+        let fetcher = match self.registries.get(&ecosystem) {
+            Some(fetcher) => Some(fetcher.clone()),
+            None if !ecosystem.has_registry() && self.registryless.contains(&ecosystem) => None,
+            None => return Err(CheckError::UnsupportedEcosystem(ecosystem)),
+        };
+
+        let mut parsed = if kind == ManifestKind::PackageJson {
+            parse_with_catalogs(manifest, &catalogs)?
+        } else {
+            parse(kind, manifest)?
+        };
+        if let Some(go_work) = &go_work {
+            go_work.apply(&mut parsed.items);
+        }
+
+        // Fill in what the workspace root declares, before anything asks which items are
+        // checkable — an unresolved `dep.workspace = true` states no version, so it would
+        // otherwise be skipped exactly as a `path` entry is. The resolved item keeps
+        // `PackageSource::Inherited`, which is what keeps `fix` off a span that means
+        // nothing in this file.
+        let mut warnings = Vec::new();
+        warnings.extend(std::mem::take(&mut parsed.notices));
+        let beside = |name: &String| path.as_ref().map(|path| path.with_file_name(name));
+        let includes: Vec<PathBuf> = parsed.includes.iter().filter_map(beside).collect();
+        if kind == ManifestKind::RequirementsTxt {
+            let mut limits: Vec<PathBuf> = parsed.constraints.iter().filter_map(beside).collect();
+            // `pip-compile` writes what `requirements.in` resolves to beside it.
+            limits.extend(
+                path.iter()
+                    .filter(|path| path.extension().is_some_and(|e| e == "in"))
+                    .map(|path| path.with_extension("txt"))
+                    .filter(|path| path.is_file()),
+            );
+            for gap in apply_pins(&mut parsed.items, &limits) {
+                coverage.record(gap.in_ecosystem(ecosystem));
+            }
+        }
+        let python = parsed
+            .requires_python
+            .as_deref()
+            .and_then(Constraint::parse);
+        for mut gap in std::mem::take(&mut parsed.gaps) {
+            gap.path.clone_from(&manifest_label);
+            coverage.record(gap.in_ecosystem(ecosystem));
+        }
+        match &workspace {
+            WorkspaceContext::Found(root, declarations) => {
+                // The resolved names are the caller's business; the annotated items are ours.
+                let _ = resolve_workspace_inheritance(&mut parsed.items, declarations);
+                warnings.extend(undeclared_inheritance(&parsed.items, root));
+            }
+            WorkspaceContext::NotFound => {
+                warnings.extend(detached_inheritance(&parsed.items, kind));
+            }
+            // Nothing was walked, so nothing is known about what sits above this
+            // content — least of all that there is nothing. The entry still reports
+            // `Undetermined`; what it does not do is explain that with a search that
+            // never ran.
+            WorkspaceContext::Unsearched => {}
+        }
+
+        let mut standing = Standing {
+            lock_unusable,
+            ..Standing::default()
+        };
+        let mut lockfile_path = None;
+        if let Some(LockInput { project, pins }) = lockfile {
+            standing.lockfile = project
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Some(pins) = pins {
+                // The one lockfile that *is* the dependency list: its manifest is a
+                // program this crate declines to read. Appending keeps the rule that a
+                // lockfile never removes what a manifest declared.
+                parsed.items.extend(pins);
+            } else {
+                let mirror = fetcher.as_ref().and_then(|f| f.registry_root());
+                let located = project.annotate(&mut parsed.items, ecosystem);
+                for (i, located) in located.into_iter().enumerate() {
+                    match located.map(|at| &project.lock.packages[at]) {
+                        // Cargo takes a crate from a path only where the manifest says so,
+                        // and this one does not: a `[patch]` put local code in its place.
+                        Some(LockedPackage { source: None, .. })
+                            if ecosystem == Ecosystem::Rust =>
+                        {
+                            standing.unpublished.insert(
+                                i,
+                                "is replaced by code in this repository, which advisories for \
+                                 the published version may not describe"
+                                    .to_owned(),
+                            );
+                        }
+                        Some(LockedPackage { source: None, .. }) => {
+                            // A sibling project, whatever the constraint looks like.
+                            parsed.items[i].source = PackageSource::Local;
+                        }
+                        Some(package) => {
+                            if let Some(why) = unpublished(package, ecosystem, mirror) {
+                                standing.unpublished.insert(i, why);
+                            }
+                        }
+                        None if parsed.items[i].is_checkable() => {
+                            standing.not_locked.insert(i);
+                        }
+                        None => {}
+                    }
+                }
+            }
+            lockfile_path = Some(project.path);
+        }
+        let repositories = fetcher.as_ref().map_or(&[][..], |f| f.repositories());
+        for (i, item) in parsed.items.iter().enumerate() {
+            if !item.is_checkable() || standing.unpublished.contains_key(&i) {
+                continue;
+            }
+            let why = match &item.registry {
+                Some(alias) => Some(format!(
+                    "comes from the registry `{alias}`, and advisories describe public packages"
+                )),
+                None => match self.route(ecosystem, &item.name) {
+                    Route::Private(why) => Some(why),
+                    // `ByAnswer` is decided below, once they have answered.
+                    Route::Public | Route::ByAnswer => None,
+                },
+            };
+            standing.unpublished.extend(why.map(|why| (i, why)));
+        }
+
+        if let Some(warning) = deferred_versions(&parsed.items, kind) {
+            warnings.push(warning);
+        }
+        if let Some(warning) = currency_is_unknowable(
+            ecosystem,
+            &parsed.items,
+            self.osv.is_some(),
+            fetcher.is_some(),
+        ) {
+            warnings.push(warning);
+        }
+
+        let (mut results, unreachable_registries): (Vec<CheckResult>, Vec<UnreachableRegistry>) =
+            if let Some(fetcher) = &fetcher {
+                // Build the fetch task list, routing each checkable item to a fetcher:
+                // JSR-sourced items (Deno `jsr:` deps) to the JSR fetcher, items naming a
+                // resolved alternate Rust registry to that registry, and everything else
+                // to the ecosystem fetcher — each with a distinct cache key. Deduplicated
+                // by (cache_key, name).
+                let mut seen: HashSet<(String, String)> = HashSet::new();
+                let mut tasks: Vec<FetchTask> = Vec::new();
+                for item in parsed
+                    .items
+                    .iter()
+                    .filter(|i| i.is_checkable() && !self.is_unasked(i, fetcher))
+                {
+                    let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
+                    if seen.insert((cache_key.clone(), item.name.clone())) {
+                        tasks.push(FetchTask {
+                            name: item.name.clone(),
+                            fetcher: task_fetcher,
+                            cache_key,
+                        });
                     }
                 }
 
