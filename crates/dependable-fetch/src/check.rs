@@ -473,6 +473,8 @@ struct Standing {
     missing: HashMap<usize, String>,
     /// Asked of several repositories, and why it is not known which one has it.
     unplaced: HashMap<usize, (GapKind, String)>,
+    /// May come from a private repository, though a public one has the name.
+    maybe_private: HashSet<usize>,
     /// The lockfile's own path, for messages.
     lockfile: String,
     /// See [`Origin::lock_unusable`].
@@ -484,7 +486,12 @@ impl Standing {
     /// `private`, a name no repository is known to have may be a private one.
     fn withheld(&self, private: bool) -> HashSet<usize> {
         let unplaced = self.unplaced.keys().filter(|_| private);
-        self.unpublished.keys().chain(unplaced).copied().collect()
+        self.unpublished
+            .keys()
+            .chain(unplaced)
+            .chain(&self.maybe_private)
+            .copied()
+            .collect()
     }
 }
 
@@ -496,9 +503,14 @@ fn not_published(version: &str) -> String {
 enum Served {
     /// The versions of the first that has it.
     By(Arc<FetchedVersions>),
-    /// None that may be asked has it, and what to say about that. Which one the package
-    /// comes from is then not known, so none of their versions is an upgrade.
-    Nowhere(String),
+    /// None that may be asked has it. Which one the package comes from is then not known, so
+    /// none of their versions is an upgrade.
+    Nowhere {
+        /// What to say about that.
+        why: String,
+        /// The search stopped at a private repository, which may be the one that has it.
+        maybe_private: bool,
+    },
 }
 
 /// A result whose repository is still to be settled, given the first list for its name.
@@ -528,7 +540,8 @@ impl RegistryFetcher for OneRepository {
 
 /// Whether a repository listing `listed` is the one `item` comes from: it lists the exact
 /// version in use, or without one, something the constraint allows. A constraint that cannot
-/// be read rules nothing out.
+/// be read rules nothing out. A snapshot is a version too, though not an exact one: a
+/// repository with that or something as new serves it.
 fn serves(
     listed: &FetchedVersions,
     ecosystem: Ecosystem,
@@ -540,7 +553,13 @@ fn serves(
     }
     let constraint = &item.version_constraint;
     let found = evaluate_versions(ecosystem, constraint, listed, None, unstable);
-    found.latest_compatible.is_some() || found.status != DependencyStatus::UpdateAvailable
+    if found.latest_compatible.is_some() || found.status != DependencyStatus::UpdateAvailable {
+        return true;
+    }
+    let semver = |v: &str| SemverVersion::parse(&to_semver(v, ecosystem)?).ok();
+    let newest = found.latest_available.as_deref().and_then(semver);
+    listed.lists(ecosystem, constraint)
+        || semver(constraint).is_some_and(|wanted| newest.is_some_and(|newest| newest >= wanted))
 }
 
 /// Where the configuration sends a name. See [`Checker::route`].
@@ -926,8 +945,11 @@ impl Checker {
                 };
                 let placed = match served {
                     Ok(Served::By(_)) => None,
-                    // A public repository has the name, so it is no secret.
-                    Ok(Served::Nowhere(why)) => Some((GapKind::NotInRegistry, why)),
+                    Ok(Served::Nowhere {
+                        why,
+                        maybe_private: true,
+                    }) => return withheld(GapKind::NotInRegistry, why),
+                    Ok(Served::Nowhere { why, .. }) => Some((GapKind::NotInRegistry, why)),
                     Err(CheckError::Fetch(error)) => {
                         let (kind, why) = nowhere(&FetchFailure::from(&error));
                         if any_private(repositories) {
@@ -1711,8 +1733,11 @@ impl Checker {
                 {
                     let outcome = match served {
                         Ok(Served::By(listed)) => Ok(listed),
-                        Ok(Served::Nowhere(why)) => {
+                        Ok(Served::Nowhere { why, maybe_private }) => {
                             nowhere.insert(i);
+                            if maybe_private {
+                                standing.maybe_private.insert(i);
+                            }
                             if exact_version(&parsed.items[i], ecosystem).is_some() {
                                 standing.missing.insert(i, why);
                             }
@@ -2182,11 +2207,14 @@ impl Checker {
             .unwrap_or_else(|| format!("in `{}`", item.version_constraint));
         for (position, next) in repositories.iter().enumerate().skip(at + 1) {
             if !(has.is_public() && next.is_public()) {
-                return Ok(Served::Nowhere(format!(
-                    "{} has this package without version {version}, which is not looked for \
+                return Ok(Served::Nowhere {
+                    maybe_private: true,
+                    why: format!(
+                        "{} has this package without version {version}, which is not looked for \
                      across a private repository",
-                    has.host()
-                )));
+                        has.host()
+                    ),
+                });
             }
             let task = FetchTask {
                 name: item.name.clone(),
@@ -2209,10 +2237,13 @@ impl Checker {
                 _ => {}
             }
         }
-        Ok(Served::Nowhere(format!(
-            "{} has this package, and no configured repository has version {version}",
-            has.host()
-        )))
+        Ok(Served::Nowhere {
+            maybe_private: false,
+            why: format!(
+                "{} has this package, and no configured repository has version {version}",
+                has.host()
+            ),
+        })
     }
 
     /// The versions of the package a project uses at `version`: where several repositories
@@ -2234,7 +2265,7 @@ impl Checker {
         let repository = first.repository;
         match self.served_at(ecosystem, name, version, first).await? {
             Served::By(listed) => Ok(listed),
-            Served::Nowhere(_) => Ok(Arc::new(FetchedVersions {
+            Served::Nowhere { .. } => Ok(Arc::new(FetchedVersions {
                 repository,
                 ..FetchedVersions::default()
             })),

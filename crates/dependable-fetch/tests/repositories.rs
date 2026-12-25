@@ -639,3 +639,72 @@ async fn the_disk_cache_keeps_different_lists_apart() {
         );
     }
 }
+
+/// Google has another version of the package, and the private repository, where the search
+/// stops, may be the one with this version. The name and version may then be private.
+#[tokio::test]
+async fn a_version_that_may_be_a_private_repositorys_is_not_sent() {
+    let stated = ["5.0-corp", "5.0-SNAPSHOT"];
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &stated);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, GOOGLE, "fork", metadata(&["1.0"])).await;
+    serve(&net, "/corp", "fork", metadata(&["5.0-corp"])).await;
+    let corp = format!("{}/corp", net.uri());
+    let checker = checker(&net, &[GOOGLE, &corp, CENTRAL], None);
+    for (version, kind) in [
+        ("5.0-corp", GapKind::NotInRegistry),
+        ("5.0-SNAPSHOT", GapKind::NoExactVersion),
+        ("5.0.0-SNAPSHOT", GapKind::NoExactVersion),
+    ] {
+        let check = check(&checker, &[("fork", version)]).await;
+        let kinds: Vec<_> = gaps(&check).iter().map(|g| g.0).collect();
+        assert_eq!(kinds, [kind], "{version}");
+        assert!(check.results[0].advisories.is_empty(), "{version}");
+        assert_eq!(check.coverage.verified(), 0, "{version}");
+
+        let answer = checker.scan_package(Ecosystem::Jvm, "g:fork", version);
+        let answer = answer.await.unwrap().unwrap();
+        assert_eq!(answer.problem.unwrap().0, GapKind::NotInRegistry);
+        assert!(answer.advisories.is_empty(), "{version}");
+    }
+    assert_eq!(names_sent_to_osv(&net).await, Vec::<String>::new());
+}
+
+/// With only public repositories there is no secret to keep, so what is known is reported.
+#[tokio::test]
+async fn a_version_no_public_repository_has_is_still_looked_up() {
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &["5.0"]);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, GOOGLE, "fork", metadata(&["1.0"])).await;
+    let checker = checker(&net, &[GOOGLE, CENTRAL], None);
+    let check = check(&checker, &[("fork", "5.0")]).await;
+    assert_eq!(check.results[0].current_vulnerabilities, ["GHSA-f"]);
+    assert_eq!(gaps(&check)[0].0, GapKind::NotInRegistry);
+    let answer = checker.scan_package(Ecosystem::Jvm, "g:fork", "5.0").await;
+    let answer = answer.unwrap().unwrap();
+    assert_eq!(answer.advisories.len(), 1);
+    assert_eq!(answer.problem.unwrap().0, GapKind::NotInRegistry);
+}
+
+/// A snapshot is not exact, and is compared as it is with one repository.
+#[tokio::test]
+async fn a_snapshot_is_compared_as_with_one_repository() {
+    for published in [&["2.0-SNAPSHOT", "2.0"][..], &["2.0"]] {
+        let net = internet().await;
+        serve(&net, GOOGLE, "snap", metadata(&["1.0"])).await;
+        serve(&net, CENTRAL, "snap", metadata(published)).await;
+        let snap = [("snap", "2.0-SNAPSHOT")];
+        let one = check(&checker(&net, &[CENTRAL], None), &snap).await;
+        assert_eq!(one.results[0].status, DependencyStatus::UpdateAvailable);
+        assert_eq!(one.results[0].latest_available.as_deref(), Some("2.0"));
+        for order in [[CENTRAL, GOOGLE], [GOOGLE, CENTRAL]] {
+            let list = check(&checker(&net, &order, None), &snap).await;
+            let shown = |check: &ManifestCheck| format!("{:?}", check.results);
+            assert_eq!(shown(&list), shown(&one), "{order:?} {published:?}");
+            assert_eq!(gaps(&list), gaps(&one), "{order:?} {published:?}");
+            assert_eq!(gaps(&list)[0].0, GapKind::NoExactVersion);
+        }
+    }
+}
