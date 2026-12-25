@@ -63,8 +63,8 @@ run = [
 ]
 
 [tasks."test:live"]
-description = "Run the live network smoke tests (hits crates.io + OSV)"
-run = "cargo test --workspace -- --ignored"
+description = "Run every live network test (hits the registries and OSV), without stopping at a failure"
+run = "cargo test --workspace --no-fail-fast -- --ignored"
 
 [tasks.fmt]
 description = "Format the workspace"

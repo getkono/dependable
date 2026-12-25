@@ -71,7 +71,7 @@ fn parses_a_maven_pom() {
     assert!(guava.is_rewritable());
 
     // A property used once points at the `<properties>` line that governs it, so
-    // `--fix` rewrites the version where Maven actually reads it.
+    // `fix` rewrites the version where Maven actually reads it.
     let okhttp = find(&parsed.items, "com.squareup.okhttp3:okhttp");
     assert_eq!(okhttp.version_constraint, "4.12.0");
     assert_eq!(slice(&manifest, okhttp), "4.12.0");

@@ -18,6 +18,10 @@ on:
     - cron: "17 5 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+  issues: write # say so when the daily run breaks
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -33,3 +37,23 @@ jobs:
       - uses: jdx/mise-action@v2
       - name: Run the live tests
         run: mise run test:live
+      # This repository, held to its own standard. The test fixtures are data and
+      # deliberately broken, so only the real manifests are named.
+      - name: Check this repository
+        if: '!cancelled()'
+        run: cargo run --package dependable -- check . --manifest-glob Cargo.toml --manifest-glob 'crates/*/Cargo.toml'
+      # A scheduled failure nobody sees is how this suite once stayed red for months.
+      # One open issue at a time.
+      - name: Open an issue
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title='The daily live tests are failing'
+          open="$(gh issue list --state open --search "in:title \"${title}\"" --json number --jq length)"
+          if [ "${open}" = 0 ]; then
+            gh issue create --title "${title}" --body "First failing run: ${RUN_URL}"
+          fi

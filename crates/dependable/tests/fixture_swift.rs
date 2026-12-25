@@ -147,7 +147,7 @@ fn a_pin_is_named_by_the_url_osv_keys_advisories_by() {
 /// Every other fixture test slices the manifest at a dependency's recorded span
 /// and asserts it round-trips. There is nothing to slice here, and that is the
 /// assertion: a Swift version is written in `Package.resolved`, not in any file
-/// this tool parsed, so nothing may point at it and `--fix` can never rewrite it.
+/// this tool parsed, so nothing may point at it and `fix` can never rewrite it.
 ///
 /// This holds for *every* pin, not only the checkable ones. The branch pin and the
 /// local package carry `version_line: 0` like the rest, and a `has_position` that
@@ -172,7 +172,7 @@ fn a_swift_dependency_has_no_position_and_is_never_rewritable() {
         );
         assert!(
             !item.is_rewritable(),
-            "{}: `--fix` must never edit a Swift project",
+            "{}: `fix` must never edit a Swift project",
             item.name
         );
         assert_eq!(item.version_line, 0);
@@ -232,7 +232,7 @@ fn check_says_out_loud_that_currency_was_never_established() {
         "`--no-vuln` means no verdict at all, and the notice must not claim one ran; \
          stderr: {stderr}"
     );
-    assert!(stderr.contains("`--fix` cannot apply"), "stderr: {stderr}");
+    assert!(stderr.contains("`fix` cannot apply"), "stderr: {stderr}");
     assert!(
         !stdout.contains("up to date") || stdout.contains("undetermined"),
         "no dependency may be reported current; stdout: {stdout}"

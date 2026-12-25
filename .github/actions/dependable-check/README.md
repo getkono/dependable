@@ -5,7 +5,7 @@ A composite action that installs the released `dependable` binary and runs
 
 ```yaml
 - uses: actions/checkout@v4
-- uses: getkono/dependable/.github/actions/dependable-check@v0.1.4
+- uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
   with:
     fail-on: vulnerable
 ```
@@ -15,13 +15,14 @@ fetch it.
 
 ## What you get
 
-- **Annotations on the diff.** One per vulnerable (`error`), outdated
-  (`warning`), and unresolvable (`notice`) dependency, attached to the manifest
-  line that declares it.
+- **Annotations on the diff.** One per vulnerable (`error`) and outdated (`warning`)
+  dependency, and one (`notice`) for each that is withdrawn, unmaintained or could not be
+  checked, attached to the manifest line that declares it. One more `error` says what was
+  not verified.
 - **A job summary.** A totals line plus a table per level, written to
   `GITHUB_STEP_SUMMARY`. Uncapped, unlike the annotations.
-- **An exit code.** `0` clean, `1` the `fail-on` threshold was met, `2` a tool
-  error.
+- **An exit code.** `0` everything was verified and nothing was found, `1` something
+  was found, `2` something could not be verified, or the tool could not run.
 
 Annotations are written to **stderr**, not stdout. The runner parses workflow
 commands on both streams, so `format: json` and `format: sarif` keep stdout a
@@ -37,15 +38,14 @@ single valid document while the annotations still reach the pull request.
 | `fail-on` | `vulnerable` | `none`, `outdated`, `vulnerable`, or `any`. |
 | `format` | `table` | `table`, `json`, `text`, or `sarif` — what goes to stdout. |
 | `annotations` | `auto` | `auto`, `always`, or `never`. `never` also turns off the job summary. |
-| `version` | `latest` | A release tag such as `v0.1.4`, or `latest`. |
+| `version` | `''` | A release tag such as `v0.2.0`, or `latest`. Empty means the tag the action is pinned to. |
 | `args` | `''` | Extra arguments appended to `dependable check` verbatim. |
 
-**`fail-on` defaults to `vulnerable`, deviating from the CLI's `none`.** This is
-deliberate: an action that never fails is not a gate. Set `fail-on: none` to
-report without blocking.
+Every `fail-on` level but `none` also fails, with exit code 2, when something could not
+be verified. A gap you accept goes in `.dependable.toml` as an `[[acknowledge]]` entry.
 
-`args` is word-split like a `run:` block and carries the same trust level as
-one. Every other input reaches the script through `env:` and is never
+`args` is split at whitespace; quotes and wildcards are passed on as they are. Every
+other input reaches the script through `env:` and is never
 interpolated into the script text.
 
 ## Outputs
@@ -59,7 +59,7 @@ Counts are deliberately not outputs: they would duplicate the JSON schema and
 drift from it.
 
 ```yaml
-- uses: getkono/dependable/.github/actions/dependable-check@v0.1.4
+- uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
   id: deps
   continue-on-error: true
   with:
@@ -83,11 +83,11 @@ Releases are tagged `v{version}` only — there is **no floating `v1` tag** — 
 pin a full tag:
 
 ```yaml
-uses: getkono/dependable/.github/actions/dependable-check@v0.1.4
+uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
 ```
 
-`version: latest` resolves the newest release at run time; pinning `version:` to
-the same tag as `uses:` makes the run fully reproducible.
+That installs the same version of the tool. Pinned to a branch or a commit instead, the
+action installs the newest release unless `version` names one.
 
 ## What the checksum does and does not buy
 
@@ -95,15 +95,15 @@ Every archive is downloaded with its sibling `.sha256` and verified before it is
 extracted. That buys **integrity, not authenticity**: the checksum is published
 in the same release as the archive, so it defends against a corrupted download,
 not against a compromised release. Real provenance needs signing and build
-attestation, which is deferred (see `docs/INTEGRATIONS.md`). Pin `version:` to a
+attestation, which releases do not have yet. Pin `version:` to a
 tag you have reviewed if that distinction matters to you.
 
 ## Platforms
 
 | `runner.os` / `runner.arch` | Target |
 | --- | --- |
-| `Linux` / `X64` | `x86_64-unknown-linux-gnu` |
-| `Linux` / `ARM64` | `aarch64-unknown-linux-gnu` |
+| `Linux` / `X64` | `x86_64-unknown-linux-musl` |
+| `Linux` / `ARM64` | `aarch64-unknown-linux-musl` |
 | `macOS` / `X64` | `x86_64-apple-darwin` |
 | `macOS` / `ARM64` | `aarch64-apple-darwin` |
 | `Windows` / `X64` | `x86_64-pc-windows-msvc` |

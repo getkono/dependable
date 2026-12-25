@@ -176,12 +176,12 @@ fn licenses_are_reported_when_asked_for() {
     let doc = list_json(&fixture("sample-workspace"), &["--licenses"]);
     let app = project(&doc, "app");
     assert!(
-        dependency(app, "serde")
+        dependency(app, "leftpad")
             .get("license")
             .and_then(Value::as_str)
-            .is_some_and(|l| l.contains("MIT")),
+            .is_some_and(|l| l == "BSD-2-Clause"),
         "{:?}",
-        dependency(app, "serde")
+        dependency(app, "leftpad")
     );
 }
 

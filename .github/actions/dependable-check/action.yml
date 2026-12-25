@@ -26,8 +26,7 @@ inputs:
   fail-on:
     description: >-
       Result level that fails the step: none, outdated, vulnerable, or any.
-      Defaults to vulnerable, deviating from the CLI default of none, because an
-      action that never fails is not a gate.
+      Every level but none also fails when something could not be verified.
     required: false
     default: 'vulnerable'
   format:
@@ -42,23 +41,24 @@ inputs:
     default: 'auto'
   version:
     description: >-
-      Release tag to install, such as v0.1.4, or latest. Pinning a tag skips the
-      releases API call, so a workflow with no contents read permission must pin.
+      Release tag to install, such as v0.2.0, or latest. Empty means the tag this
+      action itself is pinned to, and latest when it is pinned to something else.
     required: false
-    default: 'latest'
+    default: ''
   args:
     description: >-
-      Extra arguments appended to the check command verbatim. Word-split like a
-      run block, so it carries the same trust level as one.
+      Extra arguments appended to the check command, split at whitespace. Quotes and
+      wildcards are passed on as they are.
     required: false
     default: ''
 
 outputs:
   exit-code:
     description: >-
-      The CLI exit code: 0 clean, 1 the fail-on threshold was met, 2 a tool
-      error. Always set, so a continue-on-error caller can branch on it.
-    value: ${{ steps.check.outputs.exit-code }}
+      The CLI exit code: 0 everything verified and nothing found, 1 something was
+      found, 2 something could not be verified or the tool could not run. Always
+      set, so a continue-on-error caller can branch on it.
+    value: ${{ steps.check.outputs.exit-code || steps.install.outputs.exit-code }}
   json-path:
     description: >-
       Path to the captured JSON document. Set only when format is json; empty
@@ -72,19 +72,23 @@ runs:
     # a `run:` body: interpolating into the script text is the classic Actions
     # injection sink, and a caller can wire `github.event.*` into an input.
     - name: Install dependable
+      id: install
       shell: bash
       env:
         INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
         GH_TOKEN: ${{ github.token }}
       run: |
         set -euo pipefail
+        # Replaced by the check itself once there is a binary to run.
+        echo 'exit-code=2' >> "${GITHUB_OUTPUT}"
 
-        # Exactly the matrix release-binaries.yml publishes. There is no
+        # Exactly the targets release-plz.yml builds. There is no
         # aarch64-pc-windows-msvc asset, so that pair fails here by name rather
         # than as a confusing 404 further down.
         case "${RUNNER_OS}/${RUNNER_ARCH}" in
-          Linux/X64)   target=x86_64-unknown-linux-gnu;  ext=tar.gz ;;
-          Linux/ARM64) target=aarch64-unknown-linux-gnu; ext=tar.gz ;;
+          Linux/X64)   target=x86_64-unknown-linux-musl;  ext=tar.gz ;;
+          Linux/ARM64) target=aarch64-unknown-linux-musl; ext=tar.gz ;;
           macOS/X64)   target=x86_64-apple-darwin;       ext=tar.gz ;;
           macOS/ARM64) target=aarch64-apple-darwin;      ext=tar.gz ;;
           Windows/X64) target=x86_64-pc-windows-msvc;    ext=zip ;;
@@ -95,6 +99,12 @@ runs:
         esac
 
         tag="${INPUT_VERSION}"
+        if [ -z "${tag}" ]; then
+          case "${ACTION_REF}" in
+            v[0-9]*.[0-9]*.[0-9]*) tag="${ACTION_REF}" ;;
+            *) tag=latest ;;
+          esac
+        fi
         if [ "${tag}" = "latest" ]; then
           if ! command -v jq >/dev/null 2>&1; then
             echo "::error::resolving the latest release needs jq, which is not installed; pin the version input to a tag instead"
@@ -104,7 +114,7 @@ runs:
           if [ -n "${GH_TOKEN}" ]; then
             auth=(-H "Authorization: Bearer ${GH_TOKEN}")
           fi
-          tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' "${auth[@]}" \
+          tag="$(curl -fsSL -H 'Accept: application/vnd.github+json' ${auth[@]+"${auth[@]}"} \
             https://api.github.com/repos/getkono/dependable/releases/latest | jq -r '.tag_name')"
           if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
             echo "::error::could not resolve the latest dependable release; pin the version input to a tag"
@@ -188,9 +198,8 @@ runs:
         argv+=(--format "${INPUT_FORMAT}")
         argv+=(--annotations "${INPUT_ANNOTATIONS}")
         if [ -n "${INPUT_ARGS}" ]; then
-          # Word-split on purpose: the same trust level as a `run:` block.
-          # shellcheck disable=SC2206
-          extra=(${INPUT_ARGS})
+          # Split at whitespace only. An unquoted expansion would also expand `*`.
+          read -r -d '' -a extra <<< "${INPUT_ARGS}" || true
           argv+=("${extra[@]}")
         fi
 

@@ -3,8 +3,8 @@
 # release-plz opens a "Release" PR that bumps the version and updates the
 # changelog from the Conventional Commits landed on `master` (the convco gate in
 # CI + hooks keeps those well-formed). When that PR is merged, the `release` job
-# tags the commit and creates the GitHub Release — which the binary and packaging
-# workflows then attach assets to and publish from.
+# tags the commit and creates the GitHub Release — which the later jobs of
+# release-plz.yml attach binaries to.
 #
 # crates.io publishing is enabled: every crate is published so both library
 # consumers (dependable-core, dependable-fetch) and `cargo install dependable`

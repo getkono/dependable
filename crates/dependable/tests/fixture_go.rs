@@ -1,5 +1,5 @@
 //! Offline parse of the Go fixture: names, resolved versions, and that recorded
-//! offsets slice back to the version token (so `--fix` can rewrite in place).
+//! offsets slice back to the version token (so `fix` can rewrite in place).
 
 use std::path::Path;
 
