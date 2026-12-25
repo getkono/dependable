@@ -2,7 +2,7 @@
 
 use std::str::FromStr;
 
-use pep440_rs::{Version, VersionSpecifiers};
+use pep440_rs::{Operator, Version, VersionSpecifier, VersionSpecifiers};
 
 /// A parsed constraint: a version is in it when any branch admits it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +42,9 @@ impl Constraint {
     /// among candidates.
     #[must_use]
     pub fn contains(&self, version: &Version) -> bool {
-        self.0.iter().any(|branch| branch.contains(version))
+        self.0
+            .iter()
+            .any(|branch| branch.iter().all(|clause| admits(clause, version)))
     }
 
     /// Whether it names a pre-release, which is how a project opts in to them.
@@ -58,7 +60,6 @@ impl Constraint {
     /// Python the project supports.
     #[must_use]
     pub fn minimum(&self) -> Option<&Version> {
-        use pep440_rs::Operator;
         self.0
             .iter()
             .filter_map(|branch| {
@@ -78,6 +79,44 @@ impl Constraint {
                     .max()
             })
             .min()
+    }
+}
+
+/// Whether one clause admits `version`, as Python's `packaging` decides it.
+fn admits(clause: &VersionSpecifier, version: &Version) -> bool {
+    let named = clause.version();
+    match clause.operator() {
+        // `<1.2` leaves out the pre-releases of 1.2 itself, and `<1.2rc1` does not.
+        Operator::LessThan => {
+            let release = version
+                .clone()
+                .without_local()
+                .with_pre(None)
+                .with_dev(None);
+            let release = match version.pre() {
+                Some(_) => release.with_post(None),
+                None => release,
+            };
+            version < named
+                && (named.any_prerelease() || !version.any_prerelease() || release != *named)
+        }
+        // `>1.2` leaves out the post-releases and local builds of 1.2 itself.
+        Operator::GreaterThan => {
+            let public = version.clone().without_local();
+            let release = public.clone().with_post(None).with_dev(None);
+            version > named
+                && public != *named
+                && (named.is_post() || !version.is_post() || release != *named)
+        }
+        // This one compares the text.
+        Operator::ExactEqual => version.to_string() == named.to_string(),
+        // `pep440_rs` compares only the numbers a version writes out, so `1` would be in
+        // `==1.1.*`. Trailing zeros change nothing else.
+        _ => {
+            let mut release = version.release().to_vec();
+            release.resize(release.len().max(named.release().len()), 0);
+            clause.contains(&version.clone().with_release(release))
+        }
     }
 }
 
@@ -117,8 +156,13 @@ fn clauses(branch: &str) -> Option<Vec<(&'static str, &str)>> {
             .unwrap_or("");
         rest = rest[op.len()..].trim_start();
         let end = rest
-            .find(|c: char| c == ',' || c.is_whitespace() || "<>=!~^".contains(c))
+            .find(|c: char| c == ',' || c.is_whitespace() || "<>=~^".contains(c))
             .unwrap_or(rest.len());
+        // A `!` on its own ends an epoch: `1!2.0`.
+        let end = rest[..end]
+            .find("!")
+            .filter(|at| rest[*at..].starts_with("!="))
+            .unwrap_or(end);
         if end == 0 {
             return None;
         }
@@ -135,7 +179,7 @@ fn specifier(op: &str, version: &str) -> Option<Option<String>> {
         return matches!(op, "" | "=" | "==").then_some(None);
     }
     Some(Some(match op {
-        "" | "==" | "===" => format!("=={version}"),
+        "" | "==" => format!("=={version}"),
         // pixi's fuzzy match.
         "=" => format!("=={}.*", version.trim_end_matches(".*")),
         "^" | "~" => {

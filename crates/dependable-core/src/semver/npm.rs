@@ -97,7 +97,15 @@ fn from(p: &Partial) -> Comparator {
 fn set(text: &str) -> Option<Vec<Comparator>> {
     let words: Vec<&str> = text.split_whitespace().collect();
     if let [low, "-", high] = words.as_slice() {
-        return hyphen(&partial(low)?, &partial(high)?);
+        // npm puts an operator in front of these, and then has two.
+        let doubled = |text: &str, whole: bool| whole && text.starts_with('=');
+        let (from, to) = (partial(low)?, partial(high)?);
+        if doubled(low, from.patch.is_some())
+            || doubled(high, to.patch.is_some() && to.pre.is_empty())
+        {
+            return None;
+        }
+        return hyphen(&from, &to);
     }
     let mut out = Vec::new();
     let mut held = String::new();
@@ -132,7 +140,13 @@ fn hyphen(low: &Partial, high: &Partial) -> Option<Vec<Comparator>> {
 fn comparator(text: &str) -> Option<Vec<Comparator>> {
     let ops = ["<=", ">=", "~>", "<", ">", "=", "~", "^"];
     let op = ops.iter().find(|op| text.starts_with(**op)).copied();
-    let p = partial(&text[op.map_or(0, str::len)..])?;
+    let rest = &text[op.map_or(0, str::len)..];
+    let p = partial(rest)?;
+    // `==1.2.3` is not npm's, though `==1.2` is.
+    let compares = op.is_some_and(|op| !matches!(op, "^" | "~" | "~>"));
+    if compares && p.patch.is_some() && rest.starts_with('=') {
+        return None;
+    }
     let Some(major) = p.major else {
         // `<*` and `>*` admit nothing; every other spelling of it admits everything.
         return Some(match op {
@@ -189,7 +203,12 @@ fn partial(text: &str) -> Option<Partial> {
         None => (text, None),
     };
     let mut parts = Vec::new();
-    if !core.is_empty() {
+    if core.is_empty() {
+        // Nothing at all is `*`, and a pre-release of nothing is a stray hyphen.
+        if pre.is_some() {
+            return None;
+        }
+    } else {
         for part in core.split('.') {
             parts.push(match part {
                 "x" | "X" | "*" => None,
