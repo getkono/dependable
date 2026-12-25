@@ -209,6 +209,24 @@ async fn a_go_workspace_decides_what_its_modules_are_built_from() {
     assert!(gaps(&checked).contains(&(GapKind::Malformed, "")));
 }
 
+#[tokio::test]
+async fn a_catalog_dependency_is_checked_at_the_version_its_workspace_states() {
+    let packument = json!({"name": "react", "versions": {"18.0.0": {}, "19.0.0": {}}}).to_string();
+    let server = server(&[("/react", packument)]).await;
+    let files = [
+        (
+            "apps/web/package.json",
+            r#"{"dependencies":{"react":"catalog:"}}"#,
+        ),
+        ("pnpm-workspace.yaml", "catalog: { react: 18.0.0 }\n"),
+        ("package.json", "{}"),
+    ];
+    let check = check(&server, &files).await;
+    let react = find(&check, "react");
+    assert_eq!(react.latest_available.as_deref(), Some("19.0.0"));
+    assert_eq!(gaps(&check), []);
+}
+
 /// A fetcher that never had to say so has nothing withheld.
 #[test]
 fn public_names_are_not_withheld() {

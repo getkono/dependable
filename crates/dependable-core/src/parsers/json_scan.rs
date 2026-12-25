@@ -14,6 +14,8 @@
 //! stops there and keeps what it found, because the recursion that walks containers
 //! would otherwise overflow the stack, and an overflow aborts the process outright.
 
+use crate::error::ParseError;
+
 /// The deepest nesting of objects and arrays the scan descends into.
 ///
 /// A container opened beyond it ends the scan, as malformed input does: the values
@@ -87,7 +89,7 @@ pub fn scan_document(src: &str) -> ScannedJson {
     let mut scanner = Scanner {
         bytes: src.as_bytes(),
         src,
-        i: 0,
+        i: if src.starts_with('\u{feff}') { 3 } else { 0 },
         out: Vec::new(),
         well_formed: true,
         path: Vec::new(),
@@ -103,6 +105,33 @@ pub fn scan_document(src: &str) -> ScannedJson {
     ScannedJson {
         values: scanner.out,
         well_formed: scanner.well_formed,
+    }
+}
+
+/// The strings of a manifest, which is an error when it is not a whole JSON object: the
+/// strings of half a file would pass for the dependencies of all of it.
+pub(crate) fn manifest_strings(content: &str) -> Result<Vec<JsonStringValue>, ParseError> {
+    let scanned = scan_document(content);
+    let mut start = Scanner {
+        bytes: content.as_bytes(),
+        src: content,
+        i: if content.starts_with('\u{feff}') {
+            3
+        } else {
+            0
+        },
+        out: Vec::new(),
+        well_formed: true,
+        path: Vec::new(),
+        depth: 0,
+    };
+    start.skip_trivia();
+    if scanned.well_formed && start.rest().starts_with(b"{") {
+        Ok(scanned.values)
+    } else {
+        Err(ParseError::Structural(
+            "this is not a complete JSON object".to_owned(),
+        ))
     }
 }
 
@@ -154,6 +183,7 @@ impl Scanner<'_> {
                 while self.i < self.bytes.len() && !self.rest().starts_with(b"*/") {
                     self.i += 1;
                 }
+                self.well_formed &= self.rest().starts_with(b"*/");
                 self.i = (self.i + 2).min(self.bytes.len());
             } else {
                 break;

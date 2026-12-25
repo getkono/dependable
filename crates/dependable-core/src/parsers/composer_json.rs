@@ -5,7 +5,7 @@
 //! skipped — only real Packagist packages are version-checked.
 
 use super::Parser;
-use super::json_scan::scan_strings;
+use super::json_scan::manifest_strings;
 use super::position::{line_starts, offset_to_line_col};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
@@ -23,7 +23,7 @@ impl Parser for ComposerJsonParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
         let starts = line_starts(content);
         let mut items = Vec::new();
-        for entry in scan_strings(content) {
+        for entry in manifest_strings(content)? {
             if let [section, name] = entry.path.as_slice()
                 && let Some((_, kind)) = DEP_SECTIONS.iter().find(|(key, _)| key == section)
                 && is_packagist_package(name)

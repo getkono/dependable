@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use super::Parser;
-use super::json_scan::{JsonStringValue, scan_strings};
+use super::json_scan::{JsonStringValue, manifest_strings};
 use super::position::{line_starts, offset_to_line_col};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
@@ -27,16 +27,109 @@ pub struct PackageJsonParser;
 
 impl Parser for PackageJsonParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
-        let starts = line_starts(content);
-        let entries = scan_strings(content);
-        let declared = direct_dependencies(&entries);
-        let mut items = Vec::new();
-        for entry in &entries {
-            if let Some((key, kind)) = dependency_key(&entry.path) {
-                items.push(build_item(key, kind, entry, &starts, &declared));
+        parse_with_catalogs(content, &Catalogs::default())
+    }
+}
+
+/// Parse a `package.json` whose `catalog:` entries are declared in `catalogs`, or in the
+/// file itself.
+///
+/// # Errors
+/// [`ParseError::Structural`] when it is not one whole JSON object.
+pub fn parse_with_catalogs(
+    content: &str,
+    catalogs: &Catalogs,
+) -> Result<ParsedManifest, ParseError> {
+    let entries = manifest_strings(content)?;
+    let own = Catalogs::of(&entries);
+    let catalogs = if own.is_empty() { catalogs } else { &own };
+    let items = items(content, &entries, catalogs);
+    Ok(ParsedManifest::new(ManifestKind::PackageJson, items))
+}
+
+/// The dependencies among the strings of a `package.json` or `pnpm-workspace.yaml`.
+pub(super) fn items(content: &str, entries: &[JsonStringValue], catalogs: &Catalogs) -> Vec<Item> {
+    let starts = line_starts(content);
+    let declared = direct_dependencies(entries);
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let (key, kind) = dependency_key(&entry.path)?;
+            if let Some(catalog) = entry.value.strip_prefix("catalog:") {
+                return Some(from_catalog(key, kind, catalogs.get(catalog, key)));
             }
-        }
-        Ok(ParsedManifest::new(ManifestKind::PackageJson, items))
+            Some(build_item(key, kind, entry, &starts, &declared))
+        })
+        .collect()
+}
+
+/// The versions a workspace declares once, for its packages to take with `catalog:`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Catalogs(HashMap<(String, String), String>);
+
+impl Catalogs {
+    /// The catalogs of a workspace root: pnpm's `pnpm-workspace.yaml`, or Bun's
+    /// `package.json`.
+    ///
+    /// # Errors
+    /// [`ParseError::Structural`] when the file is malformed.
+    pub fn parse(kind: ManifestKind, content: &str) -> Result<Self, ParseError> {
+        Ok(Self::of(&match kind {
+            ManifestKind::PnpmWorkspaceYaml => crate::yaml::strings(content)?,
+            _ => manifest_strings(content)?,
+        }))
+    }
+
+    /// Whether nothing is declared.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn of(entries: &[JsonStringValue]) -> Self {
+        let entries = entries.iter().filter_map(|entry| {
+            let (catalog, dep) = catalog_entry(&entry.path)?;
+            Some(((catalog.to_owned(), dep.to_owned()), entry.value.clone()))
+        });
+        Self(entries.collect())
+    }
+
+    fn get(&self, catalog: &str, dep: &str) -> Option<&str> {
+        let catalog = match catalog.trim() {
+            "" => "default",
+            named => named,
+        };
+        let key = (catalog.to_owned(), dep.to_owned());
+        self.0.get(&key).map(String::as_str)
+    }
+}
+
+/// The catalog and dependency a path declares. Bun also takes them inside `workspaces`.
+fn catalog_entry(path: &[String]) -> Option<(&str, &str)> {
+    let path = match path {
+        [outer, rest @ ..] if outer == "workspaces" => rest,
+        _ => path,
+    };
+    match path {
+        [section, dep] if section == "catalog" => Some(("default", dep)),
+        [section, catalog, dep] if section == "catalogs" => Some((catalog, dep)),
+        _ => None,
+    }
+}
+
+/// A dependency whose version a catalog states: nothing here to rewrite, and undetermined
+/// when no catalog has it.
+fn from_catalog(key: &str, kind: DependencyKind, declared: Option<&str>) -> Item {
+    match declared.map(|value| resolve(key, value)) {
+        Some(Resolved::Dep {
+            name, constraint, ..
+        }) => Item {
+            alias: (name != key).then(|| key.to_owned()),
+            version_constraint: constraint,
+            ..skip_item(&name, PackageSource::Inherited, kind)
+        },
+        Some(Resolved::Skip(source)) => skip_item(key, source, kind),
+        None => skip_item(key, PackageSource::Inherited, kind),
     }
 }
 
@@ -62,23 +155,22 @@ fn direct_dependencies(entries: &[JsonStringValue]) -> HashMap<&str, &str> {
 /// A catalog entry is a version declaration workspace packages opt into by name, so it
 /// is [`DependencyKind::Workspace`] rather than a dependency of this manifest.
 fn dependency_key(path: &[String]) -> Option<(&str, DependencyKind)> {
+    if let Some((_, dep)) = catalog_entry(path) {
+        return Some((dep, DependencyKind::Workspace));
+    }
     match path {
         [section, dep] => DEP_SECTIONS
             .iter()
             .find(|(name, _)| name == section)
             .map(|(_, kind)| (dep.as_str(), *kind))
-            .or_else(|| (section == "catalog").then_some((dep.as_str(), DependencyKind::Workspace)))
             .or_else(|| {
                 is_override_section(section)
                     .then(|| override_name(dep))
                     .flatten()
                     .map(|name| (name, DependencyKind::Override))
             }),
-        [section, _catalog, dep] if section == "catalogs" => {
-            Some((dep.as_str(), DependencyKind::Workspace))
-        }
         // `pnpm.overrides`, and npm's nested form where an override is scoped to the
-        // parent that pulls the package in: `overrides.parent.child`.
+        // parents that pull the package in, to any depth: `overrides.parent.child`.
         [outer, inner, dep] if outer == "pnpm" && inner == "overrides" => {
             override_name(dep).map(|name| (name, DependencyKind::Override))
         }
@@ -86,7 +178,7 @@ fn dependency_key(path: &[String]) -> Option<(&str, DependencyKind)> {
         // `{"foo": {".": "1.2.3", "bar": "^2"}}` forces `foo` to `1.2.3`. It names the
         // parent, so it resolves through the parent's key, and a parent key that names no
         // package (`"*"`, `"."`) drops it rather than inventing one.
-        [section, parent, dep] if is_override_section(section) => {
+        [section, .., parent, dep] if is_override_section(section) => {
             let key = if dep == "." { parent } else { dep };
             override_name(key).map(|name| (name, DependencyKind::Override))
         }
@@ -320,7 +412,6 @@ const LOCAL_PREFIXES: &[&str] = &[
     "file:",
     "link:",
     "workspace:",
-    "catalog:",
     "portal:",
     "patch:",
     "exec:",
@@ -357,7 +448,7 @@ fn is_github_shorthand(value: &str) -> bool {
 /// Resolve a `package.json` dependency `value` (`convertAliasToPackageName`).
 fn resolve(key: &str, value: &str) -> Resolved {
     if let Some(rest) = value.strip_prefix("npm:") {
-        let (name, constraint, offset) = split_alias(rest, "npm:".len());
+        let (name, constraint, offset) = split_alias(key, rest, "npm:".len());
         return Resolved::Dep {
             name,
             constraint,
@@ -366,7 +457,7 @@ fn resolve(key: &str, value: &str) -> Resolved {
         };
     }
     if let Some(rest) = value.strip_prefix("jsr:") {
-        let (name, constraint, offset) = split_alias(rest, "jsr:".len());
+        let (name, constraint, offset) = split_alias(key, rest, "jsr:".len());
         return Resolved::Dep {
             name,
             constraint,
@@ -397,7 +488,12 @@ fn resolve(key: &str, value: &str) -> Resolved {
 /// `name` may be scoped (`@scope/name`). Returns the name, the version, and the
 /// version's byte offset within the *full* value (`prefix_len` accounts for the
 /// stripped `npm:`/`jsr:`).
-fn split_alias(rest: &str, prefix_len: usize) -> (String, String, usize) {
+///
+/// pnpm also takes a range alone, `npm:^1.2.3`, for the package `key` already names.
+fn split_alias(key: &str, rest: &str, prefix_len: usize) -> (String, String, usize) {
+    if crate::semver::npm::Range::parse(rest).is_some() {
+        return (key.to_owned(), rest.to_owned(), prefix_len);
+    }
     match rest.rfind('@') {
         Some(at) if at > 0 => (
             rest[..at].to_string(),
@@ -496,7 +592,7 @@ mod tests {
         assert_eq!(find(&m, "linked").source, PackageSource::Local);
         assert_eq!(find(&m, "wsdep").source, PackageSource::Local);
         assert_eq!(find(&m, "fromgit").source, PackageSource::Git);
-        assert_eq!(find(&m, "catdep").source, PackageSource::Local);
+        assert_eq!(find(&m, "catdep").source, PackageSource::Inherited);
         assert!(!find(&m, "linked").is_checkable());
     }
 
@@ -864,5 +960,83 @@ mod tests {
         assert_eq!(sliced(&content, item), "");
         let line = content.lines().nth(item.version_line).unwrap();
         assert!(line[item.version_col_start..].starts_with("npm:"));
+    }
+
+    #[test]
+    fn half_a_file_is_an_error_and_a_byte_order_mark_is_not() {
+        for content in [
+            "",
+            "[]",
+            "{\"dependencies\":{\"a\":\"1\"}",
+            "{\"dependencies\":{\"a\":\"1\"}} }",
+            "{\"dependencies\":{<<<<<<< HEAD\n\"a\":\"1\"}}",
+            "{\"dependencies\":{\"a\":\"1\"}} /* never closed",
+        ] {
+            assert!(PackageJsonParser.parse(content).is_err(), "{content}");
+        }
+        let content = "\u{feff}{\"dependencies\":{\"a\":\"1.2.3\"}}";
+        let item = &parse(content).items[0];
+        assert_eq!(
+            &content[item.version_col_start..item.version_col_end],
+            "1.2.3"
+        );
+    }
+
+    #[test]
+    fn an_alias_may_leave_the_name_out() {
+        let m = parse(
+            r#"{"dependencies":{"a":"npm:^1.2.0","@s/b":"jsr:2","c":"npm:d@1","e":"npm:f"}}"#,
+        );
+        let read: Vec<_> = m
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.version_constraint.as_str(), i.source))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("a", "^1.2.0", PackageSource::Registry),
+                ("@s/b", "2", PackageSource::Jsr),
+                ("d", "1", PackageSource::Registry),
+                ("f", "", PackageSource::Registry),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_override_is_found_at_any_depth() {
+        let m = parse(r#"{"overrides":{"a":{"b":{"c":"1.0.0",".":"2.0.0"}}}}"#);
+        let names: Vec<_> = m.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["c", "b"]);
+    }
+
+    #[test]
+    fn a_catalog_states_the_version_its_packages_take() {
+        let root = "{\"workspaces\":{\"catalog\":{\"react\":\"^18.0.0\"},\"catalogs\":{\"old\":{\"vue\":\"npm:@vue/compat@^3.0.0\"}}}}";
+        assert_eq!(parse(root).items.len(), 2);
+        let catalogs = Catalogs::parse(ManifestKind::PackageJson, root).unwrap();
+        let member =
+            r#"{"dependencies":{"react":"catalog:","vue":"catalog:old","lost":"catalog:old"}}"#;
+        let m = parse_with_catalogs(member, &catalogs).unwrap();
+        let read: Vec<_> = m
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    i.version_constraint.as_str(),
+                    i.is_checkable(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("react", "^18.0.0", true),
+                ("@vue/compat", "^3.0.0", true),
+                ("lost", "", false),
+            ]
+        );
+        assert!(m.items.iter().all(|i| !i.is_rewritable()));
     }
 }

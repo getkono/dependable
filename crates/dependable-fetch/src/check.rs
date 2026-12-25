@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
 use dependable_core::parsers::go_mod::STDLIB;
+use dependable_core::parsers::package_json::{Catalogs, parse_with_catalogs};
 use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
@@ -422,6 +423,8 @@ struct Origin {
     lock_unusable: bool,
     /// The `go.work` that builds this module.
     go_work: Option<GoWork>,
+    /// What this `package.json` takes with `catalog:`.
+    catalogs: Catalogs,
 }
 
 /// A manifest's lockfile, with the dependency list it holds where it is the only record
@@ -919,11 +922,20 @@ impl Checker {
         } else {
             None
         };
+        let catalogs = if kind == ManifestKind::PackageJson && manifest.contains("\"catalog:") {
+            catalogs_above(path).unwrap_or_else(|gap| {
+                coverage.record(gap.in_ecosystem(kind.ecosystem()));
+                Catalogs::default()
+            })
+        } else {
+            Catalogs::default()
+        };
         let origin = Origin {
             manifest: label(path),
             coverage,
             lock_unusable,
             go_work,
+            catalogs,
         };
         // A member's `dep.workspace = true` states no version of its own; the constraint
         // is in the root above it. Only a path can find that root, which is why this
@@ -1271,6 +1283,7 @@ impl Checker {
             mut coverage,
             lock_unusable,
             go_work,
+            catalogs,
         } = origin;
         let ecosystem = kind.ecosystem();
         // An ecosystem that publishes **no registry at all** is not an unsupported
@@ -1290,7 +1303,11 @@ impl Checker {
             None => return Err(CheckError::UnsupportedEcosystem(ecosystem)),
         };
 
-        let mut parsed = parse(kind, manifest)?;
+        let mut parsed = if kind == ManifestKind::PackageJson {
+            parse_with_catalogs(manifest, &catalogs)?
+        } else {
+            parse(kind, manifest)?
+        };
         if let Some(go_work) = &go_work {
             go_work.apply(&mut parsed.items);
         }
@@ -1737,6 +1754,33 @@ impl Checker {
             p(event);
         }
     }
+}
+
+/// The catalogs of the nearest workspace above `package_json` that declares any.
+fn catalogs_above(package_json: &Path) -> Result<Catalogs, Box<Gap>> {
+    let Ok(path) = std::path::absolute(package_json) else {
+        return Ok(Catalogs::default());
+    };
+    for dir in path.ancestors().skip(1) {
+        for (name, kind) in [
+            ("pnpm-workspace.yaml", ManifestKind::PnpmWorkspaceYaml),
+            ("package.json", ManifestKind::PackageJson),
+        ] {
+            let root = dir.join(name);
+            if root == path || !root.is_file() {
+                continue;
+            }
+            let gap = |kind, detail: String| Box::new(Gap::new(kind, label(&root), detail));
+            let text = std::fs::read_to_string(&root)
+                .map_err(|error| gap(GapKind::Unreadable, error.to_string()))?;
+            let catalogs = Catalogs::parse(kind, &text)
+                .map_err(|error| gap(GapKind::Malformed, error.to_string()))?;
+            if !catalogs.is_empty() {
+                return Ok(catalogs);
+            }
+        }
+    }
+    Ok(Catalogs::default())
 }
 
 /// Name every entry that says it inherits but that the governing root never declared.

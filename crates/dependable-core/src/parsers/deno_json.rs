@@ -5,7 +5,7 @@
 //! `file:` imports are not registry dependencies and are dropped.
 
 use super::Parser;
-use super::json_scan::{JsonStringValue, scan_strings};
+use super::json_scan::{JsonStringValue, manifest_strings};
 use super::position::{line_starts, offset_to_line_col};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
@@ -18,7 +18,7 @@ impl Parser for DenoJsonParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
         let starts = line_starts(content);
         let mut items = Vec::new();
-        for entry in scan_strings(content) {
+        for entry in manifest_strings(content)? {
             if is_import_entry(&entry.path)
                 && let Some(item) = build_item(&entry, &starts)
             {

@@ -1,9 +1,11 @@
 //! Reading YAML into plain values.
 
-use saphyr_parser::{Event, Parser};
+use saphyr_parser::{Event, Parser, ScalarStyle};
 use serde_json::{Map, Value};
 
 use crate::error::ParseError;
+use crate::parsers::json_scan::JsonStringValue;
+use crate::parsers::position::line_starts;
 
 /// Deeper than any real lockfile, and shallow enough that nothing walking the result
 /// can exhaust the stack.
@@ -69,6 +71,82 @@ pub(crate) fn documents(content: &str) -> Result<Vec<Value>, ParseError> {
         }
     }
     Ok(documents)
+}
+
+/// Every string value in the first document of a manifest, with its path and where its
+/// text is, in document order.
+pub(crate) fn strings(content: &str) -> Result<Vec<JsonStringValue>, ParseError> {
+    // Refuses what the walk below would have to guess about.
+    documents(content)?;
+    let bom = if content.starts_with('\u{feff}') {
+        3
+    } else {
+        0
+    };
+    let text = &content[bom..];
+    let starts = line_starts(text);
+    let offset = |line: usize, column: usize| {
+        let start = starts.get(line - 1).copied().unwrap_or(text.len());
+        let rest = &text[start..];
+        start
+            + rest
+                .char_indices()
+                .nth(column)
+                .map_or(rest.len(), |(at, _)| at)
+    };
+    let mut out = Vec::new();
+    // The path to each open container's current value; the last part of a mapping's is
+    // empty while its key is awaited.
+    let mut path: Vec<Option<String>> = Vec::new();
+    let mut sequences: Vec<Option<usize>> = Vec::new();
+    for event in Parser::new_from_str(text) {
+        let (event, span) =
+            event.map_err(|e| ParseError::Structural(format!("invalid YAML: {e}")))?;
+        match event {
+            Event::DocumentEnd => break,
+            Event::Scalar(value, style, ..) => {
+                if let (Some(slot @ None), Some(None)) = (path.last_mut(), sequences.last()) {
+                    *slot = Some(value.into_owned());
+                    continue;
+                }
+                let quoted = matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted);
+                let start = offset(span.start.line(), span.start.col()) + usize::from(quoted);
+                let verbatim = text[start..].starts_with(value.as_ref());
+                out.push(JsonStringValue {
+                    path: path.iter().flatten().cloned().collect(),
+                    content_start: bom + start,
+                    content_end: bom + start + if verbatim { value.len() } else { 0 },
+                    escaped: !verbatim,
+                    value: value.into_owned(),
+                });
+            }
+            Event::SequenceStart(..) => {
+                path.push(Some("0".to_owned()));
+                sequences.push(Some(0));
+                continue;
+            }
+            Event::MappingStart(..) => {
+                path.push(None);
+                sequences.push(None);
+                continue;
+            }
+            Event::SequenceEnd | Event::MappingEnd => {
+                path.pop();
+                sequences.pop();
+            }
+            _ => continue,
+        }
+        // A value is complete: on to the next key, or the next index.
+        match (path.last_mut(), sequences.last_mut()) {
+            (Some(slot), Some(None)) => *slot = None,
+            (Some(slot), Some(Some(index))) => {
+                *index += 1;
+                *slot = Some(index.to_string());
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 enum Open {
