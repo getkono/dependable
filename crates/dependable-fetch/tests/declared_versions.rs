@@ -169,6 +169,7 @@ async fn a_range_or_floating_version_is_still_a_gap() {
         (GradleVersionCatalog, catalog("\"2.+\"")),
         (GradleVersionCatalog, catalog("\"latest.release\"")),
         (GradleVersionCatalog, catalog("\"2.2-SNAPSHOT\"")),
+        (GradleVersionCatalog, catalog("\"2.2.0-SNAPSHOT\"")),
         (Csproj, csproj("2.*")),
         (Csproj, csproj("[2.0,3.0)")),
         (Csproj, csproj("[2.0,)")),
@@ -308,4 +309,14 @@ async fn a_nuget_registry_that_does_not_answer_is_the_gap() {
         .await;
     let check = check(&server, ManifestKind::Csproj, &csproj("4.8")).await;
     assert_eq!(kinds(&check), [GapKind::RegistryUnavailable]);
+}
+
+#[tokio::test]
+async fn a_snapshot_is_looked_up_and_still_a_gap() {
+    let advisory = support::ranged("GHSA-s", "Maven", "g:a", "3.0", &["2.2.0-SNAPSHOT"]);
+    let server = server(&["2.1.0"], &[advisory]).await;
+    let manifest = catalog("\"2.2.0-SNAPSHOT\"");
+    let check = check(&server, ManifestKind::GradleVersionCatalog, &manifest).await;
+    assert_eq!(check.results[0].current_vulnerabilities, ["GHSA-s"]);
+    assert_eq!(kinds(&check), [GapKind::NoExactVersion]);
 }

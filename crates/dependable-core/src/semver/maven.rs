@@ -127,19 +127,24 @@ pub fn maven_constraint_to_semver(constraint: &str) -> String {
     maven_to_semver(c).map_or_else(String::new, |v| format!("={v}"))
 }
 
-/// Whether a bare version is spelled as one published release.
+/// Whether a version is a snapshot, which names whichever build was published last. Maven
+/// goes by how it ends, so `1.0-20240101.120000-1`, one build of it, is not one.
+#[must_use]
+pub(crate) fn is_snapshot(version: &str) -> bool {
+    version.to_ascii_lowercase().ends_with("snapshot")
+}
+
+/// Whether a bare version is spelled the way releases are.
 ///
 /// [`maven_to_semver`] reads any text that starts with a number, which is right for
 /// comparing published versions and too lenient for deciding that a declared one is
-/// exact. `1.0-SNAPSHOT` names whichever build was published last, and `1.x` is a
-/// wildcard written for another tool.
+/// exact. `1.x` is a wildcard written for another tool.
 #[must_use]
-pub(crate) fn names_one_release(version: &str) -> bool {
+pub(crate) fn is_version(version: &str) -> bool {
     version.split(['.', '-', '_']).all(|part| {
         !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_alphanumeric())
             && !part.eq_ignore_ascii_case("x")
-            && !part.eq_ignore_ascii_case("snapshot")
     })
 }
 

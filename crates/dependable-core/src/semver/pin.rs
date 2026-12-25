@@ -43,15 +43,18 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// The single version a constraint names, whether or not it is semver, or `None` when it
 /// names anything else.
 ///
-/// This is [`exact_pin`] without its last condition: a Maven `1.87` or `4.2.22.Final`
+/// Unlike [`exact_pin`], this does not ask for semver: a Maven `1.87` or `4.2.22.Final`
 /// and a NuGet `4.8` or `1.2.3.4` each name one release, and come back **as declared**,
 /// never padded. That is the spelling to ask an advisory source about. It is not one to
 /// hand to a semver comparison, which cannot read it.
 ///
-/// `None` for every range, union, wildcard and floating selector, as for [`exact_pin`].
-/// Where a version is not semver, `None` as well for one that is not a version in its own
-/// ecosystem either, and for a Maven `1.0-SNAPSHOT`, which names whichever build was
-/// published last.
+/// `None` for every range, union, wildcard and floating selector, as for [`exact_pin`],
+/// and for what is neither semver nor a version in its own ecosystem. `None` as well for
+/// a Maven snapshot (`1.0-SNAPSHOT`, `1.0.0-SNAPSHOT`), which names whichever build was
+/// published last. [`exact_pin`] does report one that is semver.
+///
+/// That a version is exact does not mean its registry has it. NuGet reads a bare version
+/// as a minimum, so one that was never published resolves to a later release.
 ///
 /// Pure: consults no registry, filesystem, or network.
 ///
@@ -66,6 +69,25 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// ```
 #[must_use]
 pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
+    let literal = single_version(constraint, ecosystem)?;
+    // The translations read past what they do not recognize, so a literal that is not
+    // semver has to be a version by its own ecosystem's rules.
+    let exact = match ecosystem {
+        // Read as PEP 440 already.
+        Ecosystem::Python => true,
+        Ecosystem::Jvm => {
+            !maven::is_snapshot(literal)
+                && (Version::parse(literal).is_ok() || maven::is_version(literal))
+        }
+        Ecosystem::CSharp => Version::parse(literal).is_ok() || nuget::is_version(literal),
+        _ => Version::parse(literal).is_ok(),
+    };
+    exact.then_some(literal)
+}
+
+/// The text of the one version `constraint` translates to, before asking whether that text
+/// is a version anything can use.
+fn single_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
     if ecosystem == Ecosystem::Python {
         return crate::semver::python::pinned(constraint);
     }
@@ -83,16 +105,7 @@ pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<
     if only.op != Op::Exact || only.minor.is_none() || only.patch.is_none() {
         return None;
     }
-
-    // The translations below read past what they do not recognize, so a literal that is
-    // not semver has to be a version by its own ecosystem's rules.
-    let is_version = Version::parse(literal).is_ok()
-        || match ecosystem {
-            Ecosystem::Jvm => maven::names_one_release(literal),
-            Ecosystem::CSharp => nuget::is_version(literal),
-            _ => false,
-        };
-    is_version.then_some(literal)
+    Some(literal)
 }
 
 /// The single version a constraint names, or `None` when it names anything else or names
@@ -159,7 +172,7 @@ pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<
 /// ```
 #[must_use]
 pub fn exact_pin(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
-    let version = exact_declared_version(constraint, ecosystem)?;
+    let version = single_version(constraint, ecosystem)?;
     // The version has to survive the trip every consumer makes with it, which is
     // `Version::parse` on the string exactly as written. Nothing downstream pads:
     // `declared_pin` puts this straight into a `Node::version`, and the renderers, the
@@ -337,6 +350,37 @@ mod tests {
         }
     }
 
+    /// Every pin is an exact version too, but for a Maven snapshot: the graph shows what
+    /// the manifest says, and coverage needs to know which build that was.
+    #[test]
+    fn only_a_snapshot_is_a_pin_without_being_exact() {
+        for (constraint, ecosystem, exact) in [
+            ("2.2.0-SNAPSHOT", Ecosystem::Jvm, false),
+            ("2.2.0", Ecosystem::Jvm, true),
+            ("32.1.3-jre", Ecosystem::Jvm, true),
+            ("1.0.0-x", Ecosystem::Jvm, true),
+            ("1.0.0--1", Ecosystem::Jvm, true),
+            // One build of a snapshot, by its timestamp.
+            ("2.2.0-20240101.120000-1", Ecosystem::Jvm, true),
+            // The word means nothing outside Maven.
+            ("2.2.0-SNAPSHOT", Ecosystem::CSharp, true),
+            ("2.2.0-SNAPSHOT", Ecosystem::Npm, true),
+            ("=2.2.0-snapshot", Ecosystem::Rust, true),
+            ("2.2.0-snapshot", Ecosystem::Elixir, true),
+            ("2.2.0-snapshot", Ecosystem::Dart, true),
+        ] {
+            let about = format!("{constraint:?} ({ecosystem:?})");
+            let pin = exact_pin(constraint, ecosystem);
+            assert!(pin.is_some(), "{about}");
+            let expected = if exact { pin } else { None };
+            assert_eq!(
+                exact_declared_version(constraint, ecosystem),
+                expected,
+                "{about}"
+            );
+        }
+    }
+
     #[test]
     fn what_does_not_name_one_release_has_no_exact_version() {
         for (constraint, ecosystem) in [
@@ -352,6 +396,9 @@ mod tests {
             // Not a wildcard to Maven, and not a version anybody publishes.
             ("2.x", Ecosystem::Jvm),
             ("2.2-SNAPSHOT", Ecosystem::Jvm),
+            ("2.2.0-SNAPSHOT", Ecosystem::Jvm),
+            ("2.2.0-beta-snapshot", Ecosystem::Jvm),
+            ("[2.2.0-SNAPSHOT]", Ecosystem::Jvm),
             ("[5.9,6.0)!!5.10", Ecosystem::Jvm),
             ("${junit.version}", Ecosystem::Jvm),
             ("1.${minor}", Ecosystem::Jvm),

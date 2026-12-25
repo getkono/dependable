@@ -22,8 +22,8 @@ use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
-    UnstableFilter, WorkspaceRoots, check_version_for, exact_declared_version, lockfile_items,
-    parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
+    UnstableFilter, WorkspaceRoots, check_version_for, exact_declared_version, exact_pin,
+    lockfile_items, parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
     swift_package_name_variants,
 };
 use futures::stream::{self, StreamExt};
@@ -2487,7 +2487,10 @@ fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> 
     //
     // `latest_compatible` is not a fallback here: on an errored fetch there is no version
     // list behind it, so only a locked version is trustworthy.
-    let exact = exact_version(&result.item, ecosystem);
+    //
+    // A Maven snapshot is not exact, and what is known about it is still worth reporting.
+    let exact = exact_version(&result.item, ecosystem)
+        .or_else(|| exact_pin(&result.item.version_constraint, ecosystem).map(str::to_owned));
     let version = if matches!(result.status, DependencyStatus::Error(_)) {
         exact
     } else {
