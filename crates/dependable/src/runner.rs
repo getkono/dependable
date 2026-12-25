@@ -2075,7 +2075,7 @@ fn collect_manifests(
     if kept.is_empty() && (ecosystems.is_empty() || !found.is_empty()) {
         gaps.push(Gap::new(
             GapKind::PathMissing,
-            root.display().to_string(),
+            output::shown(&root),
             // Say what was searched, not just that the answer was empty.
             format!(
                 "no manifest matched {} (searched {} manifest{} up to --depth {depth})",

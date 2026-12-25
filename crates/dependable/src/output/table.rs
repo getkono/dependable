@@ -89,10 +89,7 @@ fn render_one(report: &ManifestReport) {
     };
     println!(
         "{} — {} ({scope})",
-        report
-            .path
-            .display()
-            .if_supports_color(Stream::Stdout, OwoColorize::bold),
+        super::shown(&report.path).if_supports_color(Stream::Stdout, OwoColorize::bold),
         report.ecosystem.display_name(),
     );
     println!();
@@ -136,10 +133,7 @@ fn render_one(report: &ManifestReport) {
 fn render_lockfile(report: &ManifestReport, packages: usize) {
     println!(
         "{} — {} ({} installed)",
-        report
-            .path
-            .display()
-            .if_supports_color(Stream::Stdout, OwoColorize::bold),
+        super::shown(&report.path).if_supports_color(Stream::Stdout, OwoColorize::bold),
         report.ecosystem.display_name(),
         counted(packages, "package", "packages"),
     );

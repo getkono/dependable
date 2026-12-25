@@ -10,7 +10,7 @@ use crate::gate::Verdict;
 /// Never fails; returns `Result` to match the renderer signature.
 pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<()> {
     for report in reports {
-        let manifest = report.path.display().to_string();
+        let manifest = super::shown(&report.path);
         for result in &report.results {
             let ids = if result.current_vulnerabilities.is_empty() {
                 String::new()

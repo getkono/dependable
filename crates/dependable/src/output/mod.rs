@@ -223,6 +223,18 @@ pub fn posix(path: &Path) -> String {
         .join("/")
 }
 
+/// A path as every output prints it, so a printed path can be matched with one in
+/// `[[acknowledge]]`: `/` on every platform, and otherwise as given.
+#[must_use]
+pub fn shown(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    }
+}
+
 /// ` (via app 0.1.0 > middle 2.0.0)` for a package something else pulls in.
 #[must_use]
 pub fn via_note(result: &CheckResult) -> String {

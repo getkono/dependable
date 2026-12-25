@@ -167,7 +167,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
     let summary = Summary::of(reports);
     let mut results = Vec::new();
     for report in reports {
-        let manifest = report.path.display().to_string();
+        let manifest = super::shown(&report.path);
         let workspace_root = report
             .workspace_root
             .as_ref()
@@ -235,7 +235,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             .iter()
             .filter_map(|report| {
                 Some(LockfileDto {
-                    path: report.path.display().to_string(),
+                    path: super::shown(&report.path),
                     ecosystem: report.ecosystem.display_name(),
                     packages: report.locked_packages?,
                 })
