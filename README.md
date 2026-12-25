@@ -149,15 +149,16 @@ registry = ["https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/
 
 Each package comes from the first repository that lists the version you use. Between these two
 the order does not matter for that: each has old copies of some of the other's packages, and
-is passed over where it lacks the version. If one fails to answer, the package is not
+is passed over where it lacks the version. Where both list it, the first also decides which
+versions updates are computed from. If one fails to answer, the package is not
 verified, whatever a later one would say.
 
 In a list, any other repository counts as private: its packages are not looked up in advisory
 data and are listed as not verified. A repository after it never hears their names, and one
 before it does, so **list your own first**.
 
-A single `registry = "URL"` is assumed to be a mirror of Maven Central, so the names of its
-packages **are sent to OSV even if it is private**.
+A single `registry = "URL"` is assumed to be a mirror of the public registry, for the JVM and
+every other ecosystem, so the names of its packages **are sent to OSV even if it is private**.
 
 ### Part of a repository
 
