@@ -33,6 +33,11 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
     command.arg("fix").arg(dir).args(args);
     command.env_remove("DEPENDABLE_FAIL_ON");
+    // These assert on the text, never on its color.
+    command
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1");
     command.output().expect("run dependable fix")
 }
 
@@ -287,6 +292,11 @@ fn run_in(home: &Path, scan: &Path, config: &Path, args: &[&str]) -> Output {
         .arg("--no-vuln")
         .args(args);
     command.env_remove("DEPENDABLE_FAIL_ON");
+    // These assert on the text, never on its color.
+    command
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1");
     // A user `.npmrc` would override the configured registry and send the run at
     // the real npm.
     command.env("HOME", home);

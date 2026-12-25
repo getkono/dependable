@@ -2,11 +2,11 @@
 
 use dependable_fetch::osv::AdvisoryCategory;
 use dependable_fetch::{CheckResult, DependencyStatus, Item};
-use owo_colors::{OwoColorize, Stream, Style};
+use owo_colors::Style;
 
 use super::{
-    ManifestReport, Summary, current_display, kind_annotation, latest_display, notices, printable,
-    via_note,
+    ManifestReport, Summary, current_display, kind_annotation, latest_display, notices, paint,
+    printable, via_note,
 };
 use crate::gate::Verdict;
 
@@ -52,7 +52,9 @@ fn coverage_line(verdict: &Verdict) -> String {
     );
     let open = coverage.gaps().len();
     if open > 0 {
-        line.push_str(&format!("; {open} NOT verified, listed on stderr"));
+        let open = format!("{open} NOT verified, listed on stderr");
+        line.push_str("; ");
+        line.push_str(&paint(&open, Style::new().yellow().bold()));
     }
     let acknowledged = coverage.acknowledged().len();
     if acknowledged > 0 {
@@ -89,7 +91,7 @@ fn render_one(report: &ManifestReport) {
     };
     println!(
         "{} — {} ({scope})",
-        super::shown(&report.path).if_supports_color(Stream::Stdout, OwoColorize::bold),
+        paint(&super::shown(&report.path), Style::new().bold()),
         report.ecosystem.display_name(),
     );
     println!();
@@ -111,10 +113,11 @@ fn render_one(report: &ManifestReport) {
     let wc = width(rows.iter().map(|(_, c, _, _)| c.len()), "Current");
     let wl = width(rows.iter().map(|(_, _, l, _)| l.len()), "Latest");
 
-    println!(
+    let header = format!(
         "{:<wp$}  {:<wc$}  {:<wl$}  Status",
         "Package", "Current", "Latest"
     );
+    println!("{}", paint(&header, Style::new().bold()));
     for (name, current, latest, result) in &rows {
         println!(
             "{:<wp$}  {:<wc$}  {:<wl$}  {}",
@@ -133,7 +136,7 @@ fn render_one(report: &ManifestReport) {
 fn render_lockfile(report: &ManifestReport, packages: usize) {
     println!(
         "{} — {} ({} installed)",
-        super::shown(&report.path).if_supports_color(Stream::Stdout, OwoColorize::bold),
+        paint(&super::shown(&report.path), Style::new().bold()),
         report.ecosystem.display_name(),
         counted(packages, "package", "packages"),
     );
@@ -222,10 +225,7 @@ fn status_cell(result: &CheckResult) -> String {
         DependencyStatus::Undetermined => Style::new().yellow(),
         _ => Style::new(),
     };
-    format!(
-        "{}",
-        text.if_supports_color(Stream::Stdout, |t| t.style(style))
-    )
+    paint(&text, style)
 }
 
 /// `n singular` / `n plural`, since English will not derive one from the other.

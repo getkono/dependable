@@ -26,6 +26,7 @@ use dependable_tui::TuiOptions;
 use futures::{StreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
+use owo_colors::Style;
 
 use crate::cli::{
     CheckArgs, CheckFormat, EcosystemArg, FailOn, FixArgs, Format, ListArgs, TreeArgs, TuiArgs,
@@ -36,7 +37,7 @@ use crate::config::{PolicySource, load_policy};
 use crate::fix;
 use crate::gate::{AdvisoryData, Base, Exceptions, Verdict};
 use crate::output::list::ProjectReport;
-use crate::output::{self, ManifestReport, printable};
+use crate::output::{self, ManifestReport, paint, printable};
 
 /// Effective settings after layering CLI flags over env vars over config.
 struct Settings {
@@ -1531,11 +1532,16 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         }
         println!(
             "{}{}",
-            plan.path.display(),
+            paint(&plan.path.display().to_string(), Style::new().bold()),
             if args.dry_run { " (dry run)" } else { "" }
         );
         for record in &plan.records {
-            println!("  {} {} → {}", record.name, record.from, record.to);
+            println!(
+                "  {} {} → {}",
+                paint(&record.name, Style::new().cyan()),
+                paint(&record.from, Style::new().dimmed()),
+                paint(&record.to, Style::new().green())
+            );
             total += 1;
         }
     }
