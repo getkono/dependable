@@ -22,8 +22,9 @@ use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
-    UnstableFilter, WorkspaceRoots, check_version_for, exact_pin, lockfile_items, parse,
-    parse_lockfile, parse_project, resolve_workspace_inheritance, swift_package_name_variants,
+    UnstableFilter, WorkspaceRoots, check_version_for, exact_declared_version, exact_pin,
+    lockfile_items, parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
+    swift_package_name_variants,
 };
 use futures::stream::{self, StreamExt};
 use semver::Version as SemverVersion;
@@ -446,12 +447,15 @@ type LockCache = Arc<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Resolv
 /// The one version of `item` that is known to be in use: the locked one, else an exact
 /// pin. `None` for a range, whose resolution this run never saw.
 ///
+/// It is spelled as declared, which need not be semver: a Maven `1.87` is as exact as a
+/// `1.87.0`. This says which release to look up, not that it can be compared.
+///
 /// A pin counts even where the registry no longer lists it. A release pulled for being
 /// malicious is exactly the one worth asking about, and it is the one that is missing.
 fn exact_version(item: &Item, ecosystem: Ecosystem) -> Option<String> {
     item.locked_version
         .clone()
-        .or_else(|| exact_pin(&item.version_constraint, ecosystem).map(str::to_owned))
+        .or_else(|| exact_declared_version(&item.version_constraint, ecosystem).map(str::to_owned))
 }
 
 /// What the lockfile and the registry configuration say about each result, by index.
@@ -544,7 +548,13 @@ fn account_for(
                 ),
             ),
             Some(version) if standing.missing.contains(&i) => {
-                gap(GapKind::NotInRegistry, not_published(version));
+                let mut why = not_published(version);
+                // A bare NuGet version is a minimum, so the build does not fail: it gets
+                // a release that was not looked up.
+                if ecosystem == Ecosystem::CSharp && !item.version_constraint.contains('[') {
+                    why.push_str(", so NuGet looks for a later one");
+                }
+                gap(GapKind::NotInRegistry, why);
             }
             Some(_) if problems.contains_key(&i) => {
                 let (kind, why) = &problems[&i];
@@ -2099,8 +2109,9 @@ fn worth_a_row(result: &CheckResult) -> bool {
 
 /// Whether the registry that listed `listed` for `name` does not have `version`.
 ///
-/// Asked only where versions are compared by their own ecosystem's rules: elsewhere a
-/// different spelling would be taken for a missing release.
+/// Asked only where two spellings of one version can be told from two versions: elsewhere
+/// a different spelling would be taken for a missing release. NuGet's list has every
+/// release, unlisted ones too.
 async fn is_missing(
     fetcher: &Arc<dyn RegistryFetcher>,
     listed: &FetchedVersions,
@@ -2108,7 +2119,7 @@ async fn is_missing(
     name: &str,
     version: &str,
 ) -> bool {
-    has_native_rules(ecosystem)
+    (has_native_rules(ecosystem) || ecosystem == Ecosystem::CSharp)
         && !listed.lists(ecosystem, version)
         // An error here is not an answer, and the list already came back without it.
         && !crate::retry::with_retry(|| fetcher.has_unlisted(name, version))
@@ -2460,11 +2471,11 @@ fn same_flavour_only(
 
 /// The OSV query for one result, or `None` if there is nothing to ask about.
 ///
-/// The version is the locked one if the lockfile resolved it, else the best
-/// version satisfying the constraint — which is what an unlocked project would
-/// actually install. Shared by the batch scan and the advisory-enrichment pass so
-/// the two produce identical cache keys, and so the advisories describe the exact
-/// version that was flagged.
+/// The version is the locked one if the lockfile resolved it, else the one the
+/// manifest pins, exactly as it is spelled there, else the best version satisfying the
+/// constraint — which is what an unlocked project would actually install. Shared by the
+/// batch scan and the advisory-enrichment pass so the two produce identical cache keys,
+/// and so the advisories describe the exact version that was flagged.
 fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> {
     if !result.item.is_checkable() {
         return Vec::new();
@@ -2476,7 +2487,10 @@ fn osv_queries_for(result: &CheckResult, ecosystem: Ecosystem) -> Vec<OsvQuery> 
     //
     // `latest_compatible` is not a fallback here: on an errored fetch there is no version
     // list behind it, so only a locked version is trustworthy.
-    let exact = exact_version(&result.item, ecosystem);
+    //
+    // A Maven snapshot is not exact, and what is known about it is still worth reporting.
+    let exact = exact_version(&result.item, ecosystem)
+        .or_else(|| exact_pin(&result.item.version_constraint, ecosystem).map(str::to_owned));
     let version = if matches!(result.status, DependencyStatus::Error(_)) {
         exact
     } else {

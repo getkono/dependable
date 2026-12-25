@@ -4,23 +4,22 @@
 //! not which one it uses. A few name a single release outright — Cargo's
 //! `=1.2.3`, PEP 440's `==2.28.1`, NuGet's `[1.2.3]`, a bare Maven, Hex, or NuGet
 //! version — and for those the manifest has already answered the question a
-//! lockfile would otherwise have to. [`exact_pin`] is how a caller with only a
-//! manifest in hand tells the two apart.
+//! lockfile would otherwise have to.
 //!
-//! The decision is made by *translation*, not by a per-ecosystem table of
-//! spellings: the constraint goes through the same
-//! [`to_semver_constraint`] every version
-//! check already uses, and it is a pin exactly when that translation is a single
-//! `=` comparator at full precision *and* the declared literal is itself a
-//! `semver::Version`. Nothing here invents a reading an ecosystem's translator does
-//! not already make, so a package this reports a version for is a package
-//! [`check_version`](crate::semver::check_version) would call satisfied by that
-//! same version and no other.
+//! Two questions are asked of such a constraint, and they have different answers:
 //!
-//! The two conditions answer different questions and neither implies the other.
-//! The translation says what the ecosystem *means*; the parse of the raw literal
-//! says whether the string that comes back is one a consumer can compare with. A
-//! Maven `4.12` passes the first and fails the second: it means exactly `4.12`, but
+//! - [`exact_declared_version`]: *does it name one release?* This is what decides
+//!   whether a package can be looked up in advisory data, which needs the version as
+//!   its registry spells it and nothing more.
+//! - [`exact_pin`]: *and can that version be compared as semver, as written?* This is
+//!   what a dependency graph needs, because its consumers compare what it holds.
+//!
+//! The first is decided by *translation*: the constraint goes through the same
+//! [`to_semver_constraint`] every version check already uses, and it names one release
+//! only when that translation is a single `=` comparator at full precision. Nothing
+//! here invents a reading an ecosystem's translator does not already make.
+//!
+//! A Maven `4.12` passes the first and fails the second: it means exactly `4.12`, but
 //! every consumer reads `Node::version` as written, and `Version::parse("4.12")`
 //! fails — which `check_version` treats as no locked version at all and answers
 //! with a green `ok` against a registry offering `4.13.2`.
@@ -29,6 +28,7 @@ use ::semver::{Op, Version, VersionReq};
 
 use crate::ecosystem::Ecosystem;
 use crate::semver::normalize::to_semver_constraint;
+use crate::semver::{maven, nuget};
 
 /// Characters that cannot appear inside a single published version, and whose
 /// presence means the extracted literal is still part of a range, a union, or a
@@ -40,7 +40,76 @@ const NOT_IN_A_VERSION: &[char] = &[
     ',', '[', ']', '(', ')', '=', '<', '>', '~', '^', '!', '*', '|', '$', '"', '\'',
 ];
 
-/// The single version a constraint names, or `None` when it names anything else.
+/// The single version a constraint names, whether or not it is semver, or `None` when it
+/// names anything else.
+///
+/// Unlike [`exact_pin`], this does not ask for semver: a Maven `1.87` or `4.2.22.Final`
+/// and a NuGet `4.8` or `1.2.3.4` each name one release, and come back **as declared**,
+/// never padded. That is the spelling to ask an advisory source about. It is not one to
+/// hand to a semver comparison, which cannot read it.
+///
+/// `None` for every range, union, wildcard and floating selector, as for [`exact_pin`],
+/// and for what is neither semver nor a version in its own ecosystem. `None` as well for
+/// a Maven snapshot (`1.0-SNAPSHOT`, `1.0.0-SNAPSHOT`), which names whichever build was
+/// published last. [`exact_pin`] does report one that is semver.
+///
+/// That a version is exact does not mean its registry has it. NuGet reads a bare version
+/// as a minimum, so one that was never published resolves to a later release.
+///
+/// Pure: consults no registry, filesystem, or network.
+///
+/// # Examples
+/// ```
+/// use dependable_core::{Ecosystem, exact_declared_version};
+///
+/// assert_eq!(exact_declared_version("4.12", Ecosystem::Jvm), Some("4.12"));
+/// assert_eq!(exact_declared_version("[4.8]", Ecosystem::CSharp), Some("4.8"));
+/// assert_eq!(exact_declared_version("[2.0,3.0)", Ecosystem::Jvm), None);
+/// assert_eq!(exact_declared_version("4.*", Ecosystem::CSharp), None);
+/// ```
+#[must_use]
+pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
+    let literal = single_version(constraint, ecosystem)?;
+    // The translations read past what they do not recognize, so a literal that is not
+    // semver has to be a version by its own ecosystem's rules.
+    let exact = match ecosystem {
+        // Read as PEP 440 already.
+        Ecosystem::Python => true,
+        Ecosystem::Jvm => {
+            !maven::is_snapshot(literal)
+                && (Version::parse(literal).is_ok() || maven::is_version(literal))
+        }
+        Ecosystem::CSharp => Version::parse(literal).is_ok() || nuget::is_version(literal),
+        _ => Version::parse(literal).is_ok(),
+    };
+    exact.then_some(literal)
+}
+
+/// The text of the one version `constraint` translates to, before asking whether that text
+/// is a version anything can use.
+fn single_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
+    if ecosystem == Ecosystem::Python {
+        return crate::semver::python::pinned(constraint);
+    }
+    let mut literal = pin_literal(constraint)?;
+    if ecosystem == Ecosystem::Npm {
+        literal = literal.strip_prefix('v').unwrap_or(literal);
+    }
+
+    // The ecosystem's own translation decides. One comparator, `=`, at full
+    // precision: anything else names a set, however exact it looks.
+    let req = VersionReq::parse(&to_semver_constraint(constraint, ecosystem)).ok()?;
+    let [only] = req.comparators.as_slice() else {
+        return None;
+    };
+    if only.op != Op::Exact || only.minor.is_none() || only.patch.is_none() {
+        return None;
+    }
+    Some(literal)
+}
+
+/// The single version a constraint names, or `None` when it names anything else or names
+/// one that is not semver as written.
 ///
 /// Returns a slice of `constraint` itself — the version **as the manifest spells
 /// it**, with only surrounding whitespace, an enclosing single-version interval
@@ -73,6 +142,9 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// offering `4.13.2`. Reporting nothing is honest; reporting a version that turns
 /// into a false "ok" downstream is not.
 ///
+/// [`exact_declared_version`] is the question without that condition, for a caller that
+/// looks the version up instead of comparing it.
+///
 /// Padding the literal to make it parse is not available: `4.12.0` is a different
 /// artifact from `4.12` and the registry may publish neither, so the only string
 /// that can be reported is the declared one, and the only test that means anything
@@ -100,32 +172,14 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// ```
 #[must_use]
 pub fn exact_pin(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
-    if ecosystem == Ecosystem::Python {
-        return crate::semver::python::pinned(constraint);
-    }
-    let mut literal = pin_literal(constraint)?;
-    if ecosystem == Ecosystem::Npm {
-        literal = literal.strip_prefix('v').unwrap_or(literal);
-    }
-
-    // The ecosystem's own translation decides. One comparator, `=`, at full
-    // precision: anything else names a set, however exact it looks.
-    let req = VersionReq::parse(&to_semver_constraint(constraint, ecosystem)).ok()?;
-    let [only] = req.comparators.as_slice() else {
-        return None;
-    };
-    if only.op != Op::Exact || only.minor.is_none() || only.patch.is_none() {
-        return None;
-    }
-
-    // And the literal has to survive the trip every consumer makes with it, which
-    // is `Version::parse` on the string exactly as written. Nothing downstream
-    // pads: `declared_pin` puts this straight into a `Node::version`, and the
-    // renderers, the JSON and DOT emitters, the OSV query, and the TUI's lookup
-    // all read that field raw. Normalizing here would prove a claim about a string
-    // no consumer ever constructs.
-    Version::parse(literal).ok()?;
-    Some(literal)
+    let version = single_version(constraint, ecosystem)?;
+    // The version has to survive the trip every consumer makes with it, which is
+    // `Version::parse` on the string exactly as written. Nothing downstream pads:
+    // `declared_pin` puts this straight into a `Node::version`, and the renderers, the
+    // JSON and DOT emitters, and the TUI's lookup all read that field raw. Normalizing
+    // here would prove a claim about a string no consumer ever constructs. Python is
+    // compared under PEP 440, which has already read it.
+    (ecosystem == Ecosystem::Python || Version::parse(version).is_ok()).then_some(version)
 }
 
 /// Strip a constraint down to the version literal it is built around, without
@@ -263,6 +317,111 @@ mod tests {
             assert_eq!(
                 exact_pin(constraint, ecosystem),
                 want,
+                "{constraint:?} ({ecosystem:?})"
+            );
+        }
+    }
+
+    /// What names one release but is not semver: exact, and still not a pin for the graph.
+    #[test]
+    fn an_exact_version_does_not_have_to_be_semver() {
+        for (constraint, ecosystem, want) in [
+            ("1.87", Ecosystem::Jvm, "1.87"),
+            ("2.2", Ecosystem::Jvm, "2.2"),
+            ("[1.87]", Ecosystem::Jvm, "1.87"),
+            ("4.2.22.Final", Ecosystem::Jvm, "4.2.22.Final"),
+            ("2026.11.01", Ecosystem::Jvm, "2026.11.01"),
+            ("20231013", Ecosystem::Jvm, "20231013"),
+            ("9.4.51.v20230217", Ecosystem::Jvm, "9.4.51.v20230217"),
+            ("2.0-no_aop", Ecosystem::Jvm, "2.0-no_aop"),
+            ("4.8", Ecosystem::CSharp, "4.8"),
+            ("[4.8]", Ecosystem::CSharp, "4.8"),
+            ("4", Ecosystem::CSharp, "4"),
+            ("4.8-beta.1", Ecosystem::CSharp, "4.8-beta.1"),
+            ("1.2.3.4", Ecosystem::CSharp, "1.2.3.4"),
+        ] {
+            let about = format!("{constraint:?} ({ecosystem:?})");
+            assert_eq!(
+                exact_declared_version(constraint, ecosystem),
+                Some(want),
+                "{about}"
+            );
+            assert_eq!(exact_pin(constraint, ecosystem), None, "{about}");
+        }
+    }
+
+    /// Every pin is an exact version too, but for a Maven snapshot: the graph shows what
+    /// the manifest says, and coverage needs to know which build that was.
+    #[test]
+    fn only_a_snapshot_is_a_pin_without_being_exact() {
+        for (constraint, ecosystem, exact) in [
+            ("2.2.0-SNAPSHOT", Ecosystem::Jvm, false),
+            ("2.2.0", Ecosystem::Jvm, true),
+            ("32.1.3-jre", Ecosystem::Jvm, true),
+            ("1.0.0-x", Ecosystem::Jvm, true),
+            ("1.0.0--1", Ecosystem::Jvm, true),
+            // One build of a snapshot, by its timestamp.
+            ("2.2.0-20240101.120000-1", Ecosystem::Jvm, true),
+            // The word means nothing outside Maven.
+            ("2.2.0-SNAPSHOT", Ecosystem::CSharp, true),
+            ("2.2.0-SNAPSHOT", Ecosystem::Npm, true),
+            ("=2.2.0-snapshot", Ecosystem::Rust, true),
+            ("2.2.0-snapshot", Ecosystem::Elixir, true),
+            ("2.2.0-snapshot", Ecosystem::Dart, true),
+        ] {
+            let about = format!("{constraint:?} ({ecosystem:?})");
+            let pin = exact_pin(constraint, ecosystem);
+            assert!(pin.is_some(), "{about}");
+            let expected = if exact { pin } else { None };
+            assert_eq!(
+                exact_declared_version(constraint, ecosystem),
+                expected,
+                "{about}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_does_not_name_one_release_has_no_exact_version() {
+        for (constraint, ecosystem) in [
+            ("[2.0,3.0)", Ecosystem::Jvm),
+            ("[2.0,)", Ecosystem::Jvm),
+            ("(1.0)", Ecosystem::Jvm),
+            ("[1.0],[2.0]", Ecosystem::Jvm),
+            ("2.+", Ecosystem::Jvm),
+            ("+", Ecosystem::Jvm),
+            ("latest.release", Ecosystem::Jvm),
+            ("LATEST", Ecosystem::Jvm),
+            ("RELEASE", Ecosystem::Jvm),
+            // Not a wildcard to Maven, and not a version anybody publishes.
+            ("2.x", Ecosystem::Jvm),
+            ("2.2-SNAPSHOT", Ecosystem::Jvm),
+            ("2.2.0-SNAPSHOT", Ecosystem::Jvm),
+            ("2.2.0-beta-snapshot", Ecosystem::Jvm),
+            ("[2.2.0-SNAPSHOT]", Ecosystem::Jvm),
+            ("[5.9,6.0)!!5.10", Ecosystem::Jvm),
+            ("${junit.version}", Ecosystem::Jvm),
+            ("1.${minor}", Ecosystem::Jvm),
+            ("1..2", Ecosystem::Jvm),
+            ("1.0@aar", Ecosystem::Jvm),
+            ("4.*", Ecosystem::CSharp),
+            ("4.8-*", Ecosystem::CSharp),
+            ("[4.8,5.0)", Ecosystem::CSharp),
+            ("[4.8,)", Ecosystem::CSharp),
+            ("(4.8)", Ecosystem::CSharp),
+            ("$(RoslynVersion)", Ecosystem::CSharp),
+            ("1.2.3.x", Ecosystem::CSharp),
+            ("1.2.3.4.5", Ecosystem::CSharp),
+            ("4.8-", Ecosystem::CSharp),
+            // A partial version is a range in these.
+            ("1.2", Ecosystem::Npm),
+            ("=1.2", Ecosystem::Rust),
+            ("==1.0.*", Ecosystem::Python),
+            ("", Ecosystem::Jvm),
+        ] {
+            assert_eq!(
+                exact_declared_version(constraint, ecosystem),
+                None,
                 "{constraint:?} ({ecosystem:?})"
             );
         }
