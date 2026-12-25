@@ -17,7 +17,9 @@
 //! | --- | --- | --- |
 //! | [`DEP001`] | a newer version of the dependency is available | `warning` |
 //! | [`DEP002`] | the version in use is affected by a known advisory | `error` |
-//! | [`DEP003`] | the project's dependency list could not be read | `warning` |
+//! | [`DEP003`] | something was not verified | `error`, or `warning` for an unread list |
+//! | [`DEP004`] | a withdrawn release | `warning` |
+//! | [`DEP005`] | a notice such as "unmaintained" | `warning` |
 //!
 //! One result is emitted **per advisory ID**, so each CVE becomes its own alert
 //! carrying its own `properties.cvssScore`, and one result per dependency for
@@ -66,9 +68,10 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, Prefix};
 
 use dependable_core::result::{Advisory, Severity};
-use dependable_core::{CheckResult, DependencyStatus, Item, PackageSource};
+use dependable_core::{CheckResult, DependencyStatus, Ecosystem, Item, PackageSource};
 use serde::Serialize;
 
+use crate::gate::Unverified;
 use crate::report::error::ReportError;
 use crate::report::model::Report;
 
@@ -85,6 +88,12 @@ pub const DEP002: &str = "DEP002";
 /// unread one otherwise share, so the finding that distinguishes them cannot
 /// itself be a per-dependency one.
 pub const DEP003: &str = "DEP003";
+
+/// A release its publisher took back: yanked, retracted or deprecated.
+pub const DEP004: &str = "DEP004";
+
+/// An advisory that is not a vulnerability, such as "unmaintained".
+pub const DEP005: &str = "DEP005";
 
 /// The SARIF schema this renderer targets.
 const SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json";
@@ -147,6 +156,8 @@ struct Finding {
     start_line: Option<usize>,
     fingerprint: String,
     properties: ResultProperties,
+    /// Why the project accepts this finding. Code scanning then closes it.
+    accepted: Option<String>,
 }
 
 /// Every finding in `report`, in manifest order, then result order, then by
@@ -168,16 +179,17 @@ fn findings(report: &Report) -> Vec<Finding> {
         }
         for result in &manifest.results {
             let line = start_line(&result.item);
+            findings.extend(notice_findings(result, ecosystem.osv_name(), &uri, line));
             match result.status {
                 DependencyStatus::Vulnerable => {
                     for id in advisory_ids(result) {
-                        findings.push(vulnerable_finding(
-                            result,
-                            id,
-                            ecosystem.osv_name(),
-                            &uri,
-                            line,
-                        ));
+                        let mut finding = vulnerable_finding(result, id, ecosystem, &uri, line);
+                        finding.accepted = report
+                            .accepted
+                            .iter()
+                            .find(|a| a.package == result.item.name && a.advisory == id)
+                            .map(|a| format!("{} (until {})", a.reason, a.expires));
+                        findings.push(finding);
                     }
                 }
                 DependencyStatus::Outdated => findings.push(outdated_finding(
@@ -199,15 +211,19 @@ fn findings(report: &Report) -> Vec<Finding> {
                 // `PatchAvailable` is deliberately silent: it keeps SARIF aligned
                 // with `FailOn::Outdated`, which excludes patches, and stops the
                 // Security tab drowning in notes.
-                // `UpToDate`, `Local` and `Git` have nothing to report, and
-                // `Error` is a tool failure rather than a finding about the code
-                // — the CLI already puts it on stderr. `Undetermined` is the same
-                // shape as `Error`: nothing was learned, so there is no finding to
-                // pin to a line — and it has no line to pin one to, since a
-                // dependency deferring its version elsewhere records no span. The
-                // CLI's manifest-level warning is where that belongs.
+                // A dependency that could not be checked is in `report.unverified`.
                 _ => {}
             }
+        }
+    }
+    for entry in &report.unverified {
+        let uri = uri_for(&report.root, Path::new(&entry.path));
+        // Its own finding already says so.
+        let unread = findings
+            .iter()
+            .any(|f| f.uri == uri && f.properties.dependency_list_unread.is_some());
+        if !unread {
+            findings.push(unverified_finding(entry, uri));
         }
     }
     findings
@@ -252,12 +268,14 @@ fn advisory_ids(result: &CheckResult) -> Vec<&str> {
 fn vulnerable_finding(
     result: &CheckResult,
     id: &str,
-    ecosystem: &'static str,
+    ecosystem: Ecosystem,
     uri: &str,
     start_line: Option<usize>,
 ) -> Finding {
     let advisory = result.advisory(id);
     let current = current_version(result);
+    let fixed = result.fixed_version(ecosystem);
+    let ecosystem = ecosystem.osv_name();
     // A lockfile can hold the same package at two vulnerable versions, which are two
     // findings. A manifest cannot, and its fingerprint predates this.
     let package = if result.item.source == PackageSource::Locked {
@@ -269,13 +287,21 @@ fn vulnerable_finding(
         rule_id: DEP002,
         rule_index: 1,
         level: level_for(advisory),
-        message: vulnerable_message(&result.item.name, &current, id, advisory, result),
+        message: vulnerable_message(
+            &result.item.name,
+            &current,
+            id,
+            advisory,
+            result,
+            fixed.as_deref(),
+        ),
         uri: uri.to_string(),
         start_line,
         fingerprint: fingerprint(DEP002, ecosystem, &package, id, uri),
+        accepted: None,
         properties: ResultProperties {
             package: Some(result.item.name.clone()),
-            ecosystem,
+            ecosystem: Some(ecosystem),
             current_version: Some(current),
             latest_version: latest_version(result),
             status: Some(result.status.token()),
@@ -327,9 +353,10 @@ fn outdated_finding(
             result.status.token(),
             uri,
         ),
+        accepted: None,
         properties: ResultProperties {
             package: Some(result.item.name.clone()),
-            ecosystem,
+            ecosystem: Some(ecosystem),
             current_version: Some(current),
             latest_version: latest,
             status: Some(result.status.token()),
@@ -344,6 +371,76 @@ fn outdated_finding(
             cwe_ids: Vec::new(),
             advisory_url: None,
         },
+    }
+}
+
+/// One finding per withdrawn release and per advisory that is not a vulnerability.
+fn notice_findings(
+    result: &CheckResult,
+    ecosystem: &'static str,
+    uri: &str,
+    start_line: Option<usize>,
+) -> Vec<Finding> {
+    let package = &result.item.name;
+    let current = current_version(result);
+    let finding = |rule_id, rule_index, message, key: &str, id: Option<&str>| Finding {
+        rule_id,
+        rule_index,
+        level: Level::Warning,
+        message,
+        uri: uri.to_owned(),
+        start_line,
+        fingerprint: fingerprint(
+            rule_id,
+            ecosystem,
+            &format!("{package}@{current}"),
+            key,
+            uri,
+        ),
+        accepted: None,
+        properties: ResultProperties {
+            package: Some(package.clone()),
+            ecosystem: Some(ecosystem),
+            current_version: Some(current.clone()),
+            latest_version: latest_version(result),
+            status: Some(result.status.token()),
+            advisory_id: id.map(str::to_owned),
+            ..ResultProperties::default()
+        },
+    };
+    let via = via_sentence(result);
+    let withdrawn = result.withdrawn.iter().map(|why| {
+        let message = format!("`{package}` {current} was withdrawn by its publisher: {why}.{via}");
+        finding(DEP004, 3, message, "withdrawn", None)
+    });
+    let notices = result
+        .advisories
+        .iter()
+        .filter(|advisory| !advisory.category.is_vulnerable())
+        .map(|advisory| {
+            let message = format!(
+                "`{package}` {current} is {} ({}): {}.{via}",
+                advisory.category.token(),
+                advisory.id,
+                advisory.title()
+            );
+            finding(DEP005, 4, message, &advisory.id, Some(&advisory.id))
+        });
+    withdrawn.chain(notices).collect()
+}
+
+/// A [`DEP003`] finding for something the run did not verify.
+fn unverified_finding(entry: &Unverified, uri: String) -> Finding {
+    Finding {
+        rule_id: DEP003,
+        rule_index: 2,
+        level: Level::Error,
+        message: format!("Not verified: {}", entry.what),
+        start_line: None,
+        fingerprint: format!("{DEP003}:{uri}:{}", entry.what),
+        uri,
+        accepted: entry.acknowledged.clone(),
+        properties: ResultProperties::default(),
     }
 }
 
@@ -371,9 +468,10 @@ fn unread_finding(ecosystem: &'static str, uri: &str) -> Finding {
         // No package to key on, so the manifest is the identity: one alert per
         // manifest, reopened only if the same manifest goes unread again.
         fingerprint: format!("{DEP003}:{ecosystem}:{uri}"),
+        accepted: None,
         properties: ResultProperties {
             package: None,
-            ecosystem,
+            ecosystem: Some(ecosystem),
             current_version: None,
             latest_version: None,
             // No dependency has a status here, because no dependency was read.
@@ -447,6 +545,14 @@ fn outdated_message(package: &str, current: &str, latest: Option<&str>, ecosyste
     }
 }
 
+fn via_sentence(result: &CheckResult) -> String {
+    if result.via.is_empty() {
+        String::new()
+    } else {
+        format!(" Pulled in through {}.", result.via.join(" > "))
+    }
+}
+
 /// The [`DEP002`] message. Every clause after the first is conditional, so the
 /// text degrades to `` `pkg` 1.0.0 is affected by RUSTSEC-0000-0000. `` when
 /// advisory enrichment is off — still a valid, non-empty `message.text`.
@@ -456,12 +562,9 @@ fn vulnerable_message(
     id: &str,
     advisory: Option<&Advisory>,
     result: &CheckResult,
+    fixed: Option<&str>,
 ) -> String {
-    let via = if result.via.is_empty() {
-        String::new()
-    } else {
-        format!(" Pulled in through {}.", result.via.join(" > "))
-    };
+    let via = via_sentence(result);
     let Some(advisory) = advisory else {
         return format!("`{package}` {current} is affected by {id}.{via}");
     };
@@ -475,8 +578,8 @@ fn vulnerable_message(
             advisory.fixed_versions.join(", ")
         ));
     }
-    if let Some(latest) = latest_version(result) {
-        message.push_str(&format!(" Upgrade to {latest}."));
+    if let Some(fixed) = fixed {
+        message.push_str(&format!(" Upgrade to {fixed} or later."));
     }
     if let Some(score) = advisory.severity.score {
         message.push_str(&format!(" CVSS {score}."));
@@ -654,7 +757,7 @@ fn build(findings: &[Finding]) -> SarifLog {
 
 /// The full rule catalogue, always emitted whether or not a rule fired — a
 /// consumer reading `tool.driver.rules` learns what this tool can report.
-fn rules() -> [ReportingDescriptor; 3] {
+fn rules() -> [ReportingDescriptor; 5] {
     [
         ReportingDescriptor {
             id: DEP001,
@@ -666,7 +769,7 @@ fn rules() -> [ReportingDescriptor; 3] {
                  the delivery of security fixes.",
             ),
             help: Text::new(
-                "Raise the version constraint in the manifest, or run `dependable check --fix`.",
+                "Raise the version constraint in the manifest, or run `dependable fix`.",
             ),
             help_uri: INFORMATION_URI,
             default_configuration: RuleConfig {
@@ -702,17 +805,17 @@ fn rules() -> [ReportingDescriptor; 3] {
         },
         ReportingDescriptor {
             id: DEP003,
-            name: "UnreadDependencyList",
-            short_description: Text::new("The project's dependency list could not be read."),
+            name: "NotVerified",
+            short_description: Text::new("Part of the project was not verified."),
             full_description: Text::new(
-                "The file that is this project's dependency list — a SwiftPM \
-                 `Package.resolved` — is missing or unreadable, and its manifest declares \
-                 no dependencies of its own. No dependency was checked, so the absence of \
-                 other findings for this manifest says nothing about the project.",
+                "A file could not be read, or a package could not be identified, given an exact \
+                 version, or compared with advisory data. The absence of other findings says \
+                 nothing about it.",
             ),
             help: Text::new(
-                "Resolve the project (`swift package resolve`) and commit the resulting \
-                 `Package.resolved`, or repair the existing one.",
+                "Fix the cause the message names, usually by adding or updating a lockfile. If \
+                 it cannot be fixed, acknowledge it with an `[[acknowledge]]` entry in \
+                 `.dependable.toml`.",
             ),
             help_uri: INFORMATION_URI,
             default_configuration: RuleConfig {
@@ -720,6 +823,44 @@ fn rules() -> [ReportingDescriptor; 3] {
             },
             properties: RuleProperties {
                 tags: &["dependencies", "coverage"],
+                security_severity: None,
+            },
+        },
+        ReportingDescriptor {
+            id: DEP004,
+            name: "WithdrawnRelease",
+            short_description: Text::new("The version in use was withdrawn by its publisher."),
+            full_description: Text::new(
+                "The release was yanked, retracted, deprecated or removed. It may stop being \
+                 installable, and publishers rarely withdraw a release without a reason.",
+            ),
+            help: Text::new("Move to a version that has not been withdrawn."),
+            help_uri: INFORMATION_URI,
+            default_configuration: RuleConfig {
+                level: Level::Warning,
+            },
+            properties: RuleProperties {
+                tags: &["dependencies", "maintenance"],
+                security_severity: None,
+            },
+        },
+        ReportingDescriptor {
+            id: DEP005,
+            name: "MaintenanceNotice",
+            short_description: Text::new(
+                "An advisory describes the package without calling it vulnerable.",
+            ),
+            full_description: Text::new(
+                "Most often the package is unmaintained, so a defect found later will not be \
+                 fixed.",
+            ),
+            help: Text::new("Plan a move to a maintained alternative."),
+            help_uri: INFORMATION_URI,
+            default_configuration: RuleConfig {
+                level: Level::Warning,
+            },
+            properties: RuleProperties {
+                tags: &["dependencies", "maintenance"],
                 security_severity: None,
             },
         },
@@ -770,7 +911,7 @@ struct ToolComponent {
     version: &'static str,
     semantic_version: &'static str,
     information_uri: &'static str,
-    rules: [ReportingDescriptor; 3],
+    rules: [ReportingDescriptor; 5],
 }
 
 /// One rule in the catalogue.
@@ -815,7 +956,16 @@ struct SarifResult {
     message: Text,
     locations: [Location; 1],
     partial_fingerprints: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suppressions: Option<[Suppression; 1]>,
     properties: ResultProperties,
+}
+
+/// A finding the project has decided to live with.
+#[derive(Serialize)]
+struct Suppression {
+    kind: &'static str,
+    justification: String,
 }
 
 impl SarifResult {
@@ -836,6 +986,12 @@ impl SarifResult {
                 },
             }],
             partial_fingerprints,
+            suppressions: finding.accepted.clone().map(|justification| {
+                [Suppression {
+                    kind: "external",
+                    justification,
+                }]
+            }),
             properties: finding.properties.clone(),
         }
     }
@@ -902,7 +1058,7 @@ enum Level {
 
 /// A result's property bag: everything a consumer might want that SARIF has no
 /// first-class slot for.
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 struct ResultProperties {
     /// Absent only for [`DEP003`], which is about the manifest rather than any one
@@ -910,7 +1066,8 @@ struct ResultProperties {
     #[serde(skip_serializing_if = "Option::is_none")]
     package: Option<String>,
     /// The OSV ecosystem name (`crates.io`, `npm`, …), the machine-readable form.
-    ecosystem: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ecosystem: Option<&'static str>,
     /// Absent for [`DEP003`], for the same reason `package` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     current_version: Option<String>,
@@ -1045,7 +1202,7 @@ mod tests {
         assert_eq!(driver["informationUri"], INFORMATION_URI);
 
         let rules = driver["rules"].as_array().expect("rules");
-        assert_eq!(rules.len(), 3);
+        assert_eq!(rules.len(), 5);
         assert_eq!(rules[0]["id"], DEP001);
         assert_eq!(rules[1]["id"], DEP002);
         assert_eq!(rules[2]["id"], DEP003);
@@ -1239,7 +1396,10 @@ mod tests {
         assert!(message.contains("RUSTSEC-2020-0071"), "{message}");
         assert!(message.contains("Use-after-free"), "{message}");
         assert!(message.contains("Fixed in 1.0.150."), "{message}");
-        assert!(message.contains("Upgrade to 1.0.200."), "{message}");
+        assert!(
+            message.contains("Upgrade to 1.0.150 or later."),
+            "{message}"
+        );
         assert!(message.contains("CVSS 9.8."), "{message}");
     }
 

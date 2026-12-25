@@ -219,6 +219,7 @@ fn metadata_is_rendered_when_it_arrives() {
             latest: Some("1.0.9".to_owned()),
             status: Some(DependencyStatus::UpdateAvailable),
             vulnerabilities: vec!["RUSTSEC-2020-0001".to_owned()],
+            verified: true,
             warnings: Vec::new(),
         })),
     );
@@ -245,6 +246,7 @@ fn app_with_serde_metadata() -> App {
             latest: Some("2.0.0".to_owned()),
             status: Some(DependencyStatus::UpdateAvailable),
             vulnerabilities: Vec::new(),
+            verified: true,
             warnings: Vec::new(),
         })),
     );
@@ -311,6 +313,7 @@ fn the_latest_release_is_not_repeated_when_it_is_the_resolved_one() {
             latest: Some("1.0.0".to_owned()),
             status: Some(DependencyStatus::UpToDate),
             vulnerabilities: Vec::new(),
+            verified: true,
             warnings: Vec::new(),
         })),
     );
@@ -672,6 +675,7 @@ fn switching_to_a_package_with_less_to_say_leaves_nothing_behind() {
             latest: Some("1.0.0".to_owned()),
             status: Some(DependencyStatus::UpToDate),
             vulnerabilities: Vec::new(),
+            verified: true,
             warnings: Vec::new(),
         })),
     );

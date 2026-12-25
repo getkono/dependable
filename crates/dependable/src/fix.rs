@@ -1,7 +1,7 @@
 //! In-place version rewriting via recorded byte offsets.
 //!
 //! Every parser records the exact byte span of a dependency's version value, so
-//! `--fix` is format-agnostic: it replaces that span in place, leaving
+//! `fix` is format-agnostic: it replaces that span in place, leaving
 //! surrounding formatting and comments untouched. The leading operator/`v` prefix
 //! is preserved (`^1.0` → `^1.5.0`, `v1.2.3` → `v1.5.0`) so a constraint's meaning
 //! is not silently changed (e.g. an npm caret range is not turned into a pin).
@@ -18,7 +18,10 @@ use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::Context;
-use dependable_fetch::core::{BareVersion, Ecosystem, ManifestKind};
+use std::cmp::Ordering;
+
+use dependable_fetch::core::semver::compare_versions;
+use dependable_fetch::core::{BareVersion, Ecosystem};
 use dependable_fetch::{CheckResult, DependencyKind};
 
 /// A single applied (or would-be-applied) version change.
@@ -52,6 +55,16 @@ pub struct FixRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum DeclineReason {
+    /// `<2`, `>1`, `!=1.5`: a limit, not a version in use.
+    Bound,
+    /// The requirement lists the hashes of the release it names now.
+    Hashed,
+    /// The release is not newer than the one the constraint names.
+    NotNewer,
+    /// An advisory describes the release.
+    Vulnerable,
+    /// The advisory lookup for the release gave no complete answer.
+    Unvetted,
     /// A comma-separated range: Cargo's `>=1.0, <2.0`.
     CommaRange,
     /// A space- or `|`-separated range: `>=1.0.0 <2.0.0`, `^1 || ^2`.
@@ -146,6 +159,15 @@ impl DeclineReason {
     #[must_use]
     pub fn explain(self) -> &'static str {
         match self {
+            Self::Bound => {
+                "the constraint is a limit, and moving it would change what it rules out"
+            }
+            Self::Hashed => {
+                "the requirement lists hashes for the version it names; regenerate the file instead"
+            }
+            Self::NotNewer => "it is not newer than the version the constraint names",
+            Self::Vulnerable => "it has known vulnerabilities of its own",
+            Self::Unvetted => "whether it has known vulnerabilities could not be established",
             Self::CommaRange => {
                 "a comma-separated range has two bounds and one version cannot carry both"
             }
@@ -286,19 +308,16 @@ pub struct PlannedFix {
 /// holds the constraint it was planned against.
 pub fn plan(
     manifest: &Path,
+    ecosystem: Ecosystem,
     results: &[CheckResult],
     all: bool,
     overrides: bool,
 ) -> anyhow::Result<PlannedFix> {
     let content = std::fs::read_to_string(manifest)
         .with_context(|| format!("reading {}", manifest.display()))?;
-    // What a rewritten constraint *means* is an ecosystem question, and the file
-    // name is where the answer is. `None` — a manifest discovery surfaced but
-    // `detect` does not recognize — is not an error here: the rewrite still runs,
-    // under the reading that declines the most (see [`rewrite_constraint`]).
-    let ecosystem = ManifestKind::detect(manifest).map(ManifestKind::ecosystem);
-    let (updated, records, declined) = plan_fixes(&content, results, all, overrides, ecosystem)
-        .with_context(|| format!("rewriting {}", manifest.display()))?;
+    let (updated, records, declined) =
+        plan_fixes(&content, results, all, overrides, Some(ecosystem))
+            .with_context(|| format!("rewriting {}", manifest.display()))?;
     Ok(PlannedFix {
         path: manifest.to_path_buf(),
         updated,
@@ -495,6 +514,12 @@ fn plan_fixes(
         // to do, which is the same contradiction with `check` that `declined` exists to
         // remove.
         let forced = item.kind == DependencyKind::Override && !overrides;
+        let decline = |reason| Declined {
+            name: item.name.clone(),
+            constraint: item.version_constraint.clone(),
+            target: Some(target.clone()),
+            reason,
+        };
         let new_constraint = match rewrite_constraint(&item.version_constraint, target, ecosystem) {
             Ok(new_constraint) => new_constraint,
             // Before the `forced` guard, deliberately: a constraint that refuses the
@@ -544,6 +569,31 @@ fn plan_fixes(
                 reason: DeclineReason::AlreadyAtTarget,
             });
             continue;
+        }
+        if is_hashed(content, item.version_line, ecosystem) {
+            declined.push(decline(DeclineReason::Hashed));
+            continue;
+        }
+        if !is_newer(target, &item.version_constraint, ecosystem) {
+            declined.push(decline(DeclineReason::NotNewer));
+            continue;
+        }
+        match result
+            .upgrade_vulnerabilities
+            .as_ref()
+            .map(|known| known.get(target))
+        {
+            // Scanning is switched off, or the version is clean.
+            None => {}
+            Some(Some(found)) if found.is_empty() => {}
+            Some(Some(_)) => {
+                declined.push(decline(DeclineReason::Vulnerable));
+                continue;
+            }
+            Some(None) => {
+                declined.push(decline(DeclineReason::Unvetted));
+                continue;
+            }
         }
         // Last of the guards, so every reason above it wins over this one: each of
         // them would still stand with `--overrides` turned on, and this one names
@@ -656,6 +706,10 @@ fn rewrite_constraint(
     // the single-version form has no comma to catch it.
     if rest.starts_with(['[', '(']) {
         return Err(DeclineReason::Interval);
+    }
+
+    if prefix.contains(['<', '!']) || (prefix.contains('>') && !prefix.contains(['=', '~'])) {
+        return Err(DeclineReason::Bound);
     }
 
     let bare = ecosystem.map_or(BareVersion::Exact, Ecosystem::bare_version);
@@ -854,6 +908,47 @@ fn rewrite_constraint(
 /// question, asked separately by the caller through
 /// [`caret_bound_survives_substitution`] so the two refusals can report the two
 /// different reasons.
+/// Whether `target` is newer than the version `constraint` names. Where the ecosystem's
+/// order is not known, by the numbers both start with.
+fn is_newer(target: &str, constraint: &str, ecosystem: Option<Ecosystem>) -> bool {
+    let start = constraint.find(|c: char| c.is_ascii_digit()).unwrap_or(0);
+    let named = &constraint[start..];
+    if is_wildcard(named) {
+        return true;
+    }
+    if let Some(order) = ecosystem.and_then(|e| compare_versions(e, target, named)) {
+        return order == Ordering::Greater;
+    }
+    let numbers = |text: &str| {
+        let mut numbers: Vec<u64> = text
+            .trim_start_matches(['v', 'V'])
+            .split('.')
+            .map_while(|part| part.parse().ok())
+            .collect();
+        while numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        numbers
+    };
+    numbers(target) >= numbers(named)
+}
+
+/// Whether the requirement starting on `line` lists the hashes of its files.
+fn is_hashed(content: &str, line: usize, ecosystem: Option<Ecosystem>) -> bool {
+    if ecosystem != Some(Ecosystem::Python) {
+        return false;
+    }
+    for line in content.lines().skip(line) {
+        if line.contains("--hash") {
+            return true;
+        }
+        if !line.trim_end().ends_with('\\') {
+            return false;
+        }
+    }
+    false
+}
+
 fn is_minor_wildcard(rest: &str) -> bool {
     let mut segments = rest.split('.');
     let (Some(major), Some(minor), None) = (segments.next(), segments.next(), segments.next())
@@ -967,6 +1062,8 @@ fn apply_edits(content: &str, edits: &[Edit]) -> anyhow::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use dependable_fetch::core::ManifestKind;
+
     use super::*;
 
     /// An override forces a version onto the resolved tree — frequently a security pin.
@@ -1653,7 +1750,7 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
     #[test]
     fn rewrite_skips_dist_tags() {
         // npm dist-tags / channels are not version ranges — never pin them, so a
-        // `"latest"` dependency keeps tracking the channel after `--fix`. The
+        // `"latest"` dependency keeps tracking the channel after `fix`. The
         // guard is a leading-letter test, so it fires for every ecosystem, and a
         // channel name means the same thing wherever one is written.
         for ecosystem in EVERY_ECOSYSTEM {
@@ -3127,7 +3224,8 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
             &[("serde", "1.0.219")],
         );
         assert_eq!(cargo_results.len(), 1, "the fixture must produce one item");
-        let planned = plan(&cargo_path, &cargo_results, false, false).expect("the plan applies");
+        let planned = plan(&cargo_path, Ecosystem::Rust, &cargo_results, false, false)
+            .expect("the plan applies");
         assert_eq!(
             planned
                 .records
@@ -3147,7 +3245,8 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
             &[("lodash", "1.9.0")],
         );
         assert_eq!(npm_results.len(), 1, "the fixture must produce one item");
-        let planned = plan(&npm_path, &npm_results, false, false).expect("the plan applies");
+        let planned =
+            plan(&npm_path, Ecosystem::Npm, &npm_results, false, false).expect("the plan applies");
         assert!(planned.records.is_empty(), "{:?}", planned.records);
         assert_eq!(planned.updated, npm_content);
     }
@@ -3237,6 +3336,67 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
         );
     }
 
+    #[test]
+    fn a_limit_is_never_moved() {
+        for (constraint, version) in [
+            ("<5.0", "4.2.9"),
+            (">1.0", "1.5.0"),
+            ("!=1.5", "1.6.0"),
+            ("<= 2", "1.9.0"),
+        ] {
+            assert_eq!(
+                rewrite_constraint(constraint, version, Some(Ecosystem::Python)),
+                Err(DeclineReason::Bound),
+                "{constraint}"
+            );
+        }
+        assert_eq!(
+            rewrite_constraint(">=1.0", "1.5.0", Some(Ecosystem::Python)).as_deref(),
+            Ok(">=1.5.0")
+        );
+        assert_eq!(
+            rewrite_constraint("~>1.0.0", "1.0.5", Some(Ecosystem::Elixir)).as_deref(),
+            Ok("~>1.0.5")
+        );
+    }
+
+    /// npm's `latest` can be older than the pre-release a project is on.
+    #[test]
+    fn a_version_is_never_lowered() {
+        let content = r#"{"dependencies":{"next":"^15.0.0-rc.1","jdk":"^1.10.0"}}"#;
+        let results = results_for(
+            ManifestKind::PackageJson,
+            content,
+            &[("next", "14.2.0"), ("jdk", "1.9.0")],
+        );
+        let (updated, records, declined) =
+            plan_fixes(content, &results, true, false, Some(Ecosystem::Npm)).unwrap();
+        assert_eq!(updated, content);
+        assert!(records.is_empty());
+        assert!(
+            declined.iter().all(|d| d.reason == DeclineReason::NotNewer),
+            "{declined:?}"
+        );
+        assert!(is_newer("1.10", "^1.9", Some(Ecosystem::Php)));
+        assert!(!is_newer("1.9", "^1.10", Some(Ecosystem::Php)));
+    }
+
+    /// The hashes belong to the version named, so a new version would not install.
+    #[test]
+    fn a_hashed_requirement_is_left_to_the_tool_that_wrote_it() {
+        let content = "a==1.0 \\\n    --hash=sha256:aa\nb==1.0\n";
+        let results = results_for(
+            ManifestKind::RequirementsTxt,
+            content,
+            &[("a", "1.5"), ("b", "1.5")],
+        );
+        let (updated, _, declined) =
+            plan_fixes(content, &results, true, false, Some(Ecosystem::Python)).unwrap();
+        assert_eq!(updated, content.replace("b==1.0", "b==1.5"));
+        assert_eq!(declined.len(), 1);
+        assert_eq!(declined[0].reason, DeclineReason::Hashed);
+    }
+
     const PACKAGE_JSON: &str = "{\n  \"dependencies\": {\n    \"react\": \"^18.0.0\"\n  }\n}\n";
     const PACKAGE_JSON_FIXED: &str =
         "{\n  \"dependencies\": {\n    \"react\": \"^18.2.0\"\n  }\n}\n";
@@ -3249,7 +3409,7 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
             PACKAGE_JSON,
             &[("react", "18.2.0")],
         );
-        let planned = plan(path, &results, false, false).expect("the plan applies");
+        let planned = plan(path, Ecosystem::Npm, &results, false, false).expect("the plan applies");
         assert_eq!(planned.records.len(), 1, "the fixture must plan one edit");
         planned
     }
@@ -3317,7 +3477,8 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
             PACKAGE_JSON,
             &[("react", "18.2.0")],
         );
-        let planned = plan(&link, &results, false, false).expect("the plan applies");
+        let planned =
+            plan(&link, Ecosystem::Npm, &results, false, false).expect("the plan applies");
 
         commit(&planned).expect("the commit succeeds");
 

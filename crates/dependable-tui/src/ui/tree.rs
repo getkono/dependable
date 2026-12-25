@@ -256,6 +256,8 @@ fn status_badge<'a>(app: &App, row: &Row) -> Option<Line<'a>> {
                     format!("VULN {}", facts.vulnerabilities.len()),
                     theme::bold(Token::Critical),
                 )
+            } else if !facts.verified {
+                Line::styled("unverified", theme::fg(Token::Critical))
             } else {
                 match facts.status {
                     Some(DependencyStatus::Outdated) => {

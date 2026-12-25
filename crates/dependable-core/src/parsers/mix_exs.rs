@@ -5,7 +5,7 @@
 //! `deps` list. A tuple whose second element is a keyword rather than a string
 //! (`{:name, path: ...}` / `git:` / `github:` / `in_umbrella:`) has no version
 //! string immediately after the comma and so is naturally skipped. The version
-//! string's byte range (quotes excluded) is recorded for `--fix`.
+//! string's byte range (quotes excluded) is recorded for `fix`.
 
 use std::sync::OnceLock;
 

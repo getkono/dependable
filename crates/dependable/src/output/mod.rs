@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use dependable_fetch::{CheckResult, DependencyKind, DependencyStatus, Ecosystem};
 
 use crate::cli::CheckFormat;
-use crate::gate::Verdict;
+use crate::gate::{Base, Verdict};
 
 pub mod github;
 pub mod json;
@@ -40,6 +40,25 @@ pub struct ManifestReport {
     /// For a lockfile, how many packages it holds; [`Self::results`] has only the
     /// vulnerable ones no manifest already reports. `None` for a manifest.
     pub locked_packages: Option<usize>,
+    /// For a lockfile, every package it installs, by name and version.
+    #[cfg_attr(not(feature = "report"), allow(dead_code))]
+    pub installed: Vec<(String, Option<String>)>,
+}
+
+#[cfg(feature = "report")]
+impl ManifestReport {
+    /// This manifest as the report module reads it.
+    #[must_use]
+    pub fn as_results(&self) -> crate::report::ManifestResults {
+        let mut out = crate::report::ManifestResults::new(
+            self.path.clone(),
+            self.ecosystem,
+            self.results.clone(),
+        )
+        .with_dependencies_unread(self.dependencies_unread);
+        out.installed.clone_from(&self.installed);
+        out
+    }
 }
 
 /// Aggregate status counts across one or more reports.
@@ -149,12 +168,15 @@ pub fn notices(result: &CheckResult) -> Vec<String> {
 
 /// Render `reports` in the requested `format`.
 ///
+/// `paths` are what the verdict's paths are relative to, and the repository's root.
+///
 /// # Errors
 /// Propagates serialization / IO errors from the chosen renderer.
 pub fn render(
     format: CheckFormat,
     reports: &[ManifestReport],
     verdict: &Verdict,
+    #[cfg_attr(not(feature = "report"), allow(unused_variables))] paths: (&Base, &Base),
     quiet: bool,
 ) -> anyhow::Result<()> {
     match format {
@@ -164,7 +186,7 @@ pub fn render(
         // `quiet` is ignored, exactly as it is for JSON: a machine-readable
         // document is either emitted whole or not at all.
         #[cfg(feature = "report")]
-        CheckFormat::Sarif => sarif::render(reports),
+        CheckFormat::Sarif => sarif::render(reports, verdict, paths.0, paths.1),
     }
 }
 
@@ -293,6 +315,7 @@ mod tests {
             dependencies_unread: false,
             lockfile: None,
             locked_packages: None,
+            installed: Vec::new(),
         }
     }
 

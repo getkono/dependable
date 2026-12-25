@@ -175,7 +175,7 @@ fn evaluate(
 
     // An npm dist-tag such as `latest` isn't a version range; treat it as `*` so
     // it resolves to the newest available release (D8) rather than failing to
-    // parse and being misreported. `--fix` still never rewrites the tag (see the
+    // parse and being misreported. `fix` still never rewrites the tag (see the
     // fix layer), so the manifest keeps tracking the channel.
     let req = match to_version_req(constraint) {
         Ok(req) => req,
@@ -242,7 +242,7 @@ fn evaluate(
         Some(cur) => match latest_compatible.as_ref() {
             // Under semver's 0.x rules the leftmost non-zero component is the breaking
             // axis, so on `0.0.z` every bump is breaking and nothing there is a patch.
-            // Calling it one would hand `--fix` a green light it has not earned.
+            // Calling it one would hand `fix` a green light it has not earned.
             Some(lc)
                 if lc > cur
                     && lc.major == cur.major

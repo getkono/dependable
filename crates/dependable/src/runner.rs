@@ -47,6 +47,8 @@ struct Settings {
     /// Whether to collect each dependency's registry-declared license. Only
     /// `check` sets it, and only when `[policy] allowed_licenses` needs it.
     licenses: bool,
+    /// Look up the versions each dependency could move to. Only `fix` writes them.
+    vet_upgrades: bool,
     cache: bool,
     fail_on: FailOn,
     unstable: UnstableFilter,
@@ -134,6 +136,7 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
         check_lockfile: !args.no_lock_file && cfg.global.lock_file,
         check_vuln,
         licenses: policy_requires_licenses(cfg),
+        vet_upgrades: false,
         cache: !args.no_cache && !env_no_cache,
         fail_on,
         unstable: args
@@ -191,6 +194,7 @@ impl Engine {
             // License collection costs one metadata request per dependency, so
             // it rides on a `[policy] allowed_licenses` that will consume it.
             .licenses(settings.licenses)
+            .vet_upgrades(settings.vet_upgrades)
             .osv_url(settings.osv_url.clone())
             .concurrency(settings.concurrency)
             .read_lockfiles(settings.check_lockfile)
@@ -337,25 +341,14 @@ impl Engine {
             scan_lockfiles: settings.check_lockfile,
         })
     }
-
-    /// Check one manifest. The ledger is always returned; the report is `None` when the
-    /// manifest produced no results, and the ledger then says why.
-    ///
-    /// The one silent case is an ecosystem the config switched off, which is a choice
-    /// and not a gap. Nothing here aborts the run: one file that cannot be read says
-    /// nothing about the others.
-    async fn check_manifest(
-        &self,
-        path: &Path,
-        base: &Base,
-    ) -> (Option<ManifestReport>, Coverage, Vec<PathBuf>) {
-        let outcome = self.checker.check_path(path).await;
-        describe(path, None, outcome, base)
-    }
 }
 
 /// Turn what checking one manifest gave into its report, its ledger and the files it
-/// includes, printing its warnings.
+/// includes, printing its warnings. The report is `None` when there are no results, and
+/// the ledger then says why.
+///
+/// The one silent case is an ecosystem the config switched off, which is a choice and not
+/// a gap.
 fn describe(
     path: &Path,
     included_as: Option<ManifestKind>,
@@ -381,6 +374,7 @@ fn describe(
                 dependencies_unread,
                 lockfile: check.lockfile,
                 locked_packages: check.locked_packages,
+                installed: check.installed,
             };
             let coverage = check.coverage.map_paths(|path| base.label(path));
             return (Some(report), coverage, check.includes);
@@ -537,6 +531,7 @@ impl Engine {
                     dependencies_unread: false,
                     lockfile: None,
                     locked_packages: check.locked_packages,
+                    installed: check.installed,
                 });
             }
             out.reports.extend(scanned);
@@ -800,7 +795,13 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // An empty selection still owes a machine-readable format a document. A person
     // wants the line `report_no_manifests` just printed instead.
     if !nothing || !matches!(args.format, CheckFormat::Table | CheckFormat::Text) {
-        output::render(args.format, &reports, &verdict, args.quiet)?;
+        output::render(
+            args.format,
+            &reports,
+            &verdict,
+            (&base, &project.base(None)),
+            args.quiet,
+        )?;
     }
     // On stderr whatever the format, and under `--quiet`: what was not verified is the
     // reason a run fails, and an exit code nothing explains gets switched off.
@@ -811,7 +812,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // short-circuits the run. `emit` returns `()` and never `Result`, so no
     // GitHub-integration failure can reach `main`'s error arm and turn a clean
     // run into exit 2.
-    output::github::emit(&reports, args.annotations);
+    output::github::emit(&reports, &verdict, args.annotations);
 
     // `[policy]` composes with `--fail-on` rather than replacing it: they gate
     // different things (a rules gate over scores, names, and versions, versus a
@@ -820,20 +821,43 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // user explicitly asked for.
     #[cfg(feature = "report")]
     if let Some(policy) = &policy {
-        // A severity rule reads advisory lists, and an empty list from a package nobody
-        // could look up reads the same as one from a clean package.
-        if policy.requires_cvss() && !verdict.coverage.is_complete() {
-            eprintln!(
-                "error: `[policy]` gates on advisory severity, but part of this project was \
-                 not verified; refusing to pass a policy that was never evaluated"
-            );
-            return Ok(ExitCode::from(2));
-        }
         let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-        let outcome = crate::report::policy::evaluate(&build_report(root, &reports), policy);
+        let mut report = build_report(root, &reports);
+        // One decision, made in one place: an accepted advisory is accepted here too.
+        for result in report.manifests.iter_mut().flat_map(|m| &mut m.results) {
+            let package = result.item.name.clone();
+            let accepted = |id: &str| verdict.acceptance(&package, id).is_some();
+            result.advisories.retain(|advisory| !accepted(&advisory.id));
+            result.current_vulnerabilities.retain(|id| !accepted(id));
+        }
+        let mut outcome = crate::report::policy::evaluate(&report, policy);
+        outcome.unmeasured.retain(|missing| {
+            let path = base.label(&missing.manifest.to_string_lossy());
+            !verdict.coverage.acknowledged().iter().any(|(gap, _)| {
+                gap.path == path
+                    && gap
+                        .package
+                        .as_ref()
+                        .is_some_and(|p| p.name == missing.package)
+            })
+        });
         report_policy(&outcome);
         if outcome.has_violations() {
             return Ok(ExitCode::from(1));
+        }
+        // An empty advisory list from a package nobody could look up reads the same as
+        // one from a clean package.
+        let unscored = policy.requires_cvss() && !verdict.coverage.is_complete();
+        if unscored {
+            eprintln!(
+                "error: `[policy]` gates on advisory severity, but part of this project was \
+                 not verified"
+            );
+        }
+        if unscored || !outcome.unmeasured.is_empty() {
+            // A finding still outranks what is missing.
+            let found = verdict.exit_code(&reports, fail_on) == 1;
+            return Ok(ExitCode::from(if found { 1 } else { 2 }));
         }
     }
     Ok(ExitCode::from(verdict.exit_code(&reports, fail_on)))
@@ -845,17 +869,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
 fn build_report(root: PathBuf, reports: &[ManifestReport]) -> crate::report::Report {
     let mut report = crate::report::Report::new(root);
     for manifest in reports {
-        report.push(
-            crate::report::ManifestResults::new(
-                manifest.path.clone(),
-                manifest.ecosystem,
-                manifest.results.clone(),
-            )
-            // A policy rule counts rows. A manifest whose dependency list went
-            // unread contributes none, and a rule that passes over no rows has
-            // established nothing — so the model has to carry the difference.
-            .with_dependencies_unread(manifest.dependencies_unread),
-        );
+        report.push(manifest.as_results());
     }
     report
 }
@@ -878,6 +892,14 @@ fn report_policy(outcome: &crate::report::policy::PolicyOutcome) {
             _ => "policy warning",
         };
         eprintln!("{level}: {}", finding.message());
+    }
+    for missing in &outcome.unmeasured {
+        eprintln!(
+            "error: policy not evaluated: {} ({}): {}",
+            output::printable(&missing.package),
+            missing.manifest.display(),
+            missing.why
+        );
     }
     let violations = outcome.violation_count();
     if violations > 0 {
@@ -967,6 +989,7 @@ fn resolve_policy(config: Option<&Path>) -> anyhow::Result<Option<crate::report:
     // The kill switch, mirroring `DEPENDABLE_NO_VULN`: read by value, so `=0`, `=false`
     // and the empty string an unset workflow expression expands to leave the policy on.
     if env_flag("DEPENDABLE_NO_POLICY") {
+        eprintln!("warning: DEPENDABLE_NO_POLICY is set, so `[policy]` was not applied");
         return Ok(None);
     }
 
@@ -1365,6 +1388,7 @@ fn tui_settings(cfg: &Config) -> Settings {
         check_lockfile: cfg.global.lock_file,
         check_vuln: cfg.vulnerability.enabled,
         licenses: false,
+        vet_upgrades: false,
         cache: true,
         fail_on: FailOn::None,
         unstable: cfg.global.unstable.into(),
@@ -1421,10 +1445,11 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         // `fix.rs` has always had a `Vulnerable` arm — it was simply unreachable.
         check_vuln: cfg.vulnerability.enabled && !args.no_vuln,
         licenses: false,
+        vet_upgrades: true,
         // `fix` writes to the user's manifests, so it must be able to refuse a cached
         // answer. Without this it decided what to write from an hour-old cache with no
         // way to bypass it.
-        cache: !args.no_cache,
+        cache: !args.no_cache && !env_flag("DEPENDABLE_NO_CACHE"),
         fail_on: FailOn::None,
         unstable: cfg.global.unstable.into(),
         registry: cfg.rust.registry.clone(),
@@ -1432,9 +1457,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         snapshot: None,
     };
     let ecosystems = requested_ecosystems(&args.ecosystem);
-    let Selection {
-        manifests, gaps, ..
-    } = collect_manifests(
+    let mut found = collect_manifests(
         args.manifest.as_deref(),
         args.path.as_deref(),
         settings.depth,
@@ -1443,16 +1466,20 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
     let mut coverage = Coverage::new();
-    for gap in gaps {
+    for gap in std::mem::take(&mut found.gaps) {
         coverage.record(gap);
     }
     let mut coverage = coverage.map_paths(|path| base.label(path));
-    if manifests.is_empty() {
+    if found.manifests.is_empty() {
         report_no_manifests(&ecosystems);
         return Ok(fix_outcome(&coverage));
     }
 
-    let engine = Engine::new(&settings, &cfg, &project, true)?;
+    let mut engine = Engine::new(&settings, &cfg, &project, true)?;
+    // Nothing in a lockfile is this command's to change.
+    engine.scan_lockfiles = false;
+    let checked = engine.check_all(&found, &base).await;
+    coverage.merge(checked.coverage);
 
     let mut unchecked = 0;
     // Counted beside `unchecked`, not folded into it. `unchecked` is a tally of
@@ -1467,13 +1494,9 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     // already changed.
     let mut planned = Vec::new();
     let mut inherited = 0usize;
-    for manifest in &manifests {
-        let (report, found, _) = engine.check_manifest(manifest, &base).await;
-        coverage.merge(found);
-        let Some(report) = report else {
-            continue;
-        };
-        inherited += report_inherited_skips(manifest, &report);
+    for report in &checked.reports {
+        let manifest = report.path.as_path();
+        inherited += report_inherited_skips(manifest, report);
         if report.dependencies_unread {
             unread += 1;
         }
@@ -1482,7 +1505,13 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
             .iter()
             .filter(|result| result.status == DependencyStatus::Undetermined)
             .count();
-        let plan = fix::plan(manifest, &report.results, args.all, args.overrides)?;
+        let plan = fix::plan(
+            manifest,
+            report.ecosystem,
+            &report.results,
+            args.all,
+            args.overrides,
+        )?;
         report_declined_fixes(manifest, &plan.declined);
         planned.push(plan);
     }
@@ -1571,7 +1600,8 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         println!("Nothing to rewrite. {why}; see the notes on stderr.");
     } else if !args.dry_run {
         println!(
-            "\nUpdated {total} dependenc{}.",
+            "\nUpdated {total} dependenc{}. Lockfiles are unchanged: run your package manager to \
+             update them.",
             if total == 1 { "y" } else { "ies" }
         );
     }
@@ -1639,6 +1669,7 @@ fn resolve_report_settings(
         check_lockfile: cfg.global.lock_file,
         check_vuln: cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln,
         licenses: false,
+        vet_upgrades: false,
         cache: !env_no_cache,
         // Reserved and unwired: a report exits 0 whatever it finds. Gating a
         // build is `check`'s job, and exit 1 belongs to the policy engine.
@@ -1853,6 +1884,8 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     let mut coverage = coverage.map_paths(|path| base.label(path));
     let checked = engine.check_all(&found, &base).await;
     coverage.merge(checked.coverage);
+    let verdict = Verdict::new(&checked.reports, coverage, &exceptions);
+    report.unverified = verdict.unverified();
     for result in checked.reports {
         if result.locked_packages.is_none() {
             notes.extend(lockfile_notes(&result.path));
@@ -1877,11 +1910,12 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
 
     let mut options = crate::report::html::HtmlOptions::new()
         .with_title(format!("dependable report — {}", root.display()));
+    options.scanned = settings.check_vuln;
     for (name, source) in overrides {
         options = options.with_override(name, source);
     }
     // Never suppressed by `--quiet`: without these the document reads as a clean one.
-    for line in Verdict::new(&[], coverage, &exceptions).lines() {
+    for line in verdict.lines() {
         eprintln!("{line}");
         options = options.with_note(line);
     }
@@ -2037,9 +2071,7 @@ fn collect_manifests(
         .cloned()
         .collect();
     if kept.is_empty() && !found.is_empty() {
-        // `--depth` defaults to 3, so a pattern deeper than that matches nothing
-        // however well it is written. Say what was searched, not just that the
-        // answer was empty.
+        // Say what was searched, not just that the answer was empty.
         eprintln!(
             "no manifest matched {} (searched {} manifest{} up to --depth {depth})",
             globs.join(", "),

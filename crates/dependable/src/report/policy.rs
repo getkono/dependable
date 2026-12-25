@@ -16,12 +16,13 @@
 //! - **Pure**: no IO, no exit codes, no knowledge of the terminal. The caller maps
 //!   [`PolicyOutcome::has_violations`] onto its own exit status.
 
+use std::cmp::Ordering;
 use std::path::PathBuf;
 
 use dependable_core::result::{Advisory, Severity};
 use dependable_core::semver::normalize::normalize_version;
-use dependable_core::semver::{maven, nuget, python};
-use dependable_core::{CheckResult, Ecosystem};
+use dependable_core::semver::{compare_versions, maven, nuget, python};
+use dependable_core::{CheckResult, Ecosystem, PackageSource, python_name};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -75,7 +76,7 @@ pub struct Policy {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_major_behind: Option<u64>,
     /// What to do about advisories that carry no CVSS score at all while a CVSS
-    /// rule is in force. Defaults to [`UnratedPolicy::Warn`].
+    /// rule is in force. Defaults to [`UnratedPolicy::Fail`].
     #[serde(skip_serializing_if = "UnratedPolicy::is_default")]
     pub unrated_advisories: UnratedPolicy,
     /// SPDX license identifiers a dependency's declared license must lie within.
@@ -87,7 +88,7 @@ pub struct Policy {
     pub allowed_licenses: Vec<String>,
     /// What to do about a dependency whose license is missing or unreadable while
     /// [`Self::allowed_licenses`] is in force. Defaults to
-    /// [`UnknownLicensePolicy::Warn`].
+    /// [`UnknownLicensePolicy::Fail`].
     #[serde(skip_serializing_if = "UnknownLicensePolicy::is_default")]
     pub unknown_licenses: UnknownLicensePolicy,
     /// Packages that must not appear at all, whatever their version or source.
@@ -215,19 +216,16 @@ impl MinimumVersion {
 /// What to do with an advisory that carries no CVSS score while a CVSS rule is
 /// in force.
 ///
-/// The default is [`UnratedPolicy::Warn`], not `Fail`: RUSTSEC advisories
-/// frequently ship without a CVSS vector, and failing every build on them makes
-/// `max_cvss` unusable — an unusable gate gets deleted from CI, which is strictly
-/// worse than a loud warning. What it must never do is *silently pass*.
+/// The default is [`UnratedPolicy::Fail`]: an advisory nobody scored may be the worst one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnratedPolicy {
     /// Say nothing about unrated advisories.
     Ignore,
     /// Report them as warnings; the build still passes on them alone.
-    #[default]
     Warn,
     /// Treat an unrated advisory as a violation.
+    #[default]
     Fail,
 }
 
@@ -235,7 +233,7 @@ impl UnratedPolicy {
     /// Whether this is the default, so serialization can omit it.
     #[must_use]
     pub fn is_default(&self) -> bool {
-        matches!(self, UnratedPolicy::Warn)
+        matches!(self, UnratedPolicy::Fail)
     }
 }
 
@@ -246,19 +244,17 @@ impl UnratedPolicy {
 /// separate type: `UnratedPolicy` is named for advisories, and reusing it would
 /// make one of the two config keys read as a lie.
 ///
-/// The default is [`UnknownLicensePolicy::Warn`], not `Fail`: four of the nine
-/// registries publish no metadata at all, and PyPI's license field is free text,
-/// so failing on every unknown would make `allowed_licenses` unusable on day one.
-/// What it must never do is *silently pass*.
+/// The default is [`UnknownLicensePolicy::Fail`]: a license nobody could read is not one
+/// on the list. Go, pub.dev and NuGet publish none here, so a project using them sets this.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UnknownLicensePolicy {
     /// Say nothing about a license that could not be read.
     Ignore,
     /// Report it as a warning; the build still passes on it alone.
-    #[default]
     Warn,
     /// Treat an unreadable license as a violation.
+    #[default]
     Fail,
 }
 
@@ -266,7 +262,7 @@ impl UnknownLicensePolicy {
     /// Whether this is the default, so serialization can omit it.
     #[must_use]
     pub fn is_default(&self) -> bool {
-        matches!(self, UnknownLicensePolicy::Warn)
+        matches!(self, UnknownLicensePolicy::Fail)
     }
 }
 
@@ -284,6 +280,20 @@ pub struct PolicyOutcome {
     /// Remarks about the policy itself (an overridden key, say) rather than
     /// about any one dependency.
     pub notes: Vec<String>,
+    /// Rules that could not be applied for want of data. A policy that was not evaluated
+    /// was not met.
+    pub unmeasured: Vec<Unmeasured>,
+}
+
+/// One rule that could not be applied to one package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unmeasured {
+    /// The file the package is in.
+    pub manifest: PathBuf,
+    /// The package.
+    pub package: String,
+    /// Which rule, and what was missing.
+    pub why: String,
 }
 
 impl PolicyOutcome {
@@ -525,10 +535,7 @@ impl Finding {
                 format!("{behind} major version{plural} behind {latest} (allowed {allowed})")
             }
             Detail::Denied => "denied by policy".to_string(),
-            Detail::MinimumVersion { required } => match self.level {
-                Level::Violation => format!("below required {required}"),
-                _ => format!("`min_version = \"{required}\"` is not a valid version; rule skipped"),
-            },
+            Detail::MinimumVersion { required } => format!("below required {required}"),
             Detail::License {
                 declared,
                 verdict,
@@ -568,9 +575,8 @@ impl Finding {
 /// Pure: no IO, no exit codes. Findings come back in manifest order, then
 /// dependency order, then rule order, so the output is reproducible.
 ///
-/// Rules that need data the report does not carry — a major-version distance for
-/// a path dependency, say — are *skipped*, never failed: a policy must not turn a
-/// missing measurement into a violation.
+/// A rule whose data is missing is neither passed nor failed: it goes in
+/// [`PolicyOutcome::unmeasured`].
 #[must_use]
 pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
     let mut outcome = PolicyOutcome::default();
@@ -603,6 +609,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
     // wall of unexplained warnings.
     let mut any_license = false;
 
+    let mut unmeasured = Vec::new();
     for manifest in &report.manifests {
         let ecosystem = manifest.ecosystem;
         for result in &manifest.results {
@@ -638,24 +645,22 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 if !matches(entry.ecosystem, &entry.name, ecosystem, name) {
                     continue;
                 }
-                let Some(floor) = parse_version(&entry.min_version, ecosystem) else {
-                    push(
-                        Level::Warning,
-                        Rule::MinimumVersion,
-                        Detail::MinimumVersion {
-                            required: entry.min_version.clone(),
-                        },
-                        None,
-                    );
+                // Code in this repository has no published version to hold to a floor.
+                if result.item.source == PackageSource::Local {
                     continue;
-                };
-                let Some(version) = current
+                }
+                let below = current
                     .as_deref()
-                    .and_then(|raw| parse_version(raw, ecosystem))
-                else {
+                    .and_then(|version| is_below(version, &entry.min_version, ecosystem));
+                let Some(below) = below else {
+                    unmeasured.push(Unmeasured {
+                        manifest: manifest.path.clone(),
+                        package: name.to_owned(),
+                        why: no_floor(current.as_deref(), &entry.min_version),
+                    });
                     continue;
                 };
-                if version < floor {
+                if below {
                     push(
                         Level::Violation,
                         Rule::MinimumVersion,
@@ -667,7 +672,24 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 }
             }
 
-            // 3. Major versions behind — needs both ends measurable.
+            // 3. Major versions behind — needs both ends measurable. A package only a
+            //    lockfile names is not the project's to upgrade.
+            if policy.max_major_behind.is_some()
+                && result.item.is_checkable()
+                && result.item.source != PackageSource::Locked
+            {
+                let known = |raw: Option<&str>| {
+                    raw.is_some_and(|raw| parse_version(raw, ecosystem).is_some())
+                };
+                if !known(result.latest_available.as_deref()) || !known(current.as_deref()) {
+                    unmeasured.push(Unmeasured {
+                        manifest: manifest.path.clone(),
+                        package: name.to_owned(),
+                        why: "`max_major_behind`: the version in use or the newest one is unknown"
+                            .to_owned(),
+                    });
+                }
+            }
             if let Some(allowed) = policy.max_major_behind
                 && let Some(latest_raw) = result.latest_available.as_deref()
                 && let Some(latest) = parse_version(latest_raw, ecosystem)
@@ -743,7 +765,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
             let live: Vec<Advisory> = result
                 .advisories
                 .iter()
-                .filter(|a| !a.is_withdrawn())
+                .filter(|a| !a.is_withdrawn() && a.category.is_vulnerable())
                 .cloned()
                 .collect();
 
@@ -851,6 +873,67 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
         }
     }
 
+    // What a lockfile installs without anything declaring it. Its rows above are only the
+    // packages worth one.
+    for manifest in &report.manifests {
+        for (name, version) in &manifest.installed {
+            let named =
+                |entry_eco, entry: &str| matches(entry_eco, entry, manifest.ecosystem, name);
+            let mut found = Vec::new();
+            if policy
+                .denied_packages
+                .iter()
+                .any(|e| named(e.ecosystem, &e.name))
+            {
+                found.push((Rule::DeniedPackage, Detail::Denied, None));
+            }
+            for entry in &policy.minimum_versions {
+                if !named(entry.ecosystem, &entry.name) {
+                    continue;
+                }
+                let below = version
+                    .as_deref()
+                    .and_then(|v| is_below(v, &entry.min_version, manifest.ecosystem));
+                match below {
+                    Some(false) => {}
+                    Some(true) => found.push((
+                        Rule::MinimumVersion,
+                        Detail::MinimumVersion {
+                            required: entry.min_version.clone(),
+                        },
+                        entry.reason.clone(),
+                    )),
+                    None => unmeasured.push(Unmeasured {
+                        manifest: manifest.path.clone(),
+                        package: name.clone(),
+                        why: no_floor(version.as_deref(), &entry.min_version),
+                    }),
+                }
+            }
+            for (rule, detail, reason) in found {
+                let reported = outcome.findings.iter().any(|f| {
+                    f.rule == rule
+                        && f.ecosystem == manifest.ecosystem
+                        && f.package == *name
+                        && f.current == *version
+                });
+                if !reported {
+                    outcome.findings.push(Finding {
+                        level: Level::Violation,
+                        rule,
+                        manifest: manifest.path.clone(),
+                        ecosystem: manifest.ecosystem,
+                        package: name.clone(),
+                        current: version.clone(),
+                        detail,
+                        reason,
+                    });
+                }
+            }
+        }
+    }
+    outcome.unmeasured = unmeasured;
+
     // An allowlist with no license data behind it still emits its findings — a
     // `fail` setting has to fail — but the reason for all of them is one thing,
     // said once.
@@ -926,7 +1009,23 @@ fn major_distance(
     }
 }
 
-/// Whether a rule entry names this package: the name ASCII case-insensitively,
+/// Whether `version` is older than `floor`, or `None` when they cannot be compared.
+fn is_below(version: &str, floor: &str, ecosystem: Ecosystem) -> Option<bool> {
+    if let Some(order) = compare_versions(ecosystem, version, floor) {
+        return Some(order == Ordering::Less);
+    }
+    Some(parse_version(version, ecosystem)? < parse_version(floor, ecosystem)?)
+}
+
+fn no_floor(version: Option<&str>, floor: &str) -> String {
+    match version {
+        Some(version) => format!("`minimum_versions`: cannot compare {version} with {floor}"),
+        None => format!("`minimum_versions`: its version is unknown, so not known to be {floor}"),
+    }
+}
+
+/// Whether a rule entry names this package: the name ASCII case-insensitively, a Python
+/// one however it is punctuated,
 /// and the ecosystem only when the entry scopes itself to one.
 fn matches(
     entry_eco: Option<Ecosystem>,
@@ -934,7 +1033,11 @@ fn matches(
     ecosystem: Ecosystem,
     name: &str,
 ) -> bool {
-    entry_eco.is_none_or(|eco| eco == ecosystem) && entry_name.eq_ignore_ascii_case(name)
+    entry_eco.is_none_or(|eco| eco == ecosystem)
+        && match ecosystem {
+            Ecosystem::Python => python_name(entry_name) == python_name(name),
+            _ => entry_name.eq_ignore_ascii_case(name),
+        }
 }
 
 /// IDs of the advisories scoring at or above `threshold`.
@@ -1392,15 +1495,13 @@ reason = "CVE-2023-xxxx fix"
     // --- unrated advisories ----------------------------------------------
 
     #[test]
-    fn unrated_advisories_warn_by_default_rather_than_passing_silently() {
+    fn unrated_advisories_fail_by_default() {
         let mut result = locked("time = \"0.2\"", "0.2.7");
         result.advisories = vec![Advisory::new("RUSTSEC-2020-0071")];
 
         let outcome = evaluate(&rust(vec![result]), &policy("max_cvss = 7.0\n"));
 
-        assert!(!outcome.has_violations());
-        assert_eq!(outcome.warnings().count(), 1);
-        assert_eq!(outcome.findings[0].level, Level::Warning);
+        assert_eq!(outcome.violation_count(), 1);
         assert!(
             messages(&outcome)[0].contains("no CVSS score"),
             "{:?}",
@@ -1638,19 +1739,15 @@ reason = "CVE-2023-xxxx fix"
     }
 
     #[test]
-    fn an_unparseable_floor_warns_rather_than_failing_or_panicking() {
+    fn a_floor_that_cannot_be_compared_is_not_met() {
         let outcome = evaluate(
             &rust(vec![locked("openssl = \"0.10\"", "0.10.60")]),
             &policy("[[minimum_versions]]\nname = \"openssl\"\nmin_version = \"latest\"\n"),
         );
 
         assert!(!outcome.has_violations());
-        assert_eq!(outcome.warnings().count(), 1);
-        assert!(
-            messages(&outcome)[0].contains("is not a valid version"),
-            "{:?}",
-            messages(&outcome)
-        );
+        assert_eq!(outcome.unmeasured.len(), 1);
+        assert_eq!(outcome.unmeasured[0].package, "openssl");
     }
 
     // --- shape ------------------------------------------------------------
@@ -1755,8 +1852,7 @@ reason = "CVE-2023-xxxx fix"
         let report = rust(vec![licensed("requests = \"1\"", "Apache 2.0")]);
         let outcome = evaluate(&report, &allowlist());
 
-        assert_eq!(outcome.warnings().count(), 1);
-        assert_eq!(outcome.violation_count(), 0);
+        assert_eq!(outcome.violation_count(), 1);
         assert!(
             messages(&outcome)[0].contains("`Apache 2.0` is not a recognised SPDX expression"),
             "{:?}",
@@ -1808,7 +1904,7 @@ reason = "CVE-2023-xxxx fix"
         let report = rust(vec![checked("serde = \"1\""), checked("time = \"1\"")]);
         let outcome = evaluate(&report, &allowlist());
 
-        assert_eq!(outcome.warnings().count(), 2, "one finding per dependency");
+        assert_eq!(outcome.violation_count(), 2, "one finding per dependency");
         assert_eq!(outcome.notes.len(), 1, "but one explanation");
         assert!(
             outcome.notes[0].contains("license collection was not enabled"),
@@ -1824,7 +1920,7 @@ reason = "CVE-2023-xxxx fix"
             checked("time = \"1\""),
         ]);
         let outcome = evaluate(&report, &allowlist());
-        assert_eq!(outcome.warnings().count(), 1);
+        assert_eq!(outcome.violation_count(), 1);
         assert!(outcome.notes.is_empty());
     }
 
@@ -2008,11 +2104,10 @@ reason = "CVE-2023-xxxx fix"
     }
 
     /// `cvss.rs` scores only v3.0 and v3.1 vectors, so a v4-only advisory carries no
-    /// score and no band and is therefore *unrated* — which under the default `warn`
-    /// passes a `max_cvss` gate. This pins that behaviour so the day v4 scoring lands,
-    /// or the default changes, it is a deliberate edit and not a silent drift.
+    /// score and no band and is therefore *unrated* — which fails a `max_cvss` gate
+    /// unless the project says otherwise.
     #[test]
-    fn a_v4_only_advisory_is_unrated_and_the_default_only_warns() {
+    fn a_v4_only_advisory_is_unrated_and_fails_by_default() {
         let mut result = checked("openssl = \"0.10\"");
         result.status = DependencyStatus::Vulnerable;
         result.current_vulnerabilities = vec!["CVE-2025-0001".to_owned()];
@@ -2023,20 +2118,14 @@ reason = "CVE-2023-xxxx fix"
             ),
         )];
 
-        let warned = evaluate(&rust(vec![result.clone()]), &policy("max_cvss = 7.0\n"));
-        assert!(!warned.has_violations(), "default is warn, not fail");
-        assert!(
-            warned
-                .findings
-                .iter()
-                .any(|f| matches!(f.rule, Rule::MaxCvss | Rule::FailOnSeverity))
-        );
-
-        // `fail` is how an operator closes this gap today.
-        let failed = evaluate(
-            &rust(vec![result]),
-            &policy("max_cvss = 7.0\nunrated_advisories = \"fail\"\n"),
-        );
+        let failed = evaluate(&rust(vec![result.clone()]), &policy("max_cvss = 7.0\n"));
         assert!(failed.has_violations());
+
+        let warned = evaluate(
+            &rust(vec![result]),
+            &policy("max_cvss = 7.0\nunrated_advisories = \"warn\"\n"),
+        );
+        assert!(!warned.has_violations());
+        assert_eq!(warned.warnings().count(), 1);
     }
 }

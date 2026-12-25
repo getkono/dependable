@@ -1,7 +1,7 @@
 //! Shared byte-offset → `(line, column)` helpers for manifest parsers.
 //!
 //! Parsers record the exact byte range of each version value so the CLI can
-//! rewrite it in place during `--fix`. These helpers map a global byte offset
+//! rewrite it in place during `fix`. These helpers map a global byte offset
 //! (e.g. from a `toml_edit` span, or a manual line scan) into the zero-indexed
 //! `(line, column)` coordinates stored on [`crate::item::Item`], where `column`
 //! is a byte offset within the line.

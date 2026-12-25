@@ -203,7 +203,14 @@ fn facts_lines(
     }
 
     if facts.vulnerabilities.is_empty() {
-        content.push(field("advisories", "none known"));
+        content.push(if facts.verified {
+            field("advisories", "none known")
+        } else {
+            Line::from(vec![
+                label("advisories"),
+                Span::styled("NOT VERIFIED", theme::bold(Token::Critical)),
+            ])
+        });
     } else {
         // Each advisory is linked to its OSV page: the ID alone is a lookup the
         // reader would otherwise have to do by hand.

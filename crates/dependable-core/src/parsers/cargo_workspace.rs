@@ -84,7 +84,7 @@ pub fn parse_package_name(content: &str) -> Option<String> {
 /// The version string being adopted lives in a *different file*, so no
 /// [`version_line`](Item::version_line) or column in the member manifest is truthful and
 /// none is invented. The resolved item keeps [`PackageSource::Inherited`], which is what
-/// [`Item::is_rewritable`] reads to keep `--fix` and the location-emitting reporters off
+/// [`Item::is_rewritable`] reads to keep `fix` and the location-emitting reporters off
 /// a span that means nothing.
 ///
 /// A root declaration that is itself a `path` or `git` entry hands the member

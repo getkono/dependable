@@ -31,7 +31,7 @@ impl Parser for ComposerJsonParser {
                 let (line, col_start) = offset_to_line_col(&starts, entry.content_start);
                 // The span covers the raw, still-escaped text, which is not the
                 // constraint recorded beside it. Withhold it, as the other JSON parsers
-                // do, so `--fix` never splices a decoded version over escaped source.
+                // do, so `fix` never splices a decoded version over escaped source.
                 let col_end = if entry.escaped {
                     col_start
                 } else {
@@ -115,7 +115,7 @@ mod tests {
 
     /// An escaped constraint's span covers the raw escapes, which are not the
     /// constraint recorded beside it, so the span is withheld rather than offered to
-    /// `--fix` as though slicing it gave the constraint back.
+    /// `fix` as though slicing it gave the constraint back.
     #[test]
     fn an_escaped_constraint_withholds_its_span() {
         let bar = format!("{}u007c", char::from(92u8));

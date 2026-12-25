@@ -156,7 +156,46 @@ impl AdvisoryData {
     }
 }
 
+/// One file, or some packages in it, that was not verified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unverified {
+    /// The file, relative to the project.
+    pub path: String,
+    /// What was not verified, and why.
+    pub what: String,
+    /// The reason given in `[[acknowledge]]`. `None` for a gap that fails the run.
+    pub acknowledged: Option<String>,
+}
+
 impl Verdict {
+    /// Everything that was not verified, one entry per file and reason, those nobody
+    /// acknowledged first. Text from outside is escaped.
+    #[must_use]
+    pub fn unverified(&self) -> Vec<Unverified> {
+        let entry = |(path, what), acknowledged| Unverified {
+            path,
+            what,
+            acknowledged,
+        };
+        let mut out: Vec<Unverified> = grouped(self.coverage.gaps().iter())
+            .into_iter()
+            .map(|line| entry(line, None))
+            .collect();
+        for (gap, reason) in self.coverage.acknowledged() {
+            let lines = grouped(std::iter::once(gap)).into_iter();
+            out.extend(lines.map(|line| entry(line, Some(printable(reason)))));
+        }
+        out
+    }
+
+    /// The accepted entry covering this advisory, if there is one.
+    #[must_use]
+    pub fn acceptance(&self, package: &str, advisory: &str) -> Option<&Accepted> {
+        self.accepted
+            .iter()
+            .find(|a| a.package == package && a.advisory == advisory)
+    }
+
     /// Apply `exceptions` to what a run found, as of today in UTC.
     #[must_use]
     pub fn new(reports: &[ManifestReport], coverage: Coverage, exceptions: &Exceptions) -> Self {
@@ -234,14 +273,14 @@ impl Verdict {
     }
 
     /// Whether any advisory on this result is not accepted.
-    fn is_vulnerable(&self, result: &dependable_fetch::CheckResult) -> bool {
+    #[must_use]
+    pub fn is_vulnerable(&self, result: &dependable_fetch::CheckResult) -> bool {
         result.status == DependencyStatus::Vulnerable
             && !(!result.current_vulnerabilities.is_empty()
-                && result.current_vulnerabilities.iter().all(|id| {
-                    self.accepted
-                        .iter()
-                        .any(|a| a.package == result.item.name && a.advisory == *id)
-                }))
+                && result
+                    .current_vulnerabilities
+                    .iter()
+                    .all(|id| self.acceptance(&result.item.name, id).is_some()))
     }
 
     /// The process exit code under `fail_on`.
@@ -286,24 +325,23 @@ impl Verdict {
     #[must_use]
     pub fn lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        let gaps = grouped(self.coverage.gaps().iter());
-        if !gaps.is_empty() {
+        let (known, open): (Vec<_>, Vec<_>) = self
+            .unverified()
+            .into_iter()
+            .partition(|entry| entry.acknowledged.is_some());
+        if !open.is_empty() {
             out.push(format!("NOT VERIFIED ({}):", self.coverage.gaps().len()));
-            out.extend(gaps.into_iter().map(|line| format!("  {line}")));
+            out.extend(open.iter().map(|e| format!("  {}: {}", e.path, e.what)));
         }
         if !self.coverage.acknowledged().is_empty() {
             out.push(format!(
                 "NOT VERIFIED, acknowledged ({}):",
                 self.coverage.acknowledged().len()
             ));
-            for (gap, reason) in self.coverage.acknowledged() {
-                let lines = grouped(std::iter::once(gap));
-                out.extend(
-                    lines
-                        .into_iter()
-                        .map(|line| format!("  {line} [acknowledged: {}]", printable(reason))),
-                );
-            }
+            out.extend(known.iter().map(|e| {
+                let reason = e.acknowledged.as_deref().unwrap_or_default();
+                format!("  {}: {} [acknowledged: {reason}]", e.path, e.what)
+            }));
         }
         if !self.accepted.is_empty() {
             out.push(format!("ACCEPTED advisories ({}):", self.accepted.len()));
@@ -329,19 +367,15 @@ impl Verdict {
 /// How many package names one line lists before it counts the rest.
 const NAMED: usize = 8;
 
-/// One line per file and reason, naming the packages it covers.
-fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<String> {
+/// One `(file, what)` per file and reason, naming the packages it covers.
+fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<(String, String)> {
     let mut packages: BTreeMap<(&str, GapKind), Vec<&Gap>> = BTreeMap::new();
     let mut out = Vec::new();
     for gap in gaps {
         if gap.package.is_some() {
             packages.entry((&gap.path, gap.kind)).or_default().push(gap);
         } else {
-            out.push(format!(
-                "{}: {}",
-                printable(&gap.path),
-                printable(&gap.detail)
-            ));
+            out.push((printable(&gap.path), printable(&gap.detail)));
         }
     }
     for ((path, kind), gaps) in packages {
@@ -351,10 +385,9 @@ fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<String> {
             .map(|package| printable(&package.name))
             .collect();
         if let ([gap], [name]) = (gaps.as_slice(), names.as_slice()) {
-            out.push(format!(
-                "{}: {name}: {}",
+            out.push((
                 printable(path),
-                printable(&gap.detail)
+                format!("{name}: {}", printable(&gap.detail)),
             ));
             continue;
         }
@@ -363,11 +396,9 @@ fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<String> {
             0 => String::new(),
             n => format!(" and {n} more"),
         };
-        out.push(format!(
-            "{}: {} packages {}: {shown}{more}",
+        out.push((
             printable(path),
-            names.len(),
-            describe(kind)
+            format!("{} packages {}: {shown}{more}", names.len(), describe(kind)),
         ));
     }
     out
@@ -394,6 +425,15 @@ impl Base {
     #[must_use]
     pub fn new(dir: &Path) -> Self {
         Self(std::fs::canonicalize(dir).ok())
+    }
+
+    /// The file a ledger path names.
+    #[cfg(feature = "report")]
+    #[must_use]
+    pub fn locate(&self, label: &str) -> PathBuf {
+        self.0
+            .as_ref()
+            .map_or_else(|| PathBuf::from(label), |base| base.join(label))
     }
 
     /// `path` as the ledger prints it: relative to the base where it is inside it, and
@@ -451,6 +491,7 @@ mod tests {
             dependencies_unread: false,
             lockfile: None,
             locked_packages: None,
+            installed: Vec::new(),
         }
     }
 
@@ -573,8 +614,8 @@ mod tests {
             .collect();
         let lines = grouped(gaps.iter());
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("20 packages"), "{}", lines[0]);
-        assert!(lines[0].ends_with("and 12 more"), "{}", lines[0]);
+        assert!(lines[0].1.contains("20 packages"), "{lines:?}");
+        assert!(lines[0].1.ends_with("and 12 more"), "{lines:?}");
     }
 
     #[test]
@@ -582,6 +623,11 @@ mod tests {
         let gap = Gap::new(GapKind::NoExactVersion, "a", "x")
             .for_package("e\u{1b}[31mvil\n::error::", None);
         let line = grouped(std::iter::once(&gap)).remove(0);
-        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line:?}");
+        assert!(
+            [&line.0, &line.1]
+                .iter()
+                .all(|t| !t.contains(['\u{1b}', '\n'])),
+            "{line:?}"
+        );
     }
 }

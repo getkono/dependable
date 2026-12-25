@@ -2,7 +2,7 @@
 //!
 //! A focused block-style scanner (no general YAML dependency, mirroring
 //! [`super::pnpm_workspace`]): it reads the `dependencies` and `dev_dependencies`
-//! maps, recording each version value's position for `--fix`. Only direct,
+//! maps, recording each version value's position for `fix`. Only direct,
 //! 2-space-indented entries with an inline version constraint are checked; nested
 //! maps (`sdk:` / `path:` / `git:` / `hosted:`) introduce a package header with no
 //! inline value and are skipped, as is the `environment` block.

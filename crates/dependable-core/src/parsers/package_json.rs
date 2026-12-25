@@ -2,7 +2,7 @@
 //!
 //! Uses the JSON scanner ([`super::json_scan`]) for structure *and* exact value
 //! positions, then resolves npm version aliases. Only the version portion of an
-//! alias is recorded for `--fix` (so `npm:left-pad@1.3.0` rewrites just `1.3.0`).
+//! alias is recorded for `fix` (so `npm:left-pad@1.3.0` rewrites just `1.3.0`).
 
 use std::collections::HashMap;
 
@@ -201,7 +201,7 @@ fn is_override_section(section: &str) -> bool {
 /// pnpm scopes an override to the parent that pulls the package in by joining the two
 /// with `>`: `"foo@2>bar"` forces a version onto **bar**, not onto `foo`. The overridden
 /// package is therefore the *last* `>`-separated segment; reading the first named an
-/// unrelated package, which `--fix` then rewrote the pin to that package's latest
+/// unrelated package, which `fix` then rewrote the pin to that package's latest
 /// version.
 ///
 /// Both pnpm and Yarn also allow a **range** in the key, and a range can contain `>`
@@ -290,7 +290,7 @@ fn override_reference(value: &str) -> Option<&str> {
 }
 
 /// Build an [`Item`] for one dependency entry, resolving aliases and recording the
-/// version sub-span for `--fix`.
+/// version sub-span for `fix`.
 fn build_item(
     key: &str,
     kind: DependencyKind,
@@ -359,7 +359,7 @@ fn build_item(
             // source byte while the two are identical. An escaped string is anchored at
             // its own first content byte instead — a source offset, so always a
             // character boundary a consumer can slice at — and declines the span rather
-            // than handing `--fix` a drifted offset, or a consumer one mid-UTF-8.
+            // than handing `fix` a drifted offset, or a consumer one mid-UTF-8.
             let (line, col_start, col_end) = if entry.escaped {
                 let (line, col) = offset_to_line_col(starts, entry.content_start);
                 (line, col, col)
@@ -751,7 +751,7 @@ mod tests {
         assert_eq!(overridden.version_constraint, "^7.5.0");
         assert_eq!(overridden.source, PackageSource::Registry);
         // The recorded span holds `$semver`, not the constraint, so it must not be
-        // offered to `--fix` as a place to write a version.
+        // offered to `fix` as a place to write a version.
         assert!(!overridden.is_rewritable());
     }
 

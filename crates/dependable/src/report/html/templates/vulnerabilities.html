@@ -61,6 +61,7 @@ pre-wrapped rather than rendered as Markdown: an advisory is third-party text,
 and Markdown permits raw HTML inside it.
 </p>
 {%- else %}
-<p class="empty">No advisories affect this dependency tree.</p>
+<p class="empty">{% if verified %}No advisories affect this dependency tree.{% else %}No advisories were found, but
+part of this project was not verified, so there may be some. The notes in §1 say what.{% endif %}</p>
 {%- endif %}
 </section>

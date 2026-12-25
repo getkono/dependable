@@ -7,7 +7,7 @@
 //! [`crate::OsvClient`]) remain public for callers who want to compose by hand.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -304,13 +304,6 @@ pub struct ManifestCheck {
     /// Empty on a fully cached run even where the registry is down: a cache hit issues
     /// no request, so nothing declines to answer. That is the same reach the boolean
     /// always had.
-    ///
-    /// A caller certifying part of a run over the registries that did answer — the CLI's
-    /// `--certify-answered` — should treat a manifest with a non-empty collection as
-    /// uncertified *in full*, including the results its other registries answered for.
-    /// Those results are real, and a finding among them is still a finding; but nothing
-    /// a reader of a pass/fail verdict sees partitions a manifest by route, so passing
-    /// over its answered half would certify a split nobody can inspect.
     pub unreachable_registries: Vec<UnreachableRegistry>,
     /// Requirements files this manifest installs as well. Each is a manifest of its own,
     /// for the caller to check with [`Checker::check_path_as`].
@@ -335,6 +328,8 @@ pub struct ManifestCheck {
     /// For [`Checker::check_lockfile`], how many packages the lockfile holds. `None` for
     /// a manifest.
     pub locked_packages: Option<usize>,
+    /// For a lockfile, every package it installs, by name and version.
+    pub installed: Vec<(String, Option<String>)>,
     /// What this check verified against advisory data, and what it could not.
     ///
     /// The one place completeness is recorded. An empty [`results`](Self::results), or a
@@ -389,12 +384,10 @@ pub struct Checker {
     /// a fetcher; this is the on switch for the ones that cannot have one.
     registryless: HashSet<Ecosystem>,
     osv: Option<Arc<OsvClient>>,
-    /// Whether `check_*` runs the advisory-enrichment post-pass. Off by default:
-    /// enrichment costs one extra OSV request per vulnerable package version, so
-    /// a plain check must not pay for data nothing asked for.
     /// Whether `check_*` runs the license-collection post-pass. Off by default:
     /// it costs one metadata request per distinct dependency.
     licenses: bool,
+    vet_upgrades: bool,
     concurrency: usize,
     read_lockfiles: bool,
     unstable: UnstableFilter,
@@ -766,6 +759,13 @@ impl Checker {
         let Some(osv) = &self.osv else {
             return Ok(None);
         };
+        // A private package's name is not sent anywhere.
+        if let Some(why) = self.routed_privately(ecosystem, name) {
+            return Ok(Some(Answer {
+                advisories: Vec::new(),
+                problem: Some((GapKind::UnidentifiedSource, why)),
+            }));
+        }
         let query = OsvQuery {
             ecosystem,
             name: name.to_owned(),
@@ -1125,6 +1125,7 @@ impl Checker {
             workspace_root: None,
             lockfile: Some(path.to_path_buf()),
             locked_packages: Some(0),
+            installed: Vec::new(),
             coverage: Coverage::new(),
         };
         let lock = match self.cached_lock(path, lock_kind) {
@@ -1134,6 +1135,14 @@ impl Checker {
                 return Ok(check);
             }
         };
+        check.installed = lock
+            .packages
+            .iter()
+            .filter(|package| package.source.is_some())
+            .map(|package| (package.name.clone(), package.version.clone()))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
         let Some(osv) = &self.osv else {
             check.locked_packages =
                 Some(lock.packages.iter().filter(|p| p.source.is_some()).count());
@@ -1344,7 +1353,7 @@ impl Checker {
         // Fill in what the workspace root declares, before anything asks which items are
         // checkable — an unresolved `dep.workspace = true` states no version, so it would
         // otherwise be skipped exactly as a `path` entry is. The resolved item keeps
-        // `PackageSource::Inherited`, which is what keeps `--fix` off a span that means
+        // `PackageSource::Inherited`, which is what keeps `fix` off a span that means
         // nothing in this file.
         let mut warnings = Vec::new();
         warnings.extend(std::mem::take(&mut parsed.notices));
@@ -1552,6 +1561,19 @@ impl Checker {
             );
             HashMap::new()
         });
+        if let Some(osv) = self.osv.as_ref().filter(|_| self.vet_upgrades)
+            && let Err(e) = vet_upgrades(osv, ecosystem, &mut results, &standing.unpublished).await
+            && !vulnerability_scan_failed
+        {
+            coverage.record(
+                Gap::new(
+                    GapKind::AdvisoriesUnavailable,
+                    &manifest_label,
+                    format!("the newer versions could not be checked for vulnerabilities: {e}"),
+                )
+                .in_ecosystem(ecosystem),
+            );
+        }
         for registry in &unreachable_registries {
             coverage.record(
                 Gap::new(
@@ -1605,6 +1627,7 @@ impl Checker {
             includes,
             lockfile: lockfile_path,
             locked_packages: None,
+            installed: Vec::new(),
             coverage,
         })
     }
@@ -1636,9 +1659,13 @@ impl Checker {
         if let Some(alias) = &item.registry
             && let Some(fetcher) = self.rust_registries.get(alias)
         {
-            // `:` is not a legal character in a Windows path component, and this key
-            // becomes a directory name under the disk-cache root.
-            return (fetcher.clone(), format!("{}-{alias}", ecosystem.osv_name()));
+            // By address, since two projects may give the same name to different registries.
+            let key = scoped_cache_key(
+                ecosystem.osv_name(),
+                fetcher.registry_root_for(&item.name),
+                ecosystem.default_registry(),
+            );
+            return (fetcher.clone(), key);
         }
         let key = scoped_cache_key(
             ecosystem.osv_name(),
@@ -2061,7 +2088,7 @@ fn currency_is_unknowable(
     };
     Some(format!(
         "{name} publishes no package registry, so nothing here can be checked for a newer \
-         version: {outcome}, and `--fix` cannot apply to a {name} project."
+         version: {outcome}, and `fix` cannot apply to a {name} project."
     ))
 }
 
@@ -2284,7 +2311,7 @@ fn to_semver(version: &str, ecosystem: Ecosystem) -> Option<String> {
 /// translation is **lossy in the direction that matters for reporting**:
 /// `6.4.4.Final`, `5.3.9.RELEASE`, and `9.4.51.v20230217` translate to `6.4.4`,
 /// `5.3.9`, and `9.4.51-v.20230217`, and none of those names a published artifact.
-/// Reporting the translated string — or splicing it into a manifest with `--fix` —
+/// Reporting the translated string — or splicing it into a manifest with `fix` —
 /// hands the user a version that does not exist. So the pairing is carried through
 /// evaluation and [`in_native_versions`] puts the native spelling back.
 ///
@@ -2308,7 +2335,7 @@ fn to_semver_versions(versions: &[String], ecosystem: Ecosystem) -> Vec<(String,
 /// Several natives can translate to one semver — Maven reads `1.0` and `1.0.0` as
 /// the same version, and NuGet drops a fourth segment, so `8.0.32` and `8.0.32.1`
 /// are one version to compare and two artifacts to name. Which of them is reported,
-/// written by `--fix`, and sent to OSV is decided by comparing them, **never** by
+/// written by `fix`, and sent to OSV is decided by comparing them, **never** by
 /// their position in the list: see [`native_for`]. A translated version with no
 /// surviving native (which nothing produces today) is left as it was rather than
 /// dropped.
@@ -2534,6 +2561,54 @@ async fn scan_vulnerabilities(
     Ok(problems)
 }
 
+/// Look up the versions each result could be upgraded to, filling in
+/// [`CheckResult::upgrade_vulnerabilities`].
+///
+/// # Errors
+/// A [`FetchError`] when the lookup did not complete, which leaves every map empty.
+async fn vet_upgrades(
+    osv: &OsvClient,
+    ecosystem: Ecosystem,
+    results: &mut [CheckResult],
+    unpublished: &HashMap<usize, String>,
+) -> Result<(), FetchError> {
+    let mut queries = Vec::new();
+    let mut index_for = Vec::new();
+    for (i, result) in results.iter_mut().enumerate() {
+        let mut known = HashMap::new();
+        let offered = [&result.latest_compatible, &result.latest_available];
+        for version in offered.into_iter().flatten() {
+            if unpublished.contains_key(&i) || result.item.source == PackageSource::Jsr {
+                // No advisory describes it, and its name may be private.
+                known.insert(version.clone(), Vec::new());
+            } else {
+                queries.push(OsvQuery {
+                    ecosystem,
+                    name: result.item.name.clone(),
+                    version: version.clone(),
+                });
+                index_for.push(i);
+            }
+        }
+        result.upgrade_vulnerabilities = Some(known);
+    }
+    let answers = osv.check(&queries).await?;
+    for ((answer, query), &i) in answers.into_iter().zip(queries).zip(&index_for) {
+        let found: Vec<String> = answer
+            .advisories
+            .into_iter()
+            .filter(|advisory| advisory.category.is_vulnerable())
+            .map(|advisory| advisory.id)
+            .collect();
+        if (answer.problem.is_none() || !found.is_empty())
+            && let Some(known) = &mut results[i].upgrade_vulnerabilities
+        {
+            known.insert(query.version, found);
+        }
+    }
+    Ok(())
+}
+
 /// Builder for [`Checker`]. Defaults target the public crates.io index with OSV
 /// scanning enabled.
 #[must_use]
@@ -2548,6 +2623,7 @@ pub struct CheckerBuilder {
     registryless: Vec<Ecosystem>,
     vulnerabilities: bool,
     licenses: bool,
+    vet_upgrades: bool,
     osv_url: String,
     snapshot: Option<Snapshot>,
     concurrency: usize,
@@ -2571,6 +2647,7 @@ impl Default for CheckerBuilder {
             registryless: Vec::new(),
             vulnerabilities: true,
             licenses: false,
+            vet_upgrades: false,
             osv_url: DEFAULT_OSV_BATCH_URL.to_string(),
             snapshot: None,
             concurrency: DEFAULT_CONCURRENCY,
@@ -2669,6 +2746,14 @@ impl CheckerBuilder {
     /// report that shows it. Registries with no metadata endpoint stay `None`.
     pub fn licenses(mut self, enabled: bool) -> Self {
         self.licenses = enabled;
+        self
+    }
+
+    /// Also look up the versions each dependency could be upgraded to (default: false),
+    /// filling in [`CheckResult::upgrade_vulnerabilities`]. For a caller that will write
+    /// or recommend one of them.
+    pub fn vet_upgrades(mut self, enabled: bool) -> Self {
+        self.vet_upgrades = enabled;
         self
     }
 
@@ -2801,6 +2886,7 @@ impl CheckerBuilder {
             registryless: self.registryless.into_iter().collect(),
             osv,
             licenses: self.licenses,
+            vet_upgrades: self.vet_upgrades,
             concurrency: self.concurrency,
             read_lockfiles: self.read_lockfiles,
             unstable: self.unstable,
@@ -3025,6 +3111,28 @@ mod tests {
         ],
         false,
     );
+
+    #[test]
+    fn one_alias_for_two_registries_is_two_cache_entries() {
+        let key = |url: &str| {
+            let checker = Checker::builder()
+                .rust_alt_registry("internal", url, None)
+                .build()
+                .unwrap();
+            let mut item = registry_item();
+            item.registry = Some("internal".to_owned());
+            let default = checker.registries[&Ecosystem::Rust].clone();
+            checker.route_item(&item, &default, Ecosystem::Rust).1
+        };
+        assert_ne!(
+            key("https://a.example/index/"),
+            key("https://b.example/index/")
+        );
+        assert_eq!(
+            key("https://a.example/index/"),
+            key("https://a.example/index/")
+        );
+    }
 
     /// A workspace root with one member of each kind below it, and the paths of both.
     fn mixed_workspace(dir: &Path) -> (PathBuf, PathBuf) {
@@ -3267,7 +3375,7 @@ mod tests {
             warning.contains("vulnerability scanning off"),
             "this checker has scanning off, so it must not claim a scan ran: {warning}"
         );
-        assert!(warning.contains("`--fix` cannot apply"), "{warning}");
+        assert!(warning.contains("`fix` cannot apply"), "{warning}");
 
         // And with nothing pinned at all, where there is no table row to carry it.
         let empty = offline_checker()
@@ -3643,12 +3751,12 @@ mod tests {
 
     /// Every version this tool reports has to be one the registry publishes. The
     /// semver translation is for comparison only: `6.4.4.Final` compares as
-    /// `6.4.4`, but `6.4.4` names no artifact, and `--fix` splices whatever is
+    /// `6.4.4`, but `6.4.4` names no artifact, and `fix` splices whatever is
     /// reported straight into the manifest.
     #[test]
     fn a_reported_jvm_version_is_one_maven_central_publishes() {
         // Reproduced live against Maven Central before this was fixed: each of
-        // these was reported (and written by `--fix`) as its translation.
+        // these was reported (and written by `fix`) as its translation.
         for (coordinate, declared, available, expected_latest) in [
             (
                 "org.hibernate.orm:hibernate-core",
@@ -3677,7 +3785,7 @@ mod tests {
                 "{coordinate}"
             );
             // The constraint is exact, so the best compatible version is the
-            // declared one — spelled the way the catalog spells it, or `--fix`
+            // declared one — spelled the way the catalog spells it, or `fix`
             // would see a change where there is none and rewrite the line.
             assert_eq!(
                 result.latest_compatible.as_deref(),
@@ -3767,7 +3875,7 @@ mod tests {
     /// in whatever arbitrary order it was built in. NuGet appends remote
     /// registration pages as their fetches complete, and `AWSSDK.Core`'s `4.0.7`
     /// group straddles a page boundary. A positional tie-break made the reported
-    /// version, the string `--fix` writes, and the version sent to OSV differ from
+    /// version, the string `fix` writes, and the version sent to OSV differ from
     /// run to run.
     #[test]
     fn the_newest_native_of_a_group_does_not_depend_on_the_order_it_arrives_in() {

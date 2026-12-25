@@ -38,6 +38,7 @@ use dependable_fetch::core::result::Advisory;
 use dependable_fetch::{CheckResult, DependencyStatus, Ecosystem, PackageSource};
 
 use crate::cli::AnnotationMode;
+use crate::gate::Verdict;
 use crate::output::{ManifestReport, Summary, current_display, latest_display, via_note};
 
 /// How many annotations of one level are emitted before the rest are elided.
@@ -82,7 +83,7 @@ impl Level {
         match self {
             Level::Error => "dependable: vulnerable dependency",
             Level::Warning => "dependable: outdated dependency",
-            Level::Notice => "dependable: dependency could not be checked",
+            Level::Notice => "dependable: worth a look",
         }
     }
 
@@ -261,6 +262,7 @@ fn relative_file(manifest: &Path, workspace: Option<&Path>, cwd: Option<&Path>) 
 /// Group every annotatable result by level, each list in emission order.
 fn group<'a>(
     reports: &'a [ManifestReport],
+    verdict: &Verdict,
     workspace: Option<&Path>,
     cwd: Option<&Path>,
 ) -> [Vec<Finding<'a>>; 3] {
@@ -271,8 +273,12 @@ fn group<'a>(
             .clone()
             .unwrap_or_else(|| report.path.display().to_string());
         for result in &report.results {
-            let Some(level) = level_of(&result.status) else {
-                continue;
+            let level = match level_of(&result.status) {
+                // An accepted advisory does not fail the run.
+                Some(Level::Error) if !verdict.is_vulnerable(result) => Level::Notice,
+                Some(level) => level,
+                None if !super::notices(result).is_empty() => Level::Notice,
+                None => continue,
             };
             let slot = match level {
                 Level::Error => 0,
@@ -359,14 +365,8 @@ fn top_advisory(result: &CheckResult) -> Option<&Advisory> {
     result
         .advisories
         .iter()
+        .filter(|advisory| advisory.category.is_vulnerable())
         .max_by(|a, b| cmp_score_desc(b.severity.score, a.severity.score))
-}
-
-/// The version that fixes a vulnerable result, if one is known.
-fn fixed_version(result: &CheckResult) -> Option<String> {
-    top_advisory(result)
-        .and_then(|advisory| advisory.fixed_versions.first().cloned())
-        .or_else(|| result.latest_compatible.clone())
 }
 
 /// `critical (9.8)`, `high`, or `unrated` — never a fabricated `0.0`.
@@ -399,7 +399,7 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
             {
                 text.push_str(&format!(" — {}", advisory.title()));
             }
-            if let Some(fixed) = fixed_version(result) {
+            if let Some(fixed) = result.fixed_version(finding.ecosystem) {
                 text.push_str(&format!("; fixed in {fixed}"));
             }
             text.push_str(&via_note(result));
@@ -412,9 +412,9 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
         ),
         Level::Notice => match &result.status {
             DependencyStatus::Error(why) => format!("{name} could not be checked: {why}"),
-            DependencyStatus::Notice => format!(
-                "{name} {current}: {}{}",
-                super::notices(result).join(", "),
+            DependencyStatus::Vulnerable => format!(
+                "{name} {current} has accepted advisories: {}{}",
+                result.current_vulnerabilities.join(", "),
                 via_note(result)
             ),
             // The version was read (a Swift pin's comes from `Package.resolved`), so
@@ -436,7 +436,11 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
             DependencyStatus::Undetermined => {
                 format!("{name} could not be checked: its declared version could not be read")
             }
-            other => format!("{name}: {}", other.label()),
+            _ => format!(
+                "{name} {current}: {}{}",
+                super::notices(result).join(", "),
+                via_note(result)
+            ),
         },
     };
     // With no `file=` the annotation floats free of the diff, so the path has to
@@ -534,10 +538,11 @@ fn unread_command(report: &ManifestReport, workspace: Option<&Path>, cwd: Option
 #[must_use]
 pub fn annotations(
     reports: &[ManifestReport],
+    verdict: &Verdict,
     workspace: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Vec<String> {
-    let grouped = group(reports, workspace, cwd);
+    let grouped = group(reports, verdict, workspace, cwd);
     let mut lines = Vec::new();
     for (slot, level) in [Level::Error, Level::Warning, Level::Notice]
         .into_iter()
@@ -550,7 +555,29 @@ pub fn annotations(
         // thing this channel has to say about a manifest that produced no rows at
         // all — everything behind them is still named in the job summary, which
         // is not capped at ten.
-        let leading: Vec<String> = if level == Level::Notice {
+        // A gap fails the run by itself, so it is an error too.
+        let leading: Vec<String> = if level == Level::Error {
+            // One, so it neither crowds out the vulnerabilities nor is crowded out.
+            let open = verdict.coverage.gaps().len();
+            let first = verdict
+                .unverified()
+                .into_iter()
+                .find(|e| e.acknowledged.is_none());
+            first
+                .map(|entry| {
+                    let rest = match open {
+                        0 | 1 => String::new(),
+                        _ => format!(" ({open} gaps in all; see the job summary)"),
+                    };
+                    format!(
+                        "::error title={}::{}",
+                        escape_property("dependable: not verified"),
+                        escape_data(&format!("{}: {}{rest}", entry.path, entry.what))
+                    )
+                })
+                .into_iter()
+                .collect()
+        } else if level == Level::Notice {
             reports
                 .iter()
                 .filter(|report| report.dependencies_unread)
@@ -742,6 +769,27 @@ fn caveats(
     out
 }
 
+/// How many lines of the verdict the job summary carries.
+const MAX_VERDICT_LINES: usize = 100;
+
+/// What was not verified, acknowledged or accepted. In a code block, because the names in
+/// it come from files this tool does not control.
+fn verdict_block(verdict: &Verdict) -> String {
+    let lines = verdict.lines();
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("```text\n");
+    for line in lines.iter().take(MAX_VERDICT_LINES) {
+        let _ = writeln!(out, "{}", line.replace("```", "` ` `"));
+    }
+    if lines.len() > MAX_VERDICT_LINES {
+        let _ = writeln!(out, "… {} more lines", lines.len() - MAX_VERDICT_LINES);
+    }
+    out.push_str("```\n\n");
+    out
+}
+
 /// The advisory cell: a Markdown link where there is a canonical page, else the
 /// bare advisory IDs.
 fn advisory_cell(result: &CheckResult) -> String {
@@ -777,8 +825,8 @@ fn tables(grouped: &[Vec<Finding<'_>>; 3]) -> Vec<Table> {
         ),
         (
             Level::Notice,
-            "Errors",
-            "| Package | Manifest | Error |",
+            "Not checked, or worth a look",
+            "| Package | Manifest | Why |",
             "| --- | --- | --- |",
         ),
     ];
@@ -799,7 +847,11 @@ fn tables(grouped: &[Vec<Finding<'_>>; 3]) -> Vec<Table> {
                     Level::Error => format!(
                         "| {package} | {manifest} | {} | {} | {} | {} |",
                         code_cell(&current_display(result)),
-                        code_cell(&fixed_version(result).unwrap_or_else(|| "—".to_string())),
+                        code_cell(
+                            &result
+                                .fixed_version(finding.ecosystem)
+                                .unwrap_or_else(|| "—".to_string())
+                        ),
                         cell(&severity_display(result)),
                         advisory_cell(result),
                     ),
@@ -813,7 +865,9 @@ fn tables(grouped: &[Vec<Finding<'_>>; 3]) -> Vec<Table> {
                         "| {package} | {manifest} | {} |",
                         match &result.status {
                             DependencyStatus::Error(why) => cell(why),
-                            other => cell(other.label()),
+                            DependencyStatus::Undetermined => cell(result.status.label()),
+                            DependencyStatus::Vulnerable => cell("advisories accepted"),
+                            _ => cell(&super::notices(result).join(", ")),
                         }
                     ),
                 }
@@ -873,15 +927,17 @@ fn assemble(head: &str, tables: &[Table], keep: &[usize], omitted: usize) -> Str
 #[must_use]
 pub fn summary_markdown(
     reports: &[ManifestReport],
+    verdict: &Verdict,
     budget: usize,
     workspace: Option<&Path>,
     cwd: Option<&Path>,
 ) -> String {
-    let grouped = group(reports, workspace, cwd);
+    let grouped = group(reports, verdict, workspace, cwd);
     let summary = Summary::of(reports);
     let head = format!(
-        "## dependable\n\n{}\n\n{}",
+        "## dependable\n\n{}\n\n{}{}",
         totals(&summary),
+        verdict_block(verdict),
         caveats(reports, &summary, workspace, cwd)
     );
     let tables = tables(&grouped);
@@ -896,7 +952,10 @@ pub fn summary_markdown(
         // be said. Every other surface already draws this line — the table
         // heading, the HTML report, `manifests_unread` in JSON, `DEP003` in
         // SARIF — and the job summary is the one a pull request actually shows.
-        let out = if summary.undetermined == 0 && summary.manifests_unread == 0 {
+        let out = if summary.undetermined == 0
+            && summary.manifests_unread == 0
+            && verdict.unverified().is_empty()
+        {
             format!("{head}No outdated or vulnerable dependencies found.\n\n")
         } else {
             head
@@ -943,7 +1002,12 @@ fn enabled(mode: AnnotationMode) -> bool {
 /// Absent variable → silent no-op: the variable exists only under the runner, so
 /// its absence is simply "not in CI". Anything else that goes wrong is a
 /// `warning:` on stderr and nothing more.
-fn write_summary(reports: &[ManifestReport], workspace: Option<&Path>, cwd: Option<&Path>) {
+fn write_summary(
+    reports: &[ManifestReport],
+    verdict: &Verdict,
+    workspace: Option<&Path>,
+    cwd: Option<&Path>,
+) {
     let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY") else {
         return;
     };
@@ -965,7 +1029,7 @@ fn write_summary(reports: &[ManifestReport], workspace: Option<&Path>, cwd: Opti
         .saturating_sub(existing)
         .saturating_sub(SUMMARY_MARGIN);
 
-    let markdown = summary_markdown(reports, budget, workspace, cwd);
+    let markdown = summary_markdown(reports, verdict, budget, workspace, cwd);
     if markdown.is_empty() {
         eprintln!("warning: GitHub step summary is at its size limit; nothing written");
         return;
@@ -979,14 +1043,14 @@ fn write_summary(reports: &[ManifestReport], workspace: Option<&Path>, cwd: Opti
 ///
 /// Returns `()`, never a `Result` — see the module documentation. Exit codes are
 /// unaffected by anything that happens in here.
-pub fn emit(reports: &[ManifestReport], mode: AnnotationMode) {
+pub fn emit(reports: &[ManifestReport], verdict: &Verdict, mode: AnnotationMode) {
     if !enabled(mode) {
         return;
     }
     let workspace = std::env::var_os("GITHUB_WORKSPACE").map(PathBuf::from);
     let cwd = std::env::current_dir().ok();
 
-    let lines = annotations(reports, workspace.as_deref(), cwd.as_deref());
+    let lines = annotations(reports, verdict, workspace.as_deref(), cwd.as_deref());
     if !lines.is_empty() {
         // One lock for the whole batch: a workflow command is a whole line, so
         // interleaved output would corrupt it.
@@ -998,7 +1062,7 @@ pub fn emit(reports: &[ManifestReport], mode: AnnotationMode) {
         let _ = handle.flush();
     }
 
-    write_summary(reports, workspace.as_deref(), cwd.as_deref());
+    write_summary(reports, verdict, workspace.as_deref(), cwd.as_deref());
 }
 
 #[cfg(test)]
@@ -1049,6 +1113,7 @@ mod tests {
             dependencies_unread: false,
             lockfile: None,
             locked_packages: None,
+            installed: Vec::new(),
         }
     }
 
@@ -1057,7 +1122,12 @@ mod tests {
     }
 
     fn lines_for(reports: &[ManifestReport]) -> Vec<String> {
-        annotations(reports, Some(&workspace()), Some(Path::new("/w")))
+        annotations(
+            reports,
+            &Verdict::default(),
+            Some(&workspace()),
+            Some(Path::new("/w")),
+        )
     }
 
     #[test]
@@ -1289,6 +1359,7 @@ mod tests {
         )];
         let markdown = summary_markdown(
             &reports,
+            &Verdict::default(),
             SUMMARY_LIMIT,
             Some(Path::new("/w")),
             Some(Path::new("/w")),
@@ -1354,13 +1425,17 @@ mod tests {
         )];
         let markdown = summary_markdown(
             &reports,
+            &Verdict::default(),
             SUMMARY_LIMIT,
             Some(Path::new("/w")),
             Some(Path::new("/w")),
         );
         assert!(markdown.contains("### Vulnerable (1)"), "{markdown}");
         assert!(markdown.contains("### Outdated (1)"), "{markdown}");
-        assert!(markdown.contains("### Errors (1)"), "{markdown}");
+        assert!(
+            markdown.contains("### Not checked, or worth a look (1)"),
+            "{markdown}"
+        );
         assert!(markdown.contains("[serde: use after free, plus a comma](https://osv.dev/x)"));
         assert!(markdown.contains("critical (9.8)"));
         assert!(markdown.contains("`2.0.0`"));
@@ -1374,6 +1449,7 @@ mod tests {
         let reports = vec![report("/w/Cargo.toml", results)];
         let full = summary_markdown(
             &reports,
+            &Verdict::default(),
             SUMMARY_LIMIT,
             Some(Path::new("/w")),
             Some(Path::new("/w")),
@@ -1381,6 +1457,7 @@ mod tests {
         let budget = full.len() / 2;
         let cut = summary_markdown(
             &reports,
+            &Verdict::default(),
             budget,
             Some(Path::new("/w")),
             Some(Path::new("/w")),
@@ -1403,7 +1480,14 @@ mod tests {
     fn a_budget_that_cannot_hold_the_heading_yields_nothing() {
         let reports = vec![report("/w/Cargo.toml", vec![vulnerable("serde", 3, 9.8)])];
         assert!(
-            summary_markdown(&reports, 4, Some(Path::new("/w")), Some(Path::new("/w"))).is_empty()
+            summary_markdown(
+                &reports,
+                &Verdict::default(),
+                4,
+                Some(Path::new("/w")),
+                Some(Path::new("/w"))
+            )
+            .is_empty()
         );
     }
 

@@ -10,6 +10,7 @@ use dependable_core::{CheckResult, Ecosystem};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::gate::{Accepted, Unverified};
 use crate::report::error::ReportError;
 
 /// Everything a renderer needs to produce a report for one project tree.
@@ -25,6 +26,10 @@ pub struct Report {
     pub generated_at: OffsetDateTime,
     /// One entry per manifest found under [`Report::root`], in discovery order.
     pub manifests: Vec<ManifestResults>,
+    /// What the run did not verify. Empty results mean nothing without it.
+    pub unverified: Vec<Unverified>,
+    /// The findings the project accepts for now.
+    pub accepted: Vec<Accepted>,
 }
 
 impl Report {
@@ -44,6 +49,8 @@ impl Report {
             root,
             generated_at,
             manifests: Vec::new(),
+            unverified: Vec::new(),
+            accepted: Vec::new(),
         }
     }
 
@@ -87,6 +94,9 @@ pub struct ManifestResults {
     /// `false` from [`ManifestResults::new`]; set it with
     /// [`ManifestResults::with_dependencies_unread`].
     pub dependencies_unread: bool,
+    /// For a lockfile, every package it installs, by name and version.
+    /// [`Self::results`] has only those worth a row.
+    pub installed: Vec<(String, Option<String>)>,
 }
 
 impl ManifestResults {
@@ -98,6 +108,7 @@ impl ManifestResults {
             ecosystem,
             results,
             dependencies_unread: false,
+            installed: Vec::new(),
         }
     }
 

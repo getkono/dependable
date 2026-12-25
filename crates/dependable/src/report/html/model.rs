@@ -170,6 +170,7 @@ pub(crate) struct View {
     pub version: String,
     /// Caller-supplied banner notes (skips and warnings the console would swallow).
     pub notes: Vec<String>,
+    pub verified: bool,
     pub summary: SummaryView,
     pub vulnerabilities: Vec<VulnRow>,
     pub manifests: Vec<ManifestView>,
@@ -370,6 +371,7 @@ impl View {
             generated_at,
             version: crate::report::VERSION.to_owned(),
             notes: options.notes.clone(),
+            verified: options.scanned && report.unverified.is_empty(),
             summary: summary_view(&summary),
             vulnerabilities: vulnerability_rows(report),
             manifests: manifest_views(report),
@@ -519,7 +521,7 @@ fn dep_row(result: &CheckResult) -> DepRow {
         status_token: result.status.token().to_owned(),
         note: match &result.status {
             DependencyStatus::Error(why) => Some(why.clone()),
-            _ => None,
+            _ => Some(crate::output::notices(result).join(", ")).filter(|n| !n.is_empty()),
         },
         latest_compatible: or_absent(result.latest_compatible.as_ref()),
         latest_available: or_absent(result.latest_available.as_ref()),
@@ -544,7 +546,12 @@ fn timeline_rows(report: &Report) -> Vec<TimelineRow> {
                     continue;
                 }
                 seen.push(id.as_str());
-                rows.push(timeline_row(result, id, result.advisory(id)));
+                rows.push(timeline_row(
+                    manifest.ecosystem,
+                    result,
+                    id,
+                    result.advisory(id),
+                ));
             }
         }
     }
@@ -559,7 +566,12 @@ fn timeline_rows(report: &Report) -> Vec<TimelineRow> {
     rows
 }
 
-fn timeline_row(result: &CheckResult, id: &str, advisory: Option<&Advisory>) -> TimelineRow {
+fn timeline_row(
+    ecosystem: Ecosystem,
+    result: &CheckResult,
+    id: &str,
+    advisory: Option<&Advisory>,
+) -> TimelineRow {
     TimelineRow {
         published: advisory
             .and_then(|a| a.published.clone())
@@ -573,7 +585,11 @@ fn timeline_row(result: &CheckResult, id: &str, advisory: Option<&Advisory>) -> 
         package: result.item.name.clone(),
         current: current_version(result),
         first_fix: advisory
-            .and_then(|a| a.fixed_versions.first().cloned())
+            .and_then(|a| {
+                let mut alone = result.clone();
+                alone.advisories = vec![a.clone()];
+                alone.fixed_version(ecosystem)
+            })
             .unwrap_or_else(|| ABSENT.to_owned()),
         latest_available: or_absent(result.latest_available.as_ref()),
         withdrawn: advisory.is_some_and(Advisory::is_withdrawn),

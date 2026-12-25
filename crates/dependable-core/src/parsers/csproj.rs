@@ -3,7 +3,7 @@
 //! A read-only DOM walk (`roxmltree`) over every `<PackageReference>` and
 //! `<PackageVersion>` element, taking the package name from `Include` (or
 //! `Update`) and the constraint from the `Version` attribute. The exact byte range
-//! of the version value is recorded (via `Attribute::range_value`) for `--fix`.
+//! of the version value is recorded (via `Attribute::range_value`) for `fix`.
 //! Entries without a `Version` attribute (central-package-managed references) and
 //! MSBuild property values (`$(SomeVersion)`) are skipped.
 

@@ -5,7 +5,7 @@ use crate::ecosystem::Ecosystem;
 /// A single dependency as declared in a manifest.
 ///
 /// Carries the byte position of the version *value* so the CLI can rewrite it in
-/// place during `--fix` without disturbing surrounding formatting or comments.
+/// place during `fix` without disturbing surrounding formatting or comments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Item {
@@ -140,7 +140,7 @@ impl Item {
     /// Strictly narrower than [`has_position`](Self::has_position), which is why the two
     /// are separate: a bare `requirements.txt` requirement (`numpy`) is checkable and sits
     /// on a line worth reporting, but records a *zero-width* span, and writing a version
-    /// into it would produce `numpy1.5.0`. `--fix` gates on this; the reporters, which
+    /// into it would produce `numpy1.5.0`. `fix` gates on this; the reporters, which
     /// only ever read the line, gate on `has_position`.
     ///
     /// The width is checked directly rather than inferred from the constraint. A parser
@@ -340,7 +340,7 @@ pub enum PackageSource {
     /// The test is the *declaration*, never the provenance of the version string:
     /// `Locked` means no manifest anywhere in the repository declares this dependency,
     /// so there is nothing to point at. A `Cargo.toml` entry whose exact version came
-    /// out of `Cargo.lock` is still `Registry` — it was declared, and `--fix` rewrites
+    /// out of `Cargo.lock` is still `Registry` — it was declared, and `fix` rewrites
     /// the declaration. A lockfile-first reader added later — a `Gemfile.lock`, a
     /// `poetry.lock` — inherits that boundary: pins the project's own manifest also
     /// declares stay with the source of that declaration and keep their span, and only
@@ -528,7 +528,7 @@ mod tests {
     /// enforces that: `PackageSource` is `#[non_exhaustive]` and every match on it
     /// carries a wildcard arm, so a `Locked` that fell through `is_checkable` would
     /// stop being checked, and one omitted from `has_position` would silently claim
-    /// line 1 of a file that never declared it and become rewritable by `--fix`.
+    /// line 1 of a file that never declared it and become rewritable by `fix`.
     #[test]
     fn a_locked_item_is_checkable_and_has_no_position() {
         let mut item = find(&items("[dependencies]\nserde = \"1.0.200\"\n"), "serde");
@@ -543,10 +543,7 @@ mod tests {
             !item.has_position(),
             "no manifest declared it, so no line may be pointed at"
         );
-        assert!(
-            !item.is_rewritable(),
-            "`--fix` has nothing here to write to"
-        );
+        assert!(!item.is_rewritable(), "`fix` has nothing here to write to");
 
         item.version_constraint.clear();
         assert!(

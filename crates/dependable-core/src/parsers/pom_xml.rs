@@ -3,7 +3,7 @@
 //! The declarative half of a Maven build. A read-only DOM walk (`roxmltree`) over
 //! the `<dependencies>` element directly under `<project>`, taking the coordinate
 //! from `<groupId>`/`<artifactId>` and the constraint from `<version>`. The exact
-//! byte range of the version *text* is recorded for `--fix` — the one difference
+//! byte range of the version *text* is recorded for `fix` — the one difference
 //! from [`csproj`](super::csproj), where a version is an attribute and the span
 //! comes from `Attribute::range_value`.
 //!
@@ -213,7 +213,7 @@ const BUILT_INS: [(&str, &str); 2] = [
 ///
 /// A built-in carries **no span**. Its value is written on the project's own
 /// `<version>` (or `<groupId>`) line, which is the project's identity and not any
-/// dependency's line to rewrite: `--fix` bumping a sibling module declared as
+/// dependency's line to rewrite: `fix` bumping a sibling module declared as
 /// `${project.version}` must not renumber the module doing the depending. A
 /// `<properties>` entry spelled like a built-in is overridden by it, as Maven's own
 /// `project.*` prefix reads the model rather than the property table.
@@ -431,7 +431,7 @@ fn coordinate(
 /// about that line and not about `<dependencies>`. A POM that states
 /// `<lib.version>32.1.3-jre</lib.version>` and reads it from both the top-level
 /// `guava` and a `<profiles>`-only `guava-gwt` has one line and two readers;
-/// counting only the top-level list makes `guava` the sole reader, so `--fix`
+/// counting only the top-level list makes `guava` the sole reader, so `fix`
 /// rewrites the `<properties>` line and silently moves `guava-gwt` with it — a
 /// different artifact, never fetched, never validated, never named in the fix
 /// record. `<dependencyManagement>` and a `<plugin>`'s `<version>` are the same
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// A property used once carries the `<properties>` line that governs it, so
-    /// `--fix` rewrites where the version is actually written.
+    /// `fix` rewrites where the version is actually written.
     #[test]
     fn a_property_used_once_carries_the_line_that_states_it() {
         let content = pom("  <properties>\n\
@@ -1080,7 +1080,7 @@ mod tests {
     /// POM states them — under `<project>`, or under the `<parent>` it inherits them
     /// from. Resolved, the sibling idiom names a real coordinate; the version is
     /// checked but never rewritten, because the line it is written on is the
-    /// project's own `<version>`, and `--fix` must not renumber the module.
+    /// project's own `<version>`, and `fix` must not renumber the module.
     #[test]
     fn the_projects_own_group_and_version_resolve_from_this_file() {
         let sibling_dep = "  <dependencies>\n\
@@ -1265,7 +1265,7 @@ mod tests {
     }
 
     /// Whitespace around a version is formatting, not part of it, and the span has
-    /// to exclude it or `--fix` would rewrite the indentation too.
+    /// to exclude it or `fix` would rewrite the indentation too.
     #[test]
     fn a_span_excludes_the_whitespace_around_the_text() {
         let content = pom("  <dependencies>\n\

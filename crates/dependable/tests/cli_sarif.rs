@@ -4,7 +4,7 @@
 //! `Local` item and so fails `Item::is_checkable()` — no registry request is ever
 //! made — and `--no-vuln` skips OSV. Nothing here touches the network.
 //!
-//! SARIF rendering lives in `dependable-report`, so the format only exists in a build
+//! SARIF rendering lives behind the `report` feature, so the format only exists in a build
 //! carrying the `report` feature; the file states that rather than failing a
 //! `--no-default-features` run for the absence of a renderer it never compiled.
 #![cfg(feature = "report")]
@@ -30,6 +30,8 @@ fn workdir(name: &str) -> (TempDir, PathBuf) {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let dir = tmp.path().to_path_buf();
+    // A repository of its own, or this one's workspace and lockfile would govern it.
+    fs::create_dir(dir.join(".git")).unwrap();
     (tmp, dir)
 }
 
@@ -77,7 +79,7 @@ fn check_format_sarif_emits_a_valid_log() {
     let driver = &runs[0]["tool"]["driver"];
     assert_eq!(driver["name"], "dependable");
     let rules = driver["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 3);
+    assert_eq!(rules.len(), 5);
     assert_eq!(rules[0]["id"], "DEP001");
     assert_eq!(rules[1]["id"], "DEP002");
     assert_eq!(rules[2]["id"], "DEP003");

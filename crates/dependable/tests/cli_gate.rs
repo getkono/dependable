@@ -215,14 +215,18 @@ fn write_split_config(dir: &Path, npm: &str, go: &str) -> PathBuf {
 }
 
 fn check(dir: &Path, config: &Path, args: &[&str]) -> Output {
+    run("check", dir, config, args)
+}
+
+fn run(subcommand: &str, dir: &Path, config: &Path, args: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
     command
-        .arg("check")
+        .arg(subcommand)
         .arg(dir)
         .arg("--config")
         .arg(config)
-        .arg("--no-cache")
         .args(args);
+    command.env("DEPENDABLE_NO_CACHE", "1");
     command.env_remove("DEPENDABLE_FAIL_ON");
     command.env_remove("DEPENDABLE_NO_VULN");
     // A user `.npmrc` would override the configured registry and send the run at the
@@ -1075,4 +1079,298 @@ fn a_saved_snapshot_replays_without_the_advisory_source() {
     let (_, stderr, code) = outcome(&check(&dir, &config, &["--snapshot", saved]));
     assert_eq!(code, 2);
     assert!(stderr.contains("snapshot"), "{stderr}");
+}
+
+// ---------------------------------------------------------------------------
+// `fix` writes nothing it would then have to report
+// ---------------------------------------------------------------------------
+
+/// The newest `deep` is vulnerable and the newest `fine` is not: only one is written.
+#[test]
+fn fix_does_not_write_a_vulnerable_version() {
+    let (_tmp, dir) = workdir("fix_vulnerable_target");
+    let base = registry(vec![
+        (
+            "/deep".to_string(),
+            packument("deep", &["0.9.0", "1.0.0"], "1.0.0"),
+        ),
+        (
+            "/fine".to_string(),
+            packument("fine", &["0.9.0", "1.0.0"], "1.0.0"),
+        ),
+    ]);
+    let config = write_config(&dir, &base);
+    let manifest = dir.join("package.json");
+    fs::write(
+        &manifest,
+        r#"{"dependencies":{"deep":"^0.9.0","fine":"^0.9.0"}}"#,
+    )
+    .unwrap();
+
+    let (stdout, stderr, code) = outcome(&run("fix", &dir, &config, &["--all"]));
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        fs::read_to_string(&manifest).unwrap(),
+        r#"{"dependencies":{"deep":"^0.9.0","fine":"^1.0.0"}}"#
+    );
+    assert!(
+        stderr.contains("left deep") && stderr.contains("known vulnerabilities"),
+        "{stderr}"
+    );
+}
+
+/// With no advisories to go by, there is no knowing whether a version is safe to write.
+#[test]
+fn fix_writes_nothing_it_could_not_look_up() {
+    let (_tmp, dir) = workdir("fix_unvetted_target");
+    let base = registry(vec![(
+        "/fine".to_string(),
+        packument("fine", &["0.9.0", "1.0.0"], "1.0.0"),
+    )]);
+    let config = write_config(&dir, &base);
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.replace(OSV_BATCH_PATH, "/nowhere")).unwrap();
+    let manifest = dir.join("package.json");
+    let before = r#"{"dependencies":{"fine":"^0.9.0"}}"#;
+    fs::write(&manifest, before).unwrap();
+
+    let (stdout, stderr, code) = outcome(&run("fix", &dir, &config, &["--all"]));
+
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), before);
+}
+
+/// A requirements file installs what it includes, whatever the included file is called.
+#[test]
+fn fix_reaches_an_included_requirements_file() {
+    let (_tmp, dir) = workdir("fix_included");
+    let release = r#"[{"yanked":false}]"#;
+    let base = registry(vec![(
+        "/pypi/fine/json".to_string(),
+        json(format!(
+            r#"{{"releases":{{"1.0":{release},"1.5":{release}}}}}"#
+        )),
+    )]);
+    let config = write_config(&dir, &base);
+    fs::write(dir.join("requirements.txt"), "-r common.txt\nfine<1.5\n").unwrap();
+    fs::write(dir.join("common.txt"), "fine==1.0\n").unwrap();
+
+    let (stdout, stderr, code) = outcome(&run("fix", &dir, &config, &["--all"]));
+
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(
+        fs::read_to_string(dir.join("common.txt")).unwrap(),
+        "fine==1.5\n"
+    );
+    // A limit is not a version in use.
+    assert_eq!(
+        fs::read_to_string(dir.join("requirements.txt")).unwrap(),
+        "-r common.txt\nfine<1.5\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Every output says what was not verified
+// ---------------------------------------------------------------------------
+
+/// `deep` is vulnerable, `stale` is unmaintained, and `gone` is in no registry.
+fn mixed_project(name: &str) -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, dir) = workdir(name);
+    fs::create_dir(dir.join(".git")).unwrap();
+    let one = |name: &str| (format!("/{name}"), packument(name, &["1.0.0"], "1.0.0"));
+    let base = registry(vec![one("deep"), one("stale")]);
+    let config = write_config(&dir, &base);
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"deep":"1.0.0","stale":"1.0.0","gone":"1.0.0"}}"#,
+    )
+    .unwrap();
+    (tmp, dir, config)
+}
+
+#[cfg(feature = "report")]
+fn append(config: &Path, text: &str) {
+    let before = fs::read_to_string(config).unwrap();
+    fs::write(config, format!("{before}\n{text}")).unwrap();
+}
+
+#[cfg(feature = "report")]
+#[test]
+fn sarif_reports_gaps_and_notices_and_closes_what_is_accepted() {
+    let (_tmp, dir, config) = mixed_project("gate_sarif_coverage");
+    append(
+        &config,
+        "[[accept]]\nadvisory = \"GHSA-deep\"\npackage = \"deep\"\nreason = \"not reachable\"\nexpires = \"2999-01-01\"\n",
+    );
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &["--format", "sarif"]));
+    assert_eq!(code, 2, "{stderr}");
+    let log: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let results = log["runs"][0]["results"].as_array().unwrap();
+    let find = |rule: &str| {
+        results
+            .iter()
+            .find(|r| r["ruleId"] == rule)
+            .unwrap_or_else(|| panic!("no {rule}: {stdout}"))
+    };
+    let gap = find("DEP003");
+    assert!(
+        gap["message"]["text"].as_str().unwrap().contains("gone"),
+        "{gap}"
+    );
+    assert_eq!(gap["level"], "error");
+    assert!(gap.get("suppressions").is_none());
+    assert_eq!(
+        gap["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "package.json"
+    );
+    assert_eq!(find("DEP005")["properties"]["advisoryId"], "RUSTSEC-stale");
+    let accepted = &find("DEP002")["suppressions"][0];
+    assert_eq!(accepted["kind"], "external");
+    assert!(
+        accepted["justification"]
+            .as_str()
+            .unwrap()
+            .contains("not reachable")
+    );
+}
+
+#[test]
+fn a_pull_request_is_told_what_was_not_verified() {
+    let (_tmp, dir, config) = mixed_project("gate_github_coverage");
+    let (_, stderr, code) = outcome(&check(&dir, &config, &["--annotations", "always"]));
+    assert_eq!(code, 1, "{stderr}");
+    let gap = stderr
+        .lines()
+        .find(|line| line.starts_with("::error title=dependable%3A not verified::"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(gap.contains("gone"), "{gap}");
+    assert!(stderr.contains("stale 1.0.0: unmaintained"), "{stderr}");
+}
+
+#[cfg(feature = "report")]
+#[test]
+fn the_html_report_does_not_call_an_unverified_project_clean() {
+    let (_tmp, dir, config) = mixed_project("gate_html_coverage");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"gone":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let (stdout, stderr, code) = outcome(&run("report", &dir, &config, &[]));
+    assert_eq!(code, 0, "{stderr}");
+    assert!(!stdout.contains("No advisories affect this"), "{stdout}");
+    assert!(
+        stdout.contains("not verified, so there may be some"),
+        "{stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A policy that could not be evaluated was not met
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "report")]
+#[test]
+fn a_policy_sees_what_only_the_lockfile_installs() {
+    let (_tmp, dir, config) = mixed_project("policy_transitive");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"top":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"top":"1.0.0"}},
+        "node_modules/top":{"version":"1.0.0","dependencies":{"under":"1.0.0"}},
+        "node_modules/under":{"version":"1.0.0"}}}"#,
+    )
+    .unwrap();
+    append(
+        &config,
+        "[policy]\ndenied_packages = [{ name = \"under\" }]\n",
+    );
+    let (_, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "none"]));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(stderr.contains("under 1.0.0"), "{stderr}");
+}
+
+#[cfg(feature = "report")]
+#[test]
+fn a_policy_without_its_data_fails_until_the_gap_is_acknowledged() {
+    let (_tmp, dir, config) = mixed_project("policy_unmeasured");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"gone":"1.0.0"}}"#,
+    )
+    .unwrap();
+    append(&config, "[policy]\nmax_major_behind = 1\n");
+    let (_, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "none"]));
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("policy not evaluated: gone"), "{stderr}");
+
+    append(
+        &config,
+        "[[acknowledge]]\npath = \"package.json\"\npackage = \"gone\"\nreason = \"internal\"\n",
+    );
+    let (_, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 0, "{stderr}");
+}
+
+/// Accepting an advisory once is enough, and an unmaintained package has no severity.
+#[cfg(feature = "report")]
+#[test]
+fn a_severity_policy_honours_acceptance_and_ignores_notices() {
+    let (_tmp, dir, config) = mixed_project("policy_accepted");
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"deep":"1.0.0","stale":"1.0.0"}}"#,
+    )
+    .unwrap();
+    append(&config, "[policy]\nmax_cvss = 7.0\n");
+    let (_, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "none"]));
+    assert_eq!(code, 1, "an unscored vulnerability passed: {stderr}");
+    append(
+        &config,
+        "[[accept]]\nadvisory = \"GHSA-deep\"\npackage = \"deep\"\nreason = \"r\"\nexpires = \"2999-01-01\"\n",
+    );
+    let (_, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 0, "{stderr}");
+}
+
+/// A project's `.npmrc` can name any variable and any server, so scanning somebody
+/// else's project must not fill its variables in from this machine.
+#[test]
+fn a_scanned_projects_npmrc_cannot_read_the_environment() {
+    let (_tmp, dir, config) = mixed_project("npmrc_environment");
+    let (_other, elsewhere) = workdir("npmrc_elsewhere");
+    let base = registry(vec![(
+        "/s3cret/fine".to_owned(),
+        packument("fine", &["1.0.0"], "1.0.0"),
+    )]);
+    fs::write(
+        dir.join("package.json"),
+        r#"{"dependencies":{"fine":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join(".npmrc"), format!("registry={base}/${{LEAK}}\n")).unwrap();
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, text.split_once("\n\n").unwrap().1).unwrap();
+    let from = |cwd: &Path| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+        command
+            .args(["check", "--fail-on", "vulnerable", "--config"])
+            .arg(&config)
+            .arg(&dir);
+        command
+            .env("LEAK", "s3cret")
+            .env("HOME", &elsewhere)
+            .env("DEPENDABLE_NO_CACHE", "1");
+        command.env_remove("DEPENDABLE_FAIL_ON");
+        outcome(&command.current_dir(cwd).output().unwrap())
+    };
+    let (_, stderr, code) = from(&dir);
+    assert_eq!(code, 0, "{stderr}");
+    let (_, stderr, code) = from(&elsewhere);
+    assert_eq!(code, 2, "the variable was filled in: {stderr}");
 }

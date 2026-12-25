@@ -7,10 +7,12 @@
 //! round; parsing OSV responses and computing CVSS scores stays in the fetch
 //! layer, so this module remains IO-free and async-free.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
+use crate::ecosystem::Ecosystem;
 use crate::item::Item;
-use crate::semver::Evaluation;
+use crate::semver::{Evaluation, compare_versions};
 
 /// The result of checking one dependency against the registry + OSV.
 ///
@@ -34,8 +36,10 @@ pub struct CheckResult {
     pub latest_in_major: Option<String>,
     /// Vulnerability IDs affecting the current/locked version.
     pub current_vulnerabilities: Vec<String>,
-    /// All vulnerabilities by version, for "upgrading fixes N issues" reporting.
-    pub all_vulnerabilities: HashMap<String, Vec<String>>,
+    /// The advisories that make each version this result could be upgraded to vulnerable:
+    /// [`Self::latest_compatible`] and [`Self::latest_available`]. `None` when nobody
+    /// asked; a version left out of the map is one no complete answer came back for.
+    pub upgrade_vulnerabilities: Option<HashMap<String, Vec<String>>>,
     /// Every advisory that applies to the version in use: the ones named in
     /// [`Self::current_vulnerabilities`], and notices such as "unmaintained" that do
     /// not make it vulnerable.
@@ -73,7 +77,7 @@ impl CheckResult {
             patch_available: false,
             latest_in_major: None,
             current_vulnerabilities: Vec::new(),
-            all_vulnerabilities: HashMap::new(),
+            upgrade_vulnerabilities: None,
             advisories: Vec::new(),
             withdrawn: None,
             license: None,
@@ -113,7 +117,7 @@ impl CheckResult {
             patch_available: eval.patch_available,
             latest_in_major: eval.latest_in_major,
             current_vulnerabilities: Vec::new(),
-            all_vulnerabilities: HashMap::new(),
+            upgrade_vulnerabilities: None,
             advisories: Vec::new(),
             withdrawn: None,
             license: None,
@@ -138,6 +142,35 @@ impl CheckResult {
     #[must_use]
     pub fn max_severity(&self) -> Option<Severity> {
         Advisory::max_severity(&self.advisories)
+    }
+
+    /// The lowest version that fixes every vulnerability found in the version in use,
+    /// going by the advisories. `None` when one of them names no later fixed version.
+    #[must_use]
+    pub fn fixed_version(&self, ecosystem: Ecosystem) -> Option<String> {
+        let current = self
+            .item
+            .locked_version
+            .as_deref()
+            .or(self.latest_compatible.as_deref())
+            .unwrap_or(&self.item.version_constraint);
+        let later = |a: &str, b: &str| compare_versions(ecosystem, a, b) == Some(Ordering::Greater);
+        let mut needed: Option<&String> = None;
+        let vulnerabilities = self
+            .advisories
+            .iter()
+            .filter(|advisory| advisory.category.is_vulnerable());
+        for advisory in vulnerabilities {
+            let first = advisory
+                .fixed_versions
+                .iter()
+                .filter(|fixed| later(fixed, current))
+                .reduce(|best, fixed| if later(best, fixed) { fixed } else { best })?;
+            if needed.is_none_or(|needed| later(first, needed)) {
+                needed = Some(first);
+            }
+        }
+        needed.cloned()
     }
 
     /// The enriched advisory with this ID, if it was fetched.
@@ -819,6 +852,32 @@ impl Advisory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Advisories list a fix per release line, and the lowest is often behind the version
+    /// in use.
+    #[test]
+    fn the_fix_named_is_later_than_the_version_in_use() {
+        let mut result = CheckResult::new(
+            Item::locked("a", Some("2.1.0".to_owned())),
+            DependencyStatus::Vulnerable,
+        );
+        let fixes = |versions: &[&str]| {
+            Advisory::new("X")
+                .with_fixed_versions(versions.iter().map(|v| (*v).to_owned()).collect())
+        };
+        result.advisories = vec![fixes(&["1.0.9", "3.0.1", "2.1.4"])];
+        assert_eq!(
+            result.fixed_version(Ecosystem::Npm).as_deref(),
+            Some("2.1.4")
+        );
+        result.advisories.push(fixes(&["2.10.0"]));
+        assert_eq!(
+            result.fixed_version(Ecosystem::Npm).as_deref(),
+            Some("2.10.0")
+        );
+        result.advisories.push(fixes(&[]));
+        assert_eq!(result.fixed_version(Ecosystem::Npm), None);
+    }
     use crate::item::{DependencyKind, PackageSource};
 
     fn item(name: &str) -> Item {

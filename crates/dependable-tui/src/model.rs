@@ -78,6 +78,9 @@ pub struct PackageFacts {
     pub status: Option<DependencyStatus>,
     /// OSV advisory IDs affecting the resolved version.
     pub vulnerabilities: Vec<String>,
+    /// Whether every advisory for the resolved version was looked up. Without it an
+    /// empty [`Self::vulnerabilities`] says nothing.
+    pub verified: bool,
     /// Non-fatal notes — a skipped vulnerability scan, a registry warning.
     pub warnings: Vec<String>,
 }

@@ -47,7 +47,7 @@
 //! the name of a package (`org.jetbrains.kotlin:kotlin-stdlib`).
 //!
 //! Because the `[versions]` literal is in this same file, a library that is the
-//! **only** user of its alias also carries that literal's span, so `--fix` rewrites
+//! **only** user of its alias also carries that literal's span, so `fix` rewrites
 //! the `[versions]` line — the line that governs it. An alias used more than once —
 //! by another library, or by a plugin — carries no span on any of them: one line
 //! cannot be rewritten to two different versions, and the same reasoning is why a
@@ -155,7 +155,7 @@ fn read_versions(root: &dyn TableLike) -> HashMap<String, Located> {
 /// about that line and not about `[libraries]`. The most ordinary Gradle catalog
 /// there is shares one `kotlin` alias between the `kotlin-stdlib` library and the
 /// `kotlin-jvm` plugin; counting only libraries makes the library the sole user, so
-/// `--fix` rewrites the `[versions]` line and silently moves the **Kotlin Gradle
+/// `fix` rewrites the `[versions]` line and silently moves the **Kotlin Gradle
 /// plugin** with it — a different artifact, resolved against a different repository,
 /// never checked here, and not named in the fix record.
 ///
@@ -387,7 +387,7 @@ testing = ["junit-jupiter"]
             .unwrap_or_else(|| panic!("no item {name}"))
     }
 
-    /// The span has to point at the version text and nothing else, or `--fix`
+    /// The span has to point at the version text and nothing else, or `fix`
     /// splices a version into the middle of a coordinate.
     fn slice<'a>(content: &'a str, item: &Item) -> &'a str {
         let line = content.lines().nth(item.version_line).expect("line");
@@ -481,7 +481,7 @@ testing = ["junit-jupiter"]
 
     /// The most ordinary Gradle catalog there is: one alias, one library, one
     /// plugin. Counting only `[libraries]` made the library the alias's sole user,
-    /// so `--fix` rewrote the `[versions]` line — and silently moved the **Kotlin
+    /// so `fix` rewrote the `[versions]` line — and silently moved the **Kotlin
     /// Gradle plugin** with it. A different artifact, resolved against the Plugin
     /// Portal, never checked here, and not named in the fix record.
     #[test]

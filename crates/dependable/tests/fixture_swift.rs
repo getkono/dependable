@@ -895,6 +895,10 @@ fn sarif_reports_an_unread_dependency_list_as_a_finding() {
         0,
         "a resolved project with no pins genuinely has no findings"
     );
+    let unread: Vec<_> = unread
+        .iter()
+        .filter(|r| !r["properties"]["dependencyListUnread"].is_null())
+        .collect();
     assert_eq!(
         unread.len(),
         1,

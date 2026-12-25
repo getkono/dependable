@@ -148,6 +148,8 @@ pub struct HtmlOptions {
     /// unreadable lockfile, vulnerability scanning being off — belong in the
     /// document.
     pub notes: Vec<String>,
+    /// Whether vulnerabilities were looked for at all. On by default.
+    pub scanned: bool,
 }
 
 impl Default for HtmlOptions {
@@ -160,6 +162,7 @@ impl Default for HtmlOptions {
             overrides: BTreeMap::new(),
             timestamp: true,
             notes: Vec::new(),
+            scanned: true,
         }
     }
 }

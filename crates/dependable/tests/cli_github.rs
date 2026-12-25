@@ -38,6 +38,8 @@ fn scratch(name: &str) -> (TempDir, PathBuf) {
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
         .unwrap();
     let dir = tmp.path().to_path_buf();
+    // A repository of its own, or this one's workspace and lockfile would govern it.
+    fs::create_dir(dir.join(".git")).unwrap();
     (tmp, dir)
 }
 
@@ -168,7 +170,10 @@ fn the_step_summary_is_written_and_appended_to() {
     let once = fs::read_to_string(&summary).expect("a summary file");
     assert!(once.contains("## dependable"), "{once}");
     assert!(once.contains("2 dependencies checked"), "{once}");
-    assert!(once.contains("### Errors (2)"), "{once}");
+    assert!(
+        once.contains("### Not checked, or worth a look (2)"),
+        "{once}"
+    );
 
     // Appending, not clobbering: two runs in one step concatenate.
     check(&dir, &["--annotations", "always"], &env);

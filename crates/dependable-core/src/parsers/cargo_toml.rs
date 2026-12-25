@@ -1,7 +1,7 @@
 //! Parser for `Cargo.toml`.
 //!
 //! Uses `toml_edit`'s span-preserving immutable document so we can record the
-//! exact byte range of every version value for in-place `--fix` editing.
+//! exact byte range of every version value for in-place `fix` editing.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -545,7 +545,7 @@ mod tests {
     }
 
     /// The recorded span has to point at the cfg-gated line, not at a top-level one, or
-    /// `--fix` would rewrite the wrong dependency.
+    /// `fix` would rewrite the wrong dependency.
     #[test]
     fn a_target_gated_version_records_its_own_position() {
         let content =

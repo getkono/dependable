@@ -179,11 +179,15 @@ async fn lookup(
 
     match checker.scan_package(ecosystem, name, version).await {
         Ok(Some(answer)) => {
-            facts.vulnerabilities = answer
-                .advisories
-                .into_iter()
-                .map(|advisory| advisory.id)
-                .collect();
+            facts.verified = answer.problem.is_none();
+            for advisory in answer.advisories {
+                if advisory.category.is_vulnerable() {
+                    facts.vulnerabilities.push(advisory.id);
+                } else {
+                    let kind = advisory.category.token();
+                    facts.warnings.push(format!("{kind}: {}", advisory.id));
+                }
+            }
             facts.warnings.extend(
                 answer
                     .problem

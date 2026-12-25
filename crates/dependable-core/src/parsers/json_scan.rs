@@ -2,7 +2,7 @@
 //! path and the byte span of its content (excluding the surrounding quotes).
 //!
 //! The JS-family parsers (`package.json`, `deno.json[c]`) need both the structure
-//! *and* exact value positions (for in-place `--fix`), and `deno.jsonc` allows
+//! *and* exact value positions (for in-place `fix`), and `deno.jsonc` allows
 //! comments — neither of which `serde_json` provides. This single pass covers all
 //! of it: object keys build the path, array elements use their index, and `//`
 //! and `/* */` comments are skipped.

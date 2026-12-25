@@ -35,6 +35,6 @@ publisher never dated are listed last.
 </tbody>
 </table>
 {%- else %}
-<p class="empty">No advisories affect this dependency tree.</p>
+<p class="empty">{% if verified %}No advisories affect this dependency tree.{% else %}No advisories were found, but part of this project was not verified.{% endif %}</p>
 {%- endif %}
 </section>
