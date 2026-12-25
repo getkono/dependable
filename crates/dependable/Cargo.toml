@@ -29,6 +29,7 @@ toml_edit = { workspace = true, features = ["serde"] }
 clap.workspace = true
 globset.workspace = true
 tokio.workspace = true
+futures.workspace = true
 owo-colors.workspace = true
 indicatif.workspace = true
 figment.workspace = true

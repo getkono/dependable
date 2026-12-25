@@ -268,6 +268,37 @@ async fn a_package_from_a_private_index_is_never_named_to_anyone() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+/// Nothing locks a build requirement: each build takes the newest that fits.
+#[tokio::test]
+async fn a_python_build_requirement_is_checked_at_what_a_build_would_install() {
+    let body = json!({"releases": {"1.0": release(">=3.8"), "1.9": release(">=3.8"), "2.0": release(">=3.8")}});
+    let server = server(&[("/tool/json", body.to_string())]).await;
+    let manifest = "[build-system]\nrequires = [\"tool<2\"]\n";
+    let check = check(&server, &[("pyproject.toml", manifest)]).await;
+    let tool = find(&check, "tool");
+    assert_eq!(tool.item.locked_version.as_deref(), Some("1.9"));
+    assert_eq!(gaps(&check), []);
+}
+
+/// Several manifests checked at once still ask for a shared package once.
+#[tokio::test]
+async fn manifests_checked_together_share_their_requests() {
+    let packument = json!({"name": "a", "versions": {"1.0.0": {}}}).to_string();
+    let server = server(&[("/a", packument)]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = dir.path().join("package.json");
+    std::fs::write(&manifest, r#"{"dependencies":{"a":"1.0.0"}}"#).unwrap();
+    let checker = checker(&server, "");
+    let checks = futures::future::join_all((0..8).map(|_| checker.check_path(&manifest))).await;
+    assert!(
+        checks
+            .iter()
+            .all(|c| c.as_ref().unwrap().coverage.is_complete())
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.iter().filter(|r| r.url.path() == "/a").count(), 1);
+}
+
 /// A fetcher that never had to say so has nothing withheld.
 #[test]
 fn public_names_are_not_withheld() {

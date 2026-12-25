@@ -35,6 +35,8 @@ use crate::cache::{
 };
 use crate::discover::label;
 use crate::error::FetchError;
+use moka::future::Cache;
+
 use crate::go_work::GoWork;
 use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
 use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
@@ -397,6 +399,10 @@ pub struct Checker {
     read_lockfiles: bool,
     unstable: UnstableFilter,
     versions_cache: VersionsCache,
+    /// A lock per package being fetched, so that it is fetched once.
+    flights: Cache<(String, String), Arc<tokio::sync::Mutex<()>>>,
+    /// The requests that may run at once.
+    slots: Arc<tokio::sync::Semaphore>,
     metadata_cache: MetadataCache,
     workspace_cache: WorkspaceCache,
     lock_cache: LockCache,
@@ -1494,7 +1500,7 @@ impl Checker {
                         standing.missing.insert(i);
                     }
                 }
-                let results = parsed
+                let mut results: Vec<CheckResult> = parsed
                     .items
                     .iter()
                     .map(|item| {
@@ -1512,6 +1518,9 @@ impl Checker {
                         )
                     })
                     .collect();
+                if ecosystem == Ecosystem::Python {
+                    take_newest_to_build_with(&mut results);
+                }
                 (results, unreachable_registries)
             } else {
                 // Nothing to ask, so nothing is claimed. The OSV scan below still runs:
@@ -1666,14 +1675,10 @@ impl Checker {
     /// shared package exactly once — which is what makes a monorepo cost one
     /// request per distinct package rather than one per declaration.
     ///
-    /// # Precondition
-    /// **Manifests must be checked one at a time through a given `Checker`.**
-    /// The lookup here is a plain `get` followed later by an `insert`, not
-    /// moka's `try_get_with`, so there is no in-flight coalescing: two manifests
-    /// checked concurrently would both miss the cache and both issue the
-    /// request. The concurrency inside a single manifest is safe — its tasks are
-    /// already deduplicated by `(cache_key, name)` before they get here. Anyone
-    /// parallelising the *manifest* loop must add coalescing here first.
+    /// Manifests may be checked at the same time: the second to want a package waits for
+    /// the first to have fetched it, and no more than
+    /// [`concurrency`](CheckerBuilder::concurrency) requests run at once between them.
+    ///
     /// Fetch every task's version list, returning the results and the registries that
     /// declined to answer.
     ///
@@ -1739,10 +1744,29 @@ impl Checker {
                 let progress = self.progress.clone();
                 let counter = counter.clone();
                 async move {
-                    let result =
-                        crate::retry::with_retry(|| task.fetcher.fetch_versions(&task.name))
-                            .await
-                            .map(Arc::new);
+                    let key = (task.cache_key.clone(), task.name.clone());
+                    let flight = self
+                        .flights
+                        .get_with(key.clone(), async { Arc::default() })
+                        .await;
+                    let _landed = flight.lock().await;
+                    let result = if let Some(versions) = self.versions_cache.get(&key).await {
+                        Ok(versions)
+                    } else {
+                        // Never closed, so this always waits its turn.
+                        let _slot = self.slots.acquire().await;
+                        let fetched =
+                            crate::retry::with_retry(|| task.fetcher.fetch_versions(&task.name))
+                                .await
+                                .map(Arc::new);
+                        if let Ok(versions) = &fetched {
+                            self.versions_cache.insert(key, versions.clone()).await;
+                            if let Some(disk) = &self.disk_cache {
+                                disk.put(&task.cache_key, &task.name, versions).await;
+                            }
+                        }
+                        fetched
+                    };
                     let done = counter.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(p) = &progress {
                         p(ProgressEvent::Advanced {
@@ -1759,14 +1783,6 @@ impl Checker {
 
         let mut unreachable: HashMap<String, UnreachableRegistry> = HashMap::new();
         for (name, cache_key, result) in fetched {
-            if let Ok(versions) = &result {
-                self.versions_cache
-                    .insert((cache_key.clone(), name.clone()), versions.clone())
-                    .await;
-                if let Some(disk) = &self.disk_cache {
-                    disk.put(&cache_key, &name, versions).await;
-                }
-            }
             if let Err(e) = &result
                 && !e.is_permanent_absence()
             {
@@ -1802,6 +1818,19 @@ impl Checker {
     fn emit(&self, event: ProgressEvent) {
         if let Some(p) = &self.progress {
             p(event);
+        }
+    }
+}
+
+/// Give each Python build requirement the version a build would install now.
+///
+/// No lockfile records them: an installer takes the newest version that fits, each time
+/// it builds.
+fn take_newest_to_build_with(results: &mut [CheckResult]) {
+    for result in results {
+        let item = &mut result.item;
+        if item.kind == DependencyKind::Build && exact_version(item, Ecosystem::Python).is_none() {
+            item.locked_version.clone_from(&result.latest_compatible);
         }
     }
 }
@@ -2776,6 +2805,8 @@ impl CheckerBuilder {
             read_lockfiles: self.read_lockfiles,
             unstable: self.unstable,
             versions_cache: versions_cache(),
+            flights: Cache::new(100_000),
+            slots: Arc::new(tokio::sync::Semaphore::new(self.concurrency.max(1))),
             metadata_cache: metadata_cache(),
             workspace_cache: workspace_cache(),
             lock_cache: LockCache::default(),

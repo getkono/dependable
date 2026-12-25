@@ -17,12 +17,13 @@ use dependable_fetch::core::{
 };
 use dependable_fetch::{
     CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
-    Item, JsrFetcher, LockfileKind, ManifestKind, MavenCentralFetcher, NpmFetcher, NuGetFetcher,
-    PackageSource, PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher, PyPiFetcher,
-    ScopedRegistry, Snapshot, TreeOptions, UnstableFilter, WorkspaceGraphOptions, build_client,
-    build_workspace_graph, workspace_root_of, workspace_source,
+    Item, JsrFetcher, LockfileKind, ManifestCheck, ManifestKind, MavenCentralFetcher, NpmFetcher,
+    NuGetFetcher, PackageSource, PackagistFetcher, ParseError, ProgressEvent, PubDevFetcher,
+    PyPiFetcher, ScopedRegistry, Snapshot, TreeOptions, UnstableFilter, WorkspaceGraphOptions,
+    build_client, build_workspace_graph, workspace_root_of, workspace_source,
 };
 use dependable_tui::TuiOptions;
+use futures::{StreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -346,69 +347,79 @@ impl Engine {
     async fn check_manifest(
         &self,
         path: &Path,
-        included_as: Option<ManifestKind>,
         base: &Base,
     ) -> (Option<ManifestReport>, Coverage, Vec<PathBuf>) {
-        let outcome = match included_as {
-            Some(kind) => self.checker.check_path_as(path, kind).await,
-            None => self.checker.check_path(path).await,
-        };
-        // A manifest whose ecosystem is switched off is skipped, and a warning about its
-        // lockfile is advice about a project nobody asked to check.
-        let dependencies_unread = match outcome {
-            Err(CheckError::UnsupportedEcosystem(_)) => false,
-            _ => report_lockfile_notices(path),
-        };
-        let (kind, detail) = match outcome {
-            Ok(check) => {
-                for warning in &check.warnings {
-                    eprintln!("warning: {} — {}", path.display(), printable(warning));
-                }
-                let report = ManifestReport {
-                    path: path.to_path_buf(),
-                    ecosystem: check.ecosystem,
-                    results: check.results,
-                    workspace_root: check.workspace_root,
-                    dependencies_unread,
-                    lockfile: check.lockfile,
-                    locked_packages: check.locked_packages,
-                };
-                let coverage = check.coverage.map_paths(|path| base.label(path));
-                return (Some(report), coverage, check.includes);
-            }
-            Err(CheckError::UnsupportedEcosystem(eco)) => {
-                eprintln!(
-                    "skipping {}: {} is not enabled or not yet supported",
-                    path.display(),
-                    eco.display_name()
-                );
-                return (None, Coverage::new(), Vec::new());
-            }
-            Err(CheckError::Parse(ParseError::Unsupported(kind))) => (
-                GapKind::UnsupportedFormat,
-                format!("no parser for {kind:?}"),
-            ),
-            Err(CheckError::UnknownManifest(_)) => (
-                GapKind::UnsupportedFormat,
-                "this is not a manifest this tool recognizes".to_owned(),
-            ),
-            // A file another one names is a fact about the project. A path given on the
-            // command line is not, and cannot be acknowledged.
-            Err(CheckError::Io(e))
-                if e.kind() == std::io::ErrorKind::NotFound && included_as.is_none() =>
-            {
-                (GapKind::PathMissing, "this file does not exist".to_owned())
-            }
-            Err(CheckError::Io(e)) => (GapKind::Unreadable, format!("could not be read: {e}")),
-            Err(CheckError::Parse(e)) => (GapKind::Malformed, format!("could not be parsed: {e}")),
-            Err(e) => (GapKind::RegistryUnavailable, e.to_string()),
-        };
-        let mut coverage = Coverage::new();
-        let label = base.label(&path.to_string_lossy());
-        coverage.record(Gap::new(kind, label, detail));
-        (None, coverage, Vec::new())
+        let outcome = self.checker.check_path(path).await;
+        describe(path, None, outcome, base)
     }
 }
+
+/// Turn what checking one manifest gave into its report, its ledger and the files it
+/// includes, printing its warnings.
+fn describe(
+    path: &Path,
+    included_as: Option<ManifestKind>,
+    outcome: Result<ManifestCheck, CheckError>,
+    base: &Base,
+) -> (Option<ManifestReport>, Coverage, Vec<PathBuf>) {
+    // A manifest whose ecosystem is switched off is skipped, and a warning about its
+    // lockfile is advice about a project nobody asked to check.
+    let dependencies_unread = match outcome {
+        Err(CheckError::UnsupportedEcosystem(_)) => false,
+        _ => report_lockfile_notices(path),
+    };
+    let (kind, detail) = match outcome {
+        Ok(check) => {
+            for warning in &check.warnings {
+                eprintln!("warning: {} — {}", path.display(), printable(warning));
+            }
+            let report = ManifestReport {
+                path: path.to_path_buf(),
+                ecosystem: check.ecosystem,
+                results: check.results,
+                workspace_root: check.workspace_root,
+                dependencies_unread,
+                lockfile: check.lockfile,
+                locked_packages: check.locked_packages,
+            };
+            let coverage = check.coverage.map_paths(|path| base.label(path));
+            return (Some(report), coverage, check.includes);
+        }
+        Err(CheckError::UnsupportedEcosystem(eco)) => {
+            eprintln!(
+                "skipping {}: {} is not enabled or not yet supported",
+                path.display(),
+                eco.display_name()
+            );
+            return (None, Coverage::new(), Vec::new());
+        }
+        Err(CheckError::Parse(ParseError::Unsupported(kind))) => (
+            GapKind::UnsupportedFormat,
+            format!("no parser for {kind:?}"),
+        ),
+        Err(CheckError::UnknownManifest(_)) => (
+            GapKind::UnsupportedFormat,
+            "this is not a manifest this tool recognizes".to_owned(),
+        ),
+        // A file another one names is a fact about the project. A path given on the
+        // command line is not, and cannot be acknowledged.
+        Err(CheckError::Io(e))
+            if e.kind() == std::io::ErrorKind::NotFound && included_as.is_none() =>
+        {
+            (GapKind::PathMissing, "this file does not exist".to_owned())
+        }
+        Err(CheckError::Io(e)) => (GapKind::Unreadable, format!("could not be read: {e}")),
+        Err(CheckError::Parse(e)) => (GapKind::Malformed, format!("could not be parsed: {e}")),
+        Err(e) => (GapKind::RegistryUnavailable, e.to_string()),
+    };
+    let mut coverage = Coverage::new();
+    let label = base.label(&path.to_string_lossy());
+    coverage.record(Gap::new(kind, label, detail));
+    (None, coverage, Vec::new())
+}
+
+/// How many files are checked at once. Their requests share one limit.
+const FILES_AT_ONCE: usize = 8;
 
 impl Engine {
     /// Check every manifest, then everything each lockfile installs.
@@ -430,43 +441,60 @@ impl Engine {
         }
         let mut manifests: Vec<_> = found.manifests.iter().map(|m| (m.clone(), None)).collect();
         let mut listed: HashSet<PathBuf> = found.manifests.iter().map(|m| real(m)).collect();
-        let mut next = 0;
-        while let Some((manifest, included_as)) = manifests.get(next).cloned() {
-            next += 1;
-            let (report, coverage, includes) =
-                self.check_manifest(&manifest, included_as, base).await;
-            // A requirements file installs the ones it includes, whatever they are called
-            // and wherever they are.
-            for include in includes {
-                if listed.insert(real(&include)) {
-                    manifests.push((include, Some(ManifestKind::RequirementsTxt)));
+        while !manifests.is_empty() {
+            let mut included = Vec::new();
+            // In order, however they finish.
+            let mut checks = stream::iter(manifests)
+                .map(|(manifest, included_as)| async move {
+                    let outcome = match included_as {
+                        Some(kind) => self.checker.check_path_as(&manifest, kind).await,
+                        None => self.checker.check_path(&manifest).await,
+                    };
+                    (manifest, included_as, outcome)
+                })
+                .buffered(FILES_AT_ONCE);
+            while let Some((manifest, included_as, outcome)) = checks.next().await {
+                let (report, coverage, includes) = describe(&manifest, included_as, outcome, base);
+                // A requirements file installs the ones it includes, whatever they are called
+                // and wherever they are.
+                for include in includes {
+                    if listed.insert(real(&include)) {
+                        included.push((include, Some(ManifestKind::RequirementsTxt)));
+                    }
                 }
-            }
-            let Some(report) = report else {
-                if coverage.is_complete() {
-                    out.skipped.push(manifest);
+                let Some(report) = report else {
+                    if coverage.is_complete() {
+                        out.skipped.push(manifest);
+                    }
+                    out.coverage.merge(coverage);
+                    continue;
+                };
+                if let Some(path) = &report.lockfile {
+                    let entry = lockfiles
+                        .entry(real(path))
+                        .or_insert_with(|| (path.clone(), Vec::new()));
+                    entry.1.push(out.reports.len());
                 }
-                out.coverage.merge(coverage);
-                continue;
-            };
-            if let Some(path) = &report.lockfile {
-                let entry = lockfiles
-                    .entry(real(path))
-                    .or_insert_with(|| (path.clone(), Vec::new()));
-                entry.1.push(out.reports.len());
+                out.reports.push(report);
+                ledgers.push(coverage);
             }
-            out.reports.push(report);
-            ledgers.push(coverage);
+            drop(checks);
+            manifests = included;
         }
         if self.scan_lockfiles {
             let mut scanned = Vec::new();
-            for (path, governed) in lockfiles.values() {
-                // This one *is* its manifest's dependency list, already checked there.
+            // One that *is* its manifest's dependency list was already checked there.
+            let unchecked = lockfiles.values().filter(|(path, governed)| {
                 let listed = LockfileKind::detect(path).is_some_and(|k| k.is_dependency_source());
-                if listed && !governed.is_empty() {
-                    continue;
-                }
-                let Ok(check) = self.checker.check_lockfile(path).await else {
+                !listed || governed.is_empty()
+            });
+            let mut checks = stream::iter(unchecked)
+                .map(|(path, governed)| async move {
+                    (path, governed, self.checker.check_lockfile(path).await)
+                })
+                .buffered(FILES_AT_ONCE);
+            while let Some((path, governed, outcome)) = checks.next().await {
+                let Ok(check) = outcome else {
                     // Its ecosystem is switched off.
                     continue;
                 };
@@ -543,32 +571,35 @@ fn report_lockfile_notices(manifest: &Path) -> bool {
     unread
 }
 
-/// A progress sink that drives a per-manifest indicatif bar. Each manifest's
-/// check emits one `Started → Advanced* → Finished` cycle, so the shared bar is
-/// (re)created on `Started` and cleared on `Finished`.
+/// A progress sink that counts packages fetched while any manifest is being checked.
 fn progress_sink() -> Arc<dyn Fn(ProgressEvent) + Send + Sync> {
-    let bar: Arc<Mutex<Option<ProgressBar>>> = Arc::new(Mutex::new(None));
+    // The bar, and how many manifests are being fetched for.
+    let state: Mutex<(Option<ProgressBar>, usize)> = Mutex::default();
     Arc::new(move |event| {
-        let Ok(mut slot) = bar.lock() else { return };
+        let Ok(mut state) = state.lock() else { return };
+        let (bar, active) = &mut *state;
         match event {
-            ProgressEvent::Started { total } => {
-                if total == 0 {
-                    return;
-                }
-                let pb = ProgressBar::new(total as u64);
-                if let Ok(style) = ProgressStyle::with_template("{spinner} fetching {pos}/{len}") {
-                    pb.set_style(style);
-                }
-                *slot = Some(pb);
+            ProgressEvent::Started { .. } => {
+                *active += 1;
+                bar.get_or_insert_with(|| {
+                    let bar = ProgressBar::new_spinner();
+                    if let Ok(style) = ProgressStyle::with_template("{spinner} fetched {pos}") {
+                        bar.set_style(style);
+                    }
+                    bar
+                });
             }
-            ProgressEvent::Advanced { completed, .. } => {
-                if let Some(pb) = slot.as_ref() {
-                    pb.set_position(completed as u64);
+            ProgressEvent::Advanced { .. } => {
+                if let Some(bar) = bar {
+                    bar.inc(1);
                 }
             }
             ProgressEvent::Finished => {
-                if let Some(pb) = slot.take() {
-                    pb.finish_and_clear();
+                *active = active.saturating_sub(1);
+                if *active == 0
+                    && let Some(bar) = bar.take()
+                {
+                    bar.finish_and_clear();
                 }
             }
             _ => {}
@@ -1437,7 +1468,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     let mut planned = Vec::new();
     let mut inherited = 0usize;
     for manifest in &manifests {
-        let (report, found, _) = engine.check_manifest(manifest, None, &base).await;
+        let (report, found, _) = engine.check_manifest(manifest, &base).await;
         coverage.merge(found);
         let Some(report) = report else {
             continue;

@@ -247,10 +247,10 @@ impl Search<'_> {
         Box::new(
             Gap::new(
                 GapKind::Malformed,
-                label(path),
+                label(self.given),
                 format!(
-                    "does not include the project in {}, so it is out of date",
-                    label(self.given)
+                    "the {} above it does not include this project, so it is out of date",
+                    path.file_name().unwrap_or_default().to_string_lossy()
                 ),
             )
             .in_ecosystem(self.kind.ecosystem()),

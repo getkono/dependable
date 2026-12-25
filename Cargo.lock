@@ -557,6 +557,7 @@ dependencies = [
  "dependable-fetch",
  "dependable-tui",
  "figment",
+ "futures",
  "globset",
  "indicatif",
  "minijinja",

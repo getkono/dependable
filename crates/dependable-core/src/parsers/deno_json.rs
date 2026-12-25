@@ -60,11 +60,7 @@ fn build_item(entry: &JsonStringValue, starts: &[usize]) -> Option<Item> {
     } else {
         let global_start = entry.content_start + version_offset;
         let (line, col) = offset_to_line_col(starts, global_start);
-        (
-            line,
-            col,
-            col + entry.content_end.saturating_sub(global_start),
-        )
+        (line, col, col + constraint.len())
     };
     Some(Item {
         name,
@@ -84,7 +80,16 @@ fn build_item(entry: &JsonStringValue, starts: &[usize]) -> Option<Item> {
 /// Split an aliased spec `name@version` (after the `jsr:`/`npm:` prefix), where
 /// `name` may be scoped. Returns the name, version, and the version's byte offset
 /// within the full value.
+///
+/// A path into the package may follow either, as in `npm:@scope/name@1/sub`.
 fn split_alias(rest: &str, prefix_len: usize) -> (String, String, usize) {
+    let scope = if rest.starts_with('@') {
+        rest.find('/').map_or(0, |slash| slash + 1)
+    } else {
+        0
+    };
+    let end = rest[scope..].find('/').map_or(rest.len(), |at| scope + at);
+    let rest = &rest[..end];
     match rest.rfind('@') {
         Some(at) if at > 0 => (
             rest[..at].to_string(),
@@ -167,5 +172,22 @@ mod tests {
         assert_eq!(sliced(&content, item), "");
         let line = content.lines().nth(item.version_line).unwrap();
         assert!(line[item.version_col_start..].starts_with("npm:"));
+    }
+
+    #[test]
+    fn a_path_into_a_package_is_not_part_of_its_name() {
+        let content = r#"{"imports":{"a":"npm:@s/a/sub","b":"npm:b@^1.2.0/x/y","c":"jsr:@s/c@2"}}"#;
+        let m = parse(content);
+        let read: Vec<_> = m
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.name.as_str(),
+                    &content[i.version_col_start..i.version_col_end],
+                )
+            })
+            .collect();
+        assert_eq!(read, [("@s/a", ""), ("b", "^1.2.0"), ("@s/c", "2")]);
     }
 }
