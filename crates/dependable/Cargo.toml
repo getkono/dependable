@@ -45,6 +45,9 @@ time.workspace = true
 minijinja = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 
+[build-dependencies]
+# The build time `--version` prints.
+time.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

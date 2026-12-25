@@ -5,10 +5,23 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 
+/// What `--version` prints after the name: the release, then the build `build.rs` recorded.
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\ncommit:  ",
+    env!("DEPENDABLE_BUILD_COMMIT"),
+    "\nprofile: ",
+    env!("DEPENDABLE_BUILD_PROFILE"),
+    "\nrustc:   ",
+    env!("DEPENDABLE_BUILD_RUSTC"),
+    "\nbuilt:   ",
+    env!("DEPENDABLE_BUILD_BUILT"),
+);
+
 #[derive(Parser)]
 #[command(
     name = "dependable",
-    version,
+    version = VERSION,
     about = "Check dependency versions and known vulnerabilities"
 )]
 pub struct Cli {
