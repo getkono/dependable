@@ -46,12 +46,52 @@ advisory requests and refuses packages it does not cover. Registry lookups still
 those OSV's answer is used without a second opinion. That is one reason they are
 experimental.
 
+## Several Maven repositories
+
+`[jvm] registry` may be a list, asked in order for each package.
+
+- **The first that lists the version in use serves the package**, and its versions are what
+  updates are computed from. No later one is asked.
+- **"No such package" moves on to the next.** A timeout, a refusal, an error status or an
+  unreadable answer does not. It ends the lookup, and the package is a gap naming that
+  repository. It may be the one that serves the package, so a later answer would prove
+  nothing.
+- **Having the package without the version moves on only between public repositories.** Maven
+  Central and Google's hold stale copies of each other's packages. Gradle moves on from any
+  repository. Here a private one ends the lookup, on either side, and the package is a gap:
+  the same name there may be another publisher's package.
+- **No repository has the package, or none that may be asked has the version:** a gap. No
+  update is offered, since it is not known whose versions would be one.
+- **A range** is a gap anyway, as it names no version in use. It is compared with the first
+  repository, under the same rules, that has something it allows.
+- An empty list is an error. A repeated address counts once. A list of one is the same as the
+  plain form.
+
+The cache keeps answers for each list, in its order, apart, and within one list those of each
+repository.
+
 ## Privacy
 
 Package names go to their registry and to OSV. Packages from a private registry, a git
 repository or a local path are never sent to OSV, nor are names routed elsewhere by
 `.npmrc`, Cargo config, a Python index or `GOPRIVATE`. They are listed as not verified. A
 scanned project's own `.npmrc` cannot read your environment unless you run from inside it.
+
+**Limitation:** the one default registry configured for an ecosystem is assumed to be a mirror
+of the public one, so the names of its packages are sent to OSV even if it is private. That is
+`registry` in any ecosystem's section, such as `[npm]` or `[jvm]`, and a plain `registry=` in
+`.npmrc`. Names routed one by one, as by an npm scope, are still withheld.
+
+In a list of Maven repositories, each is judged by its own address. Maven Central and Google's
+repository are public, unless the address has credentials, a port or another path, and every
+other is private. The repository that answered decides:
+
+- A package from a private one is never sent to OSV.
+- When the list has a private one, a name that no repository has, or that one failed to answer
+  for, may be private, so it is not sent either. Nor is one whose version may be in a private
+  repository, because the search for it stopped there.
+- Each name goes to the repositories in order until one answers for it. A public repository
+  listed before a private one is therefore asked about private names. List private ones first.
 
 ## Adding an ecosystem
 

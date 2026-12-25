@@ -4,11 +4,13 @@
 //! CLI/env merging happens in [`crate::runner`]; this module loads the file and
 //! supplies defaults.
 
+use std::fmt;
 use std::path::Path;
 
 use figment::Figment;
 use figment::providers::{Format as _, Serialized, Toml};
-use serde::{Deserialize, Serialize};
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::cli::{FailOn, UnstableFilter};
 use crate::gate::{AcceptEntry, AcknowledgeEntry};
@@ -267,7 +269,8 @@ impl Default for ElixirConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct JvmConfig {
     pub enabled: bool,
-    pub registry: String,
+    /// One Maven repository, or a list asked in order.
+    pub registry: Repositories,
 }
 
 impl Default for JvmConfig {
@@ -276,8 +279,57 @@ impl Default for JvmConfig {
             enabled: true,
             // Any Maven repository serving the same `maven-metadata.xml` layout works
             // here: an Artifactory or Nexus mirror is the usual reason to change it.
-            registry: "https://repo1.maven.org/maven2".to_string(),
+            registry: Repositories(vec!["https://repo1.maven.org/maven2".to_string()]),
         }
+    }
+}
+
+/// Repository URLs in the order they are asked, written as one string or a list of them.
+///
+/// Never empty: a list that names nothing is an error, since there would be nothing to ask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Repositories(Vec<String>);
+
+impl Repositories {
+    /// The URLs, in order.
+    #[must_use]
+    pub fn urls(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for Repositories {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OneOrMore;
+
+        impl<'de> Visitor<'de> for OneOrMore {
+            type Value = Repositories;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a repository URL or a list of them")
+            }
+
+            fn visit_str<E: de::Error>(self, url: &str) -> Result<Repositories, E> {
+                Ok(Repositories(vec![url.to_owned()]))
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Repositories, A::Error> {
+                let mut urls: Vec<String> = Vec::new();
+                while let Some(url) = list.next_element::<String>()? {
+                    if url.trim().is_empty() {
+                        return Err(de::Error::custom("a repository in the list has no URL"));
+                    }
+                    urls.push(url);
+                }
+                if urls.is_empty() {
+                    return Err(de::Error::custom("the list names no repository"));
+                }
+                Ok(Repositories(urls))
+            }
+        }
+
+        deserializer.deserialize_any(OneOrMore)
     }
 }
 
@@ -436,6 +488,44 @@ mod schema_tests {
         // The rest of the file is still read, so this is not a blanket "ignore
         // everything" escape hatch.
         assert!(config.rust.enabled);
+    }
+
+    #[test]
+    fn the_jvm_registry_is_one_url_or_an_ordered_list() {
+        for (value, urls) in [
+            (r#""https://a.example/m""#, &["https://a.example/m"][..]),
+            (r#"["https://a.example/m"]"#, &["https://a.example/m"]),
+            (
+                r#"["https://b.example/m", "https://a.example/m"]"#,
+                &["https://b.example/m", "https://a.example/m"],
+            ),
+        ] {
+            let (_tmp, path) = write("jvm_list", &format!("[jvm]\nregistry = {value}\n"));
+            let config = load_config(&path).expect(value);
+            assert_eq!(config.jvm.registry.urls(), urls, "{value}");
+        }
+        let (_tmp, path) = write("jvm_default", "[jvm]\nenabled = true\n");
+        assert_eq!(
+            load_config(&path).expect("loads").jvm.registry.urls(),
+            [Ecosystem::Jvm.default_registry()],
+            "Google's repository is asked only where it is named"
+        );
+    }
+
+    /// Nothing to ask must never read as nothing wrong.
+    #[test]
+    fn a_jvm_list_that_names_no_repository_is_an_error() {
+        for value in [
+            "[]",
+            r#"["https://ci:hunter2@a.example/m", " "]"#,
+            "[1]",
+            "7",
+        ] {
+            let (_tmp, path) = write("jvm_empty", &format!("[jvm]\nregistry = {value}\n"));
+            let error = load_config(&path).expect_err(value).to_string();
+            assert!(error.contains("jvm.registry"), "{error}");
+            assert!(!error.contains("hunter2"), "{error}");
+        }
     }
 
     /// The other half of `deny_unknown_fields`: a key nothing declares is still a hard

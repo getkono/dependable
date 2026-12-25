@@ -36,13 +36,16 @@ where
         match operation().await {
             // Each of these already cost a full time limit, so a server that never
             // answers gets a second chance and no third.
-            Err(FetchError::Http(error))
-                if error.is_timeout() && !error.is_connect() && timed_out =>
+            Err(error)
+                if timed_out
+                    && error
+                        .transport()
+                        .is_some_and(|e| e.is_timeout() && !e.is_connect()) =>
             {
-                return Err(FetchError::Http(error));
+                return Err(error);
             }
             Err(error) if error.is_transient() => {
-                timed_out |= matches!(&error, FetchError::Http(e) if e.is_timeout());
+                timed_out |= error.transport().is_some_and(reqwest::Error::is_timeout);
                 tracing::debug!(attempt, %error, "transient fetch failure; retrying");
                 tokio::time::sleep(delay).await;
                 delay *= 3;

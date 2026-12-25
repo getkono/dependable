@@ -17,6 +17,16 @@ unstable = "exclude"
 enabled = true
 registry = "https://index.crates.io"
 
+# `[jvm]` also takes a list of Maven repositories. Each package comes from the first that lists
+# the version in use. Android needs Google's as well as Maven Central. Any other repository in
+# a list counts as private: what it serves is not looked up in advisory data. A single one is
+# assumed to be a mirror of Maven Central. docs/DESIGN.md has the whole rule.
+#
+# [jvm]
+# enabled = true
+# registry = "https://repo1.maven.org/maven2"
+# registry = ["https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/maven2"]
+
 [vulnerability]
 enabled = true
 osv_batch_url = "https://api.osv.dev/v1/querybatch"

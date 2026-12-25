@@ -1,4 +1,5 @@
-//! The Maven Central fetcher for the JVM (`maven-metadata.xml`).
+//! The Maven fetcher for the JVM (`maven-metadata.xml`): Maven Central, or the
+//! repositories it is given, in order.
 //!
 //! Central publishes one metadata document per artifact, at the path its
 //! coordinate spells out — `com.google.guava:guava` lives under
@@ -16,42 +17,121 @@ use dependable_core::semver::maven::maven_to_semver;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
-use super::{FetchedVersions, RegistryFetcher};
+use super::{FetchedVersions, RegistryFetcher, Repository};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://repo1.maven.org/maven2";
 
-/// Fetches artifact versions from a Maven repository.
+/// Fetches artifact versions from a Maven repository, or from the first of several that has
+/// the artifact.
 #[derive(Clone)]
 pub struct MavenCentralFetcher {
     client: reqwest::Client,
-    base_url: String,
+    /// Never empty.
+    repositories: Vec<Repository>,
 }
 
 impl MavenCentralFetcher {
     /// A fetcher against Maven Central.
     #[must_use]
     pub fn new(client: reqwest::Client) -> Self {
-        Self {
-            client,
-            base_url: DEFAULT_REGISTRY.to_string(),
-        }
+        Self::with_registry(client, DEFAULT_REGISTRY)
     }
 
     /// A fetcher against an alternate Maven repository (Artifactory, Nexus, a
     /// mirror), which serves the same `maven-metadata.xml` layout.
     #[must_use]
     pub fn with_registry(client: reqwest::Client, registry_url: impl Into<String>) -> Self {
+        Self::with_registries(client, [registry_url])
+    }
+
+    /// A fetcher that asks each of `registry_urls` in turn.
+    ///
+    /// [`fetch_versions`](RegistryFetcher::fetch_versions) gives what the first repository
+    /// that has the artifact lists, and asks the next only when one answers that it does not
+    /// have it. One that fails to answer ends the lookup as [`FetchError::Repository`],
+    /// because it might have been the one that serves the artifact.
+    ///
+    /// That first list may lack the version in use. A [`Checker`](crate::Checker) then goes
+    /// on to the next repository, as Gradle does, but unlike Gradle only from one public
+    /// repository to another. A repeated address counts once, and no address at all means
+    /// Maven Central.
+    #[must_use]
+    pub fn with_registries<I>(client: reqwest::Client, registry_urls: I) -> Self
+    where
+        I: IntoIterator,
+        I::Item: Into<String>,
+    {
+        let mut repositories: Vec<Repository> = Vec::new();
+        for url in registry_urls {
+            let root = url.into().trim_end_matches('/').to_string();
+            if !repositories.iter().any(|known| known.root() == root) {
+                let public = is_public(&root);
+                repositories.push(Repository::new(root, public));
+            }
+        }
+        if repositories.is_empty() {
+            repositories.push(Repository::new(DEFAULT_REGISTRY, true));
+        }
         Self {
             client,
-            base_url: registry_url.into().trim_end_matches('/').to_string(),
+            repositories,
         }
     }
+
+    /// The versions the repository at `root` lists under `path`.
+    async fn ask(&self, root: &str, path: &str, name: &str) -> Result<FetchedVersions, FetchError> {
+        let url = format!("{root}/{path}/maven-metadata.xml");
+        let resp = self.client.get(&url).send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(FetchError::NotFound(name.to_string()));
+        }
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                code: status.as_u16(),
+                package: name.to_string(),
+            });
+        }
+        let body = resp.text().await?;
+        parse_metadata(&body, name)
+    }
+}
+
+/// Whether `root` is Maven Central or Google's Maven repository, whose packages are the ones
+/// advisories describe.
+///
+/// The parsed address is compared, so a lookalike host does not pass. Neither does one with
+/// credentials or a port: whatever that reaches, it is not the public repository.
+fn is_public(root: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(root) else {
+        return false;
+    };
+    let plain = matches!(url.scheme(), "https" | "http")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none();
+    plain
+        && matches!(
+            (url.host_str(), url.path().trim_end_matches('/')),
+            (Some("repo1.maven.org" | "repo.maven.apache.org"), "/maven2")
+                | (Some("dl.google.com"), "/dl/android/maven2")
+                | (Some("maven.google.com"), "")
+        )
 }
 
 impl RegistryFetcher for MavenCentralFetcher {
     fn registry_root(&self) -> Option<&str> {
-        Some(&self.base_url)
+        self.repositories.first().map(Repository::root)
+    }
+
+    fn repositories(&self) -> &[Repository] {
+        match self.repositories.as_slice() {
+            [_] => &[],
+            several => several,
+        }
     }
 
     fn fetch_versions<'a>(
@@ -65,20 +145,39 @@ impl RegistryFetcher for MavenCentralFetcher {
                 // was ever going to be there.
                 return Err(FetchError::NotFound(name.to_string()));
             };
-            let url = format!("{}/{path}/maven-metadata.xml", self.base_url);
-            let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
+            if let [only] = self.repositories.as_slice() {
+                return self.ask(only.root(), &path, name).await;
+            }
+            for position in 0..self.repositories.len() {
+                match self.fetch_versions_in(name, position).await {
+                    Err(error) if error.is_permanent_absence() => {}
+                    settled => return settled,
+                }
+            }
+            Err(FetchError::NotFound(name.to_string()))
+        }
+        .boxed()
+    }
+
+    fn fetch_versions_in<'a>(
+        &'a self,
+        name: &'a str,
+        position: usize,
+    ) -> BoxFuture<'a, Result<FetchedVersions, FetchError>> {
+        async move {
+            let (Some(path), Some(repository)) =
+                (metadata_path(name), self.repositories.get(position))
+            else {
                 return Err(FetchError::NotFound(name.to_string()));
+            };
+            match self.ask(repository.root(), &path, name).await {
+                Ok(fetched) => Ok(fetched.from_repository(position)),
+                Err(error) if error.is_permanent_absence() => Err(error),
+                Err(error) => Err(FetchError::Repository {
+                    repository: repository.clone(),
+                    error: Box::new(error),
+                }),
             }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body = resp.text().await?;
-            parse_metadata(&body, name)
         }
         .boxed()
     }
@@ -166,6 +265,40 @@ fn sort_desc(versions: &mut [String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_public_repositories_themselves_are_public() {
+        for root in [
+            DEFAULT_REGISTRY,
+            "https://repo.maven.apache.org/maven2/",
+            "https://dl.google.com/dl/android/maven2",
+            "https://DL.google.com:443/dl/android/maven2/",
+            "https://maven.google.com",
+            "https://maven.google.com/",
+        ] {
+            assert!(is_public(root), "{root}");
+        }
+        for root in [
+            "https://dl.google.com.evil.example/dl/android/maven2",
+            "https://dl.google.com@evil.example/dl/android/maven2",
+            "https://evil.example/dl.google.com/dl/android/maven2",
+            "https://ci:token@dl.google.com/dl/android/maven2",
+            "https://ci@repo1.maven.org/maven2",
+            "https://dl.google.com:8443/dl/android/maven2",
+            "https://dl.google.com/dl/android/maven2-private",
+            "https://dl.google.com/dl/android/maven2/../other",
+            "https://dl.google.com/",
+            "https://dl.google.com/dl/android/maven2?token=x",
+            "https://maven.google.com.evil.example",
+            "https://maven.google.com/other",
+            "https://repo1.maven.org.evil.example/maven2",
+            "ftp://repo1.maven.org/maven2",
+            "repo1.maven.org/maven2",
+            "",
+        ] {
+            assert!(!is_public(root), "{root}");
+        }
+    }
 
     #[test]
     fn a_group_becomes_a_directory_chain() {

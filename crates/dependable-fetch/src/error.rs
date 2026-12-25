@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::registries::Repository;
+
 /// An error from a registry or OSV request.
 ///
 /// `#[non_exhaustive]`: match with a wildcard arm so new variants are additive.
@@ -58,6 +60,15 @@ pub enum FetchError {
         detail: String,
     },
 
+    /// One of several repositories asked in order did not answer, so none after it was asked.
+    #[error("{}: {error}", repository.host())]
+    Repository {
+        /// The one that did not answer.
+        repository: Repository,
+        /// What happened.
+        error: Box<FetchError>,
+    },
+
     /// An OSV response that could not be used: a body that failed to decode, or a
     /// `querybatch` answer with fewer results than queries. The string says which.
     #[error("OSV query failed: {0}")]
@@ -105,6 +116,7 @@ impl FetchError {
             // Every request here only reads, so one that broke off can be repeated. A
             // request that could not be built, or redirects in circles, cannot improve.
             Self::Http(error) => !error.is_builder() && !error.is_redirect(),
+            Self::Repository { error, .. } => error.is_transient(),
             // An empty-but-well-formed document parses the same way next time, so a
             // retry only spends the user's time reaching the same conclusion — the same
             // reasoning as a decode failure. It is still not a 404, so the gate refuses
@@ -113,6 +125,15 @@ impl FetchError {
             | Self::EmptyVersionList { .. }
             | Self::Decode { .. }
             | Self::Osv(_) => false,
+        }
+    }
+
+    /// The transport error behind this, whichever repository it came from.
+    pub(crate) fn transport(&self) -> Option<&reqwest::Error> {
+        match self {
+            Self::Http(error) => Some(error),
+            Self::Repository { error, .. } => error.transport(),
+            _ => None,
         }
     }
 }

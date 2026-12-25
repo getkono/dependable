@@ -321,9 +321,9 @@ impl Engine {
         if cfg.jvm.enabled {
             builder = builder.registry(
                 Ecosystem::Jvm,
-                Arc::new(MavenCentralFetcher::with_registry(
+                Arc::new(MavenCentralFetcher::with_registries(
                     client.clone(),
-                    cfg.jvm.registry.clone(),
+                    cfg.jvm.registry.urls(),
                 )),
             );
         }
