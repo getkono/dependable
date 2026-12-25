@@ -1274,7 +1274,12 @@ fn apply_lockfile(
         return Ok(None);
     };
     found.annotate(items, kind.ecosystem());
-    Ok(Some(relative_to(root, &found.path)))
+    // A lockfile above the manifest comes back absolute, whatever `root` looks like.
+    let inside = std::fs::canonicalize(&found.path)
+        .ok()
+        .zip(std::fs::canonicalize(root).ok())
+        .and_then(|(path, root)| path.strip_prefix(root).map(Path::to_path_buf).ok());
+    Ok(Some(inside.unwrap_or(found.path)))
 }
 
 /// The manifest's version, resolving a Cargo `version.workspace = true` against the

@@ -217,10 +217,7 @@ pub fn printable(text: &str) -> String {
 /// differently-spelled glob.
 #[must_use]
 pub fn posix(path: &Path) -> String {
-    path.components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    shown(&path.components().collect::<std::path::PathBuf>())
 }
 
 /// A path as every output prints it, so a printed path can be matched with one in

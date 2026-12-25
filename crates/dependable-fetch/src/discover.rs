@@ -668,7 +668,7 @@ pub fn workspace_declarations(root_kind: ManifestKind, content: &str) -> Vec<Ite
 /// Only the plain-drive form is simplified: every other verbatim prefix (a UNC share, a
 /// device path) has no equivalent without it, and shortening those would name a different
 /// file. A no-op everywhere else, since the prefix cannot occur.
-fn simplified(path: PathBuf) -> PathBuf {
+pub(crate) fn simplified(path: PathBuf) -> PathBuf {
     let text = path.as_os_str().to_string_lossy();
     if let Some(rest) = text.strip_prefix(r"\\?\")
         && rest.as_bytes().get(1) == Some(&b':')

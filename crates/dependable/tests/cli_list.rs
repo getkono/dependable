@@ -463,3 +463,29 @@ fn an_empty_selection_is_an_empty_document_not_empty_stdout() {
         );
     }
 }
+
+/// However the folder is named, a lockfile inside it is named relative to it, and one above
+/// it by its whole path.
+#[test]
+fn a_lockfile_is_named_relative_to_the_scanned_folder() {
+    let locks = |cwd: &Path, path: &str| -> Vec<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+            .args(["list", path, "--format", "json"])
+            .current_dir(cwd)
+            .output()
+            .expect("run dependable");
+        let doc: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+        let projects = doc["projects"].as_array().unwrap().iter();
+        projects
+            .map(|p| p["lockfile"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let workspace = fixture("sample-workspace");
+    assert_eq!(locks(&workspace, "."), ["Cargo.lock"; 3]);
+    let above = locks(&workspace, "crates/app");
+    assert!(
+        above[0].ends_with("/sample-workspace/Cargo.lock"),
+        "{above:?}"
+    );
+    assert!(!above[0].starts_with("//"), "{above:?}");
+}

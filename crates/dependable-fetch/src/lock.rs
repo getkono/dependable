@@ -12,7 +12,7 @@ use dependable_core::{
     ResolvedLockfile, parse_lockfile, parse_project, parse_workspace, workspace_pointer,
 };
 
-use crate::discover::{label, locate_lockfile};
+use crate::discover::{label, locate_lockfile, simplified};
 
 /// A lockfile that governs a manifest.
 #[derive(Debug, Clone)]
@@ -157,8 +157,11 @@ impl Search<'_> {
 
     /// `dir/name`, under the caller's own spelling of `dir` where there is one.
     fn spelled(&self, dir: &Path, name: &str) -> PathBuf {
-        let given = if dir == self.dir { self.given } else { dir };
-        given.join(name)
+        if dir == self.dir {
+            self.given.join(name)
+        } else {
+            simplified(dir.join(name))
+        }
     }
 
     /// npm, pnpm, Bun, uv and Poetry record the directory of every project they lock.
@@ -277,8 +280,12 @@ pub(crate) fn unsupported_lock(
     for dir in own.ancestors() {
         for format in kind.unreadable_lockfiles() {
             if dir.join(format.file_name).is_file() {
-                let dir = if dir == own { given } else { dir };
-                return Some((dir.join(format.file_name), format.reason));
+                let path = if dir == own {
+                    given.join(format.file_name)
+                } else {
+                    simplified(dir.join(format.file_name))
+                };
+                return Some((path, format.reason));
             }
         }
         if governed || dir.join(".git").exists() {
