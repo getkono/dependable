@@ -32,7 +32,26 @@ pub const SKIP_DIRS: &[&str] = &["target", "node_modules", ".git", "vendor"];
 /// Whether `name` is a directory discovery never descends into.
 #[must_use]
 pub fn is_skipped_dir(name: &str) -> bool {
-    SKIP_DIRS.contains(&name) || name.starts_with('.')
+    SKIP_DIRS.contains(&name) || (name.starts_with('.') && !PROJECT_DIRS.contains(&name))
+}
+
+/// Dotted directories that hold code a project wrote, such as a workflow's own actions.
+const PROJECT_DIRS: &[&str] = &[".github", ".devcontainer"];
+
+/// Whether `dir` holds what a tool generated or copied there. `target` and `vendor` are
+/// ordinary words too, so those need a sign of the tool.
+fn is_generated(dir: &Path, name: &str) -> bool {
+    let beside = |names: &[&str]| names.iter().any(|name| dir.with_file_name(name).exists());
+    match name {
+        "target" => {
+            dir.join("CACHEDIR.TAG").exists() || beside(&["Cargo.toml", "pom.xml", "build.sbt"])
+        }
+        "vendor" => {
+            dir.join("modules.txt").exists()
+                || beside(&["Cargo.toml", "go.mod", "composer.json", "Gemfile"])
+        }
+        _ => is_skipped_dir(name),
+    }
 }
 
 /// Find every recognized manifest under `root`, searching up to `max_depth`
@@ -156,7 +175,7 @@ fn walk(
             if path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .is_some_and(is_skipped_dir)
+                .is_some_and(|name| is_generated(&path, name))
             {
                 continue;
             }
@@ -1648,6 +1667,46 @@ mod tests {
                 .iter()
                 .any(|n| n.path == root.join("a/b/c/build.gradle")),
             "depth 2 cannot reach a/b/c"
+        );
+    }
+
+    #[test]
+    fn a_directory_is_skipped_for_what_it_is_and_not_for_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for file in [
+            "cmd/target/go.mod",
+            "pkg/vendor/package.json",
+            ".github/actions/a/package.json",
+            "rust/Cargo.toml",
+            "rust/target/x/Cargo.toml",
+            "rust/vendor/y/Cargo.toml",
+            "build/target/CACHEDIR.TAG",
+            "build/target/z/Cargo.toml",
+            ".venv/requirements.txt",
+        ] {
+            let path = root.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let mut found: Vec<_> = find_manifests(root, 9)
+            .iter()
+            .map(|p| {
+                p.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            [
+                ".github/actions/a/package.json",
+                "cmd/target/go.mod",
+                "pkg/vendor/package.json",
+                "rust/Cargo.toml",
+            ]
         );
     }
 }

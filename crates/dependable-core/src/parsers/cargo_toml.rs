@@ -72,6 +72,8 @@ impl Parser for CargoTomlParser {
             collect_dependencies(deps, DependencyKind::Workspace, &starts, &mut items);
         }
 
+        patched(root, &mut items);
+
         // [registries.*] — alternate registry index URLs
         let mut alternate_registries = Vec::new();
         if let Some(regs) = root.get("registries").and_then(|i| i.as_table_like()) {
@@ -99,6 +101,39 @@ impl Parser for CargoTomlParser {
             constraints: Vec::new(),
             requires_python: None,
         })
+    }
+}
+
+/// Mark each crate a `[patch]` or `[replace]` puts other code in place of. That code is
+/// what gets built, whatever version is asked for.
+fn patched(root: &dyn TableLike, items: &mut [Item]) {
+    let patches = root
+        .get("patch")
+        .and_then(TomlItem::as_table_like)
+        .into_iter()
+        .flat_map(|registries| registries.iter())
+        .map(|(_, registry)| registry);
+    for table in patches.chain(root.get("replace")) {
+        for (key, code) in table.as_table_like().into_iter().flat_map(|t| t.iter()) {
+            let Some(code) = code.as_table_like() else {
+                continue;
+            };
+            let source = if code.contains_key("path") {
+                PackageSource::Local
+            } else if code.contains_key("git") {
+                PackageSource::Git
+            } else {
+                continue;
+            };
+            let name = code.get("package").and_then(TomlItem::as_str);
+            // `[replace]` keys carry a version: `foo:1.2.3`.
+            let name = name.unwrap_or(key).split(':').next().unwrap_or(key);
+            for item in items.iter_mut().filter(|item| item.name == name) {
+                if item.source == PackageSource::Registry {
+                    item.source = source;
+                }
+            }
+        }
     }
 }
 
@@ -246,6 +281,7 @@ fn parse_dependency(
         }
         let registry = table
             .get("registry")
+            .or_else(|| table.get("registry-index"))
             .and_then(TomlItem::as_str)
             .map(str::to_owned);
         if let Some(version_item) = table.get("version")
@@ -262,6 +298,11 @@ fn parse_dependency(
                 starts,
             ));
         }
+        // Cargo reads an entry that states no version as any version.
+        return Some(Item {
+            registry,
+            ..skip_item(name, PackageSource::Registry, kind)
+        });
     }
     None
 }
@@ -514,5 +555,28 @@ mod tests {
         assert!(nix.is_rewritable());
         let line = content.lines().nth(nix.version_line).unwrap();
         assert_eq!(&line[nix.version_col_start..nix.version_col_end], "0.29");
+    }
+
+    #[test]
+    fn patched_crates_are_not_the_published_ones() {
+        let m = parse(
+            "[dependencies]\na = \"=1.0.0\"\nb = \"=1.0.0\"\nc = \"=1.0.0\"\nd = \"=1.0.0\"\n[patch.crates-io]\na = { path = \"../a\" }\nfork = { git = \"https://x.example/b\", package = \"b\" }\nd = { version = \"1.0.1\" }\n[replace]\n\"c:1.0.0\" = { git = \"https://x.example/c\" }\n",
+        );
+        assert_eq!(find(&m, "a").source, PackageSource::Local);
+        assert_eq!(find(&m, "b").source, PackageSource::Git);
+        assert_eq!(find(&m, "c").source, PackageSource::Git);
+        assert_eq!(find(&m, "d").source, PackageSource::Registry);
+    }
+
+    #[test]
+    fn an_entry_without_a_version_is_still_a_dependency() {
+        let m = parse(
+            "[dependencies]\na = { features = [\"x\"] }\nb = { version = \"1\", registry-index = \"https://x.example/index\" }\n",
+        );
+        assert!(find(&m, "a").is_checkable());
+        assert_eq!(
+            find(&m, "b").registry.as_deref(),
+            Some("https://x.example/index")
+        );
     }
 }

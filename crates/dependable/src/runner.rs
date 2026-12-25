@@ -206,8 +206,9 @@ impl Engine {
         // from `$CARGO_HOME`, so a `registry = "..."` dependency is fetched from
         // and authenticated against its own index. Registries without an index URL
         // are skipped.
-        for reg in cargo_alt_registries() {
-            if let Some(index_url) = reg.index_url {
+        for reg in cargo_alt_registries(project) {
+            // A git index cannot be asked for one crate, so its crates stay unidentified.
+            if let Some(index_url) = reg.index_url.filter(|url| url.starts_with("sparse+")) {
                 builder = builder.rust_alt_registry(reg.name, index_url, reg.auth_token);
             }
         }
@@ -391,7 +392,11 @@ impl Engine {
                 GapKind::UnsupportedFormat,
                 "this is not a manifest this tool recognizes".to_owned(),
             ),
-            Err(CheckError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A file another one names is a fact about the project. A path given on the
+            // command line is not, and cannot be acknowledged.
+            Err(CheckError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && included_as.is_none() =>
+            {
                 (GapKind::PathMissing, "this file does not exist".to_owned())
             }
             Err(CheckError::Io(e)) => (GapKind::Unreadable, format!("could not be read: {e}")),
@@ -613,16 +618,19 @@ impl Project {
     /// root. Without a repository only the directory itself is looked in, so a scan of
     /// an unpacked archive never adopts a file from wherever it was unpacked.
     fn find(&self, name: &str) -> Option<PathBuf> {
-        let own = self.dir.join(name);
-        if own.is_file() {
-            return Some(own);
+        self.find_all(name).into_iter().next()
+    }
+
+    /// Every file [`find`](Self::find) would consider, the nearest first.
+    fn find_all(&self, name: &str) -> Vec<PathBuf> {
+        let mut found = vec![self.dir.join(name)];
+        if let (Some(repository), Ok(dir)) = (&self.repository, std::fs::canonicalize(&self.dir)) {
+            let above = dir.ancestors().skip(1);
+            let above = above.take_while(|dir| dir.starts_with(repository));
+            found.extend(above.map(|dir| dir.join(name)));
         }
-        let repository = self.repository.as_ref()?;
-        let dir = std::fs::canonicalize(&self.dir).ok()?;
-        dir.ancestors()
-            .take_while(|dir| dir.starts_with(repository))
-            .map(|dir| dir.join(name))
-            .find(|path| path.is_file())
+        found.retain(|path| path.is_file());
+        found
     }
 
     /// Whether the command was run from inside this project.
@@ -2207,11 +2215,84 @@ fn go_config_dir() -> Option<PathBuf> {
     }
 }
 
-/// Resolve alternate Cargo registries (alias → index URL + token) from
-/// `$CARGO_HOME/config.toml` + `credentials.toml` (falling back to the extension-
-/// less legacy names). Best-effort: any missing or unparseable file simply yields
-/// fewer registries, so a check never fails because of Cargo config.
-fn cargo_alt_registries() -> Vec<AlternateRegistryDecl> {
+/// The alternate Cargo registries of `project`: the user's, then the project's own.
+fn cargo_alt_registries(project: &Project) -> Vec<AlternateRegistryDecl> {
+    let mut files = project.find_all(".cargo/config.toml");
+    files.extend(project.find_all(".cargo/config"));
+    let configs = files
+        .iter()
+        .rev()
+        .filter_map(|file| std::fs::read_to_string(file).ok());
+    with_project_registries(user_registries(), configs, project.is_current())
+}
+
+/// `user`'s registries overlaid with those of each of a project's Cargo configs, the
+/// last of which wins.
+///
+/// A project the command is not run from does not get to choose where a user's token is
+/// sent: its registry keeps the token only at the address the user gave. Without one the
+/// registry refuses, which is reported.
+fn with_project_registries(
+    user: Vec<AlternateRegistryDecl>,
+    configs: impl Iterator<Item = String>,
+    trusted: bool,
+) -> Vec<AlternateRegistryDecl> {
+    let mut found = user.clone();
+    for mut registry in configs.flat_map(|config| parse_cargo_config(&config, None)) {
+        found.retain(|known| known.name != registry.name);
+        let known = user.iter().find(|known| known.name == registry.name);
+        if let Some(known) = known
+            && (trusted || known.index_url == registry.index_url)
+        {
+            registry.auth_token.clone_from(&known.auth_token);
+        }
+        found.push(registry);
+    }
+    found
+}
+
+/// The registries the user configured: in `$CARGO_HOME`, or as
+/// `CARGO_REGISTRIES_<NAME>_INDEX` and `_TOKEN`, which win.
+fn user_registries() -> Vec<AlternateRegistryDecl> {
+    let mut found = home_registries();
+    let named: Vec<(String, String)> = std::env::vars()
+        .filter(|(key, _)| key.starts_with("CARGO_REGISTRIES_"))
+        .collect();
+    let setting = |name: &str, what: &str| {
+        let wanted = format!(
+            "CARGO_REGISTRIES_{}_{what}",
+            name.to_uppercase().replace('-', "_")
+        );
+        let set = named.iter().find(|(key, _)| *key == wanted);
+        set.map(|(_, value)| value.clone())
+    };
+    for registry in &mut found {
+        registry.index_url = setting(&registry.name, "INDEX").or(registry.index_url.take());
+        registry.auth_token = setting(&registry.name, "TOKEN").or(registry.auth_token.take());
+    }
+    for (key, _) in &named {
+        // The variable's spelling is all there is to go by, so `MY_CORP` is `my-corp`.
+        let name = key
+            .strip_prefix("CARGO_REGISTRIES_")
+            .and_then(|key| key.strip_suffix("_INDEX"));
+        let Some(name) = name.map(|name| name.to_lowercase().replace('_', "-")) else {
+            continue;
+        };
+        if !found.iter().any(|known| known.name == name) {
+            let table = format!("[registries.\"{name}\"]\n");
+            found.extend(parse_cargo_config(&table, None).into_iter().map(|mut new| {
+                new.index_url = setting(&name, "INDEX");
+                new.auth_token = setting(&name, "TOKEN");
+                new
+            }));
+        }
+    }
+    found
+}
+
+/// The registries of `$CARGO_HOME`. A file that is missing or malformed names none, and
+/// a dependency on one is then listed as unidentified.
+fn home_registries() -> Vec<AlternateRegistryDecl> {
     let Some(home) = cargo_home() else {
         return Vec::new();
     };
@@ -2322,6 +2403,30 @@ mod tests {
                 "{fail_on:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_project_cannot_redirect_a_users_registry_token() {
+        let user = || {
+            parse_cargo_config(
+                "[registries.corp]\nindex = \"sparse+https://corp.example/\"\ntoken = \"secret\"\n",
+                None,
+            )
+        };
+        let merged = |index: &str, trusted| {
+            let config = format!("[registries.corp]\nindex = \"{index}\"\n");
+            with_project_registries(user(), [config].into_iter(), trusted).remove(0)
+        };
+        let elsewhere = merged("sparse+https://evil.example/", false);
+        assert_eq!(
+            elsewhere.index_url.as_deref(),
+            Some("sparse+https://evil.example/")
+        );
+        assert_eq!(elsewhere.auth_token, None);
+        let same = merged("sparse+https://corp.example/", false);
+        assert_eq!(same.auth_token.as_deref(), Some("secret"));
+        let inside = merged("sparse+https://new.corp.example/", true);
+        assert_eq!(inside.auth_token.as_deref(), Some("secret"));
     }
 
     #[test]
