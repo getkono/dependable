@@ -1,16 +1,18 @@
-# Example dependable configuration. The values shown are the defaults.
+# Configuration for `dependable`. The values shown are the defaults.
 
 [global]
-# Max concurrent HTTP requests.
+# Requests at once.
 concurrency = 20
-# Read Cargo.lock to show the resolved version.
+# Read lockfiles.
 lock_file = true
 # What fails a run: "vulnerable" | "outdated" | "any" | "none". Every value but "none"
 # also exits 2 when anything could not be verified.
 # fail_on = "vulnerable"
-# Pre-release handling: "exclude" | "include-always" | "include-if-current".
+# Pre-releases: "exclude" | "include-always" | "include-if-current".
 unstable = "exclude"
 
+# Each ecosystem can be switched off, or pointed at another registry:
+# [rust] [go] [npm] [python] [php] [dart] [csharp] [elixir] [jvm] [swift]
 [rust]
 enabled = true
 registry = "https://index.crates.io"
@@ -19,30 +21,42 @@ registry = "https://index.crates.io"
 enabled = true
 osv_batch_url = "https://api.osv.dev/v1/querybatch"
 
-# CI gating rules. Uncomment to enforce; the block is opt-in and gates nothing
-# until it exists. A `[policy]` block that is present but invalid fails the run
-# (exit 2) rather than being ignored, so a typo can never look like a passing
-# gate. Policy composes with `[global] fail_on`: either one can fail a build.
+# A gap you accept. It stops failing the run and is still printed as not verified.
+#
+# [[acknowledge]]
+# path = "android/build.gradle.kts"   # exactly as the tool prints it
+# package = "internal-fork"           # only for a gap about one package
+# reason = "Reviewed by hand each release"
+
+# An advisory you accept, until a date.
+#
+# [[accept]]
+# advisory = "GHSA-xxxx-xxxx-xxxx"
+# package = "left-pad"
+# reason = "Only used in the build"
+# expires = "2027-03-01"
+
+# Rules of your own. They apply whatever `fail_on` says, and a rule whose data is missing
+# is not met.
 #
 # [policy]
-# # Fail when a dependency carries an advisory scoring at or above this.
-# # Requires vulnerability scanning; combining it with `--no-vuln` exits 2.
+# # The highest CVSS score allowed is anything below this.
 # max_cvss = 7.0
-# # The same gate spelled as a band. Ignored when `max_cvss` is also set.
+# # The same as a word. Ignored when `max_cvss` is set.
 # fail_on_severity = "high"
-# # Fail when a dependency is more than this many major versions behind. Under
-# # 0.x the minor is the breaking axis, so 0.1 -> 0.9 counts as eight.
+# # An advisory with no score: "ignore" | "warn" | "fail" (default).
+# unrated_advisories = "fail"
+# # Major versions behind. Under 0.x the minor counts, so 0.1 to 0.9 is eight.
 # max_major_behind = 2
-# # Advisories with no CVSS score at all: "ignore" | "warn" (default) | "fail".
-# unrated_advisories = "warn"
-# # Packages that must not appear. Omit `ecosystem` to match every ecosystem.
-# denied_packages = [
-#   { ecosystem = "npm", name = "left-pad" },
-#   { name = "openssl-src" },
-# ]
+# # SPDX identifiers. Empty means licences are not checked.
+# allowed_licenses = ["MIT", "Apache-2.0"]
+# # A licence that cannot be read: "ignore" | "warn" | "fail" (default).
+# unknown_licenses = "fail"
+# # Without `ecosystem`, every ecosystem matches.
+# denied_packages = [{ ecosystem = "npm", name = "left-pad" }]
 #
 # [[policy.minimum_versions]]
 # ecosystem = "rust"
 # name = "openssl"
 # min_version = "0.10.64"
-# reason = "CVE-2023-xxxx fix"
+# reason = "Fixes a certificate check"

@@ -2,7 +2,7 @@
 //!
 //! The purity is the point — it is what lets every ecosystem be unit-tested
 //! without mocking, and it is the first bar a candidate ecosystem has to clear
-//! (see `docs/ECOSYSTEM-CANDIDATES.md`): a manifest that is a program rather than
+//! (see `docs/DESIGN.md`): a manifest that is a program rather than
 //! data cannot be read here.
 
 use crate::error::ParseError;

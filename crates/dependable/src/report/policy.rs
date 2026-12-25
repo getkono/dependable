@@ -581,7 +581,7 @@ impl Finding {
 pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
     let mut outcome = PolicyOutcome::default();
 
-    // SCOPE §A4 D5: a number beats a word, and the override is recorded rather
+    // A number beats a word, and the override is recorded rather
     // than applied in silence.
     if let (Some(score), Some(band)) = (policy.max_cvss, policy.fail_on_severity) {
         outcome.notes.push(format!(

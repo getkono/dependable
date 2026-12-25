@@ -2,8 +2,8 @@
 //! `reqwest` client.
 //!
 //! The trait shape assumes a registry that identifies a package by a single
-//! string and can return its complete version list — see
-//! `docs/ECOSYSTEM-CANDIDATES.md` for why that assumption is load-bearing.
+//! string and can return its complete version list. `docs/DESIGN.md` lists what else an
+//! ecosystem needs.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;

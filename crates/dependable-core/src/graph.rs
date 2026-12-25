@@ -695,7 +695,7 @@ fn index_roots(roots: &[usize]) -> HashMap<usize, usize> {
 /// Source is tested first because a member's name is not exclusive to it: a
 /// crate published to a registry may share the name of a crate in this
 /// workspace, and Cargo records both as separate packages. Only the one with no
-/// `source` is the member — which is the rule `docs/SCOPE.md` already states.
+/// `source` is the member.
 fn classify(name: &str, source: Option<&str>, workspace_names: &HashSet<String>) -> NodeKind {
     match source {
         None if workspace_names.contains(name) => NodeKind::Workspace,

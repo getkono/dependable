@@ -1,35 +1,27 @@
 # dependable
 
-Open-source CLI + Rust library for checking dependency versions and known
-vulnerabilities. Eleven ecosystems ship — Rust, npm, PyPI, Go, Deno/JSR, pnpm,
-Packagist, pub.dev, NuGet, Hex and Kotlin/Java on Maven Central — with Rust, npm and
-Python marked stable and the rest experimental. The table in
-[`README.md`](README.md) is authoritative for what ships and at what maturity; see
-[`docs/SCOPE.md`](docs/SCOPE.md) for what is deferred and why.
+Open-source CLI and Rust library that checks dependencies for known vulnerabilities,
+withdrawn releases and updates. [`README.md`](README.md) lists the supported ecosystems and
+their maturity, [`docs/WHY.md`](docs/WHY.md) says what this is for and is not,
+[`docs/DESIGN.md`](docs/DESIGN.md) how it works, and
+[`docs/VERIFICATION.md`](docs/VERIFICATION.md) what has been checked.
+
+**The rule everything serves:** exit 0 means everything was verified. Code that skips,
+drops or fails to read something records a `Gap` (`dependable_core::coverage`). It never
+only logs, and never assumes the thing was fine.
 
 ## Workspace
 
-- **`dependable-core`** (`crates/dependable-core`) — pure, **IO-free** core: takes
-  `&str` manifest content, returns plain data. **No filesystem, no network, no async.**
-- **`dependable-fetch`** (`crates/dependable-fetch`) — the **high-level library** and
-  public end-to-end entry point: the `Checker` (parse → fetch → evaluate → OSV scan)
-  plus async IO (crates.io sparse index, OSV client, moka cache). Depends on and
-  re-exports `dependable-core`, so external consumers (e.g. an IDE) need only this crate.
-- **`dependable-report`** (`crates/dependable-report`) — the report and policy layer:
-  HTML rendering (minijinja), SARIF v2.1.0, the SPDX license evaluator, and the
-  `[policy]` engine. Pure like the core: it takes the finished report model and
-  returns bytes, so it holds no IO of its own. A library only — it ships no binary.
-- **`dependable-tui`** (`crates/dependable-tui`) — the interactive terminal UI
-  (ratatui). Holds no IO of its own: it drives `dependable-fetch`. Its `App` state
-  machine is free of both IO and ratatui, which is what makes navigation, search,
-  and the loading states testable without a terminal.
-- **`dependable`** (`crates/dependable`) — the CLI binary (clap); a thin wrapper over
-  `dependable-fetch` that owns only discovery, config, output, fix, and exit codes. The
-  `tree` command renders the workspace dependency graph offline via
-  `dependable_fetch::build_workspace_graph` (no `Checker`, no network).
+- **`dependable-core`** — pure and **IO-free**: takes `&str`, returns plain data. **No
+  filesystem, no network, no async.**
+- **`dependable-fetch`** — the library other programs use: discovery, registries, the
+  advisory engine and the `Checker`. Re-exports `dependable-core`.
+- **`dependable-tui`** — the terminal UI (ratatui). Does no IO of its own. Its `App` state
+  machine is free of ratatui too, so it is testable without a terminal.
+- **`dependable`** — the CLI: config, gates, output, `fix`, exit codes. HTML, SARIF and the
+  `[policy]` engine live in `src/report/`, behind the default `report` feature.
 
-Five crates, published to crates.io in dependency order:
-core → report → fetch → tui → dependable.
+Four crates, published in dependency order: core → fetch → tui → dependable.
 
 ## Quality
 

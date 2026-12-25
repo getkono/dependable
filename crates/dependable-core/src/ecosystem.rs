@@ -35,7 +35,7 @@ pub enum BareVersion {
 /// against. Which languages that adds up to is a wider question than this enum —
 /// `deno.json` and `pnpm-workspace.yaml` are both [`Ecosystem::Npm`] — so the
 /// **Supported languages** table in `README.md` is authoritative for status, and
-/// `docs/ECOSYSTEM-CANDIDATES.md` records what a new variant has to clear.
+/// `docs/DESIGN.md` says what a new variant needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Ecosystem {

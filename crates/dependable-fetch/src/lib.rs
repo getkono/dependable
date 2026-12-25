@@ -9,10 +9,10 @@
 //! [`Checker`] is the entry point; [`CratesIoFetcher`]/[`OsvClient`] remain public
 //! for callers who want to compose the low-level pieces by hand.
 //!
-//! Only direct registry dependencies are checked: local/git/workspace deps are
-//! skipped, names are deduplicated before fetching, and transitive deps are never
-//! queried. The design routes per [`Ecosystem`], so adding registries (npm, PyPI,
-//! Go, …) is additive.
+//! [`Checker::check_manifest`] judges what a manifest declares;
+//! [`Checker::check_lockfile`] scans every package a lockfile installs. What neither could
+//! verify is in the result's [`coverage`](core::coverage), and a caller that ignores it
+//! will report skipped packages as clean.
 //!
 //! # Example
 //!
