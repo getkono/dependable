@@ -11,7 +11,7 @@
 //! via [`GraphSource::Manifests`]. Members keep the version their manifest
 //! declares. A dependency's version is normally unknown — a manifest declares a
 //! constraint, not a resolution — except where the constraint names exactly one
-//! release, which [`declared_pin`] reads off it.
+//! release, which `declared_pin` reads off it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};

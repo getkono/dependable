@@ -47,7 +47,7 @@
 //! `<project>`, or else under the `<parent>` element Maven inherits them from — so
 //! they resolve with no IO, and the sibling-module idiom
 //! `<groupId>${project.groupId}</groupId>` names the same coordinate the sibling's
-//! own POM is named by (see [`own_field`]). A version read that way is checked but
+//! own POM is named by (see `own_field`). A version read that way is checked but
 //! never rewritten: its line is the project's own `<version>`, not the
 //! dependency's.
 //!

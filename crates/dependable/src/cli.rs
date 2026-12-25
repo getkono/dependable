@@ -445,7 +445,7 @@ impl From<UnstableFilter> for dependable_fetch::UnstableFilter {
 /// Aliases (`kotlin`, `java`, `deno`, `nuget`) are deliberately absent: every
 /// accepted string is a permanent compatibility surface, and an alias would
 /// outlive the variant it names if an ecosystem later splits — `deno` would go
-/// on meaning [`Npm`](Ecosystem::Npm) after a Deno variant existed. Aliases are
+/// on meaning `Npm` after a Deno variant existed. Aliases are
 /// additive and cheap to add later; they are not removable.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
 pub enum EcosystemArg {

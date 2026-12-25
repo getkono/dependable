@@ -76,7 +76,7 @@ run = "cargo fmt --all --check"
 
 [tasks.lint]
 description = "Lint with clippy, treating warnings as errors"
-run = "cargo clippy --workspace --all-targets -- -D warnings"
+run = ["cargo clippy --workspace --all-targets -- -D warnings", "RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps"]
 
 [tasks.check]
 description = "Type-check the whole workspace"

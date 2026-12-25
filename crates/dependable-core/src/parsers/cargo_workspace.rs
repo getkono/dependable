@@ -2,7 +2,7 @@
 //! manifest's own `[package] name`.
 //!
 //! Member globs are returned **raw** — glob expansion needs the filesystem and
-//! is done in the IO layer ([`dependable_fetch`]). These readers only turn
+//! is done in the IO layer (`dependable_fetch`). These readers only turn
 //! `&str` manifest content into plain data.
 
 use std::collections::BTreeMap;

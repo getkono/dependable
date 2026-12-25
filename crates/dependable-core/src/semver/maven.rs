@@ -239,7 +239,7 @@ fn strip_leading_zeros(token: &str) -> &str {
 ///
 /// A version flavours on its **whole trailing run of non-numeric tokens**, when
 /// every token in that run is a word Maven's own order does not rank
-/// ([`qualifier_alias`] recognizes those, so `6.4.4.Final`, `1.0-rc1`, and
+/// (`qualifier_alias` recognizes those, so `6.4.4.Final`, `1.0-rc1`, and
 /// `1.0-SNAPSHOT` all flavour as `None`). The run and not its last token, because
 /// `com.google.inject:guice` publishes `2.0` beside `2.0-no_aop`: reading only
 /// `aop` would name a word no artifact is spelled with, and — worse — would leave
@@ -312,7 +312,7 @@ fn release_len(tokens: &[String]) -> usize {
 ///
 /// Releases are grouped by their [`maven_to_semver`] translation, so `1.0` and
 /// `1.0.0` — one version in Maven's order — are one release here too. The flavour
-/// is cut off that key by the same [`release_len`] boundary [`flavour_of`] reads
+/// is cut off that key by the same `release_len` boundary `flavour_of` reads
 /// the word from, so a multi-word flavour (`2.0-no_aop`) groups with the plain
 /// release it is a variant of rather than sitting alone in a group of one.
 #[must_use]
@@ -343,7 +343,7 @@ pub fn partitioning_flavours<'a>(versions: impl IntoIterator<Item = &'a str>) ->
 /// `8.0.0.Beta1`, `5.3.0.RC1`) and abbreviates the words (`2.0-M1`, `2.0-CR1`,
 /// `2.0-a1`), so no fixed set of `-alpha`-style suffixes finds them. Tokenizing the
 /// way Maven does and canonicalizing each qualifier word through
-/// [`qualifier_alias`] finds every spelling of one, and only in qualifier position:
+/// `qualifier_alias` finds every spelling of one, and only in qualifier position:
 /// `9.4.51.v20230217` is a dated build of a release, not a milestone.
 #[must_use]
 pub fn is_prerelease(version: &str) -> bool {

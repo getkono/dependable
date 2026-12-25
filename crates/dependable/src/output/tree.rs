@@ -1,7 +1,7 @@
 //! Dependency-tree rendering: cargo-tree-style ASCII, a JSON graph, and DOT.
 //!
 //! The pure [`DependencyGraph`] does the traversal; this module only turns the
-//! resulting [`Tree`]/graph into text. Color is TTY-aware via `owo-colors`.
+//! resulting `Tree`/graph into text. Color is TTY-aware via `owo-colors`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;

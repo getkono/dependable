@@ -434,7 +434,7 @@ fn adoptable_from(lockfile: LockfileKind, dir: &Path, own_dir: &Path) -> bool {
 /// is about this manifest.
 ///
 /// A lockfile that is a dependency source rather than an annotation is accepted only
-/// from the manifest's own directory; see [`adoptable_from`].
+/// from the manifest's own directory; see `adoptable_from`.
 #[must_use]
 pub fn locate_lockfile(manifest: &Path, kind: ManifestKind) -> Option<(PathBuf, LockfileKind)> {
     let candidates = kind.lockfiles();

@@ -9,7 +9,7 @@
 //!
 //! The decision is made by *translation*, not by a per-ecosystem table of
 //! spellings: the constraint goes through the same
-//! [`to_semver_constraint`](crate::semver::to_semver_constraint) every version
+//! [`to_semver_constraint`] every version
 //! check already uses, and it is a pin exactly when that translation is a single
 //! `=` comparator at full precision *and* the declared literal is itself a
 //! `semver::Version`. Nothing here invents a reading an ecosystem's translator does

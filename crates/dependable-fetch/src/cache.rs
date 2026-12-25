@@ -1,5 +1,5 @@
 //! Caching layers. An in-process TTL cache (moka) sits in front of a persistent
-//! on-disk cache ([`DiskCache`]): a moka miss consults the disk before the network,
+//! on-disk cache (`DiskCache`): a moka miss consults the disk before the network,
 //! so repeat and CI runs avoid re-fetching registry version lists.
 
 use std::collections::hash_map::DefaultHasher;

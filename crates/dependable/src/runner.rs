@@ -1649,7 +1649,7 @@ const TEMPLATE_DIR: &str = "dependable-templates";
 /// Effective settings for `dependable report`.
 ///
 /// A focused resolver beside [`resolve_check_settings`] rather than a coercion of
-/// [`ReportArgs`] into [`CheckArgs`]: `report` deliberately has no `--fail-on`,
+/// `ReportArgs` into [`CheckArgs`]: `report` deliberately has no `--fail-on`,
 /// `--unstable`, `--format`, or `--ecosystem`, and inventing values for them
 /// would be worse than twenty honest lines.
 #[cfg(feature = "report")]
@@ -1950,7 +1950,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
 
 /// Lockfile notices for one manifest, as document notes.
 ///
-/// The same notices [`Engine::check_manifest`] prints to stderr; a reader of the
+/// The same notices `Engine::check_manifest` prints to stderr; a reader of the
 /// document has no access to that console.
 #[cfg(feature = "report")]
 fn lockfile_notes(manifest: &Path) -> Vec<String> {
