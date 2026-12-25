@@ -89,7 +89,7 @@ struct SummaryDto {
     /// nothing failed, nothing was asked.
     undetermined: usize,
     /// How many manifests had their dependency list go unread — a `Package.swift`
-    /// with no readable `Package.resolved` beside it.
+    /// that may declare dependencies, with no readable `Package.resolved` beside it.
     ///
     /// The key that separates "read nothing" from "genuinely empty". Every other
     /// count here tallies rows that were read, so a manifest nothing was read from

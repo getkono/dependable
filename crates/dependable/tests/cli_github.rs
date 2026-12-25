@@ -259,7 +259,7 @@ fn quiet_empties_stdout_but_keeps_the_annotations() {
 /// A `Package.swift` is a Swift program, so it declares nothing readable. The
 /// pins are the dependency list, and every versioned one is `Undetermined`:
 /// Swift publishes no registry, so no currency can be established for any of them.
-const PACKAGE_SWIFT: &str = "// swift-tools-version:5.10\nimport PackageDescription\n\nlet package = Package(name: \"SampleApp\")\n";
+const PACKAGE_SWIFT: &str = "// swift-tools-version:5.10\nimport PackageDescription\n\nlet package = Package(name: \"SampleApp\", dependencies: [.package(url: \"https://github.com/apple/swift-nio.git\", from: \"2.65.0\")])\n";
 
 /// Two `remoteSourceControl` pins carrying versions — two `Undetermined` rows,
 /// and not one row of any other status.

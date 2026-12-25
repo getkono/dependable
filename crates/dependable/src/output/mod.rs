@@ -32,7 +32,8 @@ pub struct ManifestReport {
     ///
     /// Only a SwiftPM project can set this: a `Package.swift` is a program this
     /// tool declines to read, so with no readable `Package.resolved` beside it
-    /// there is no dependency list at all. `--fail-on any` reads it, because
+    /// there is no dependency list at all, unless the package cannot declare a
+    /// dependency in the first place. `--fail-on any` reads it, because
     /// "nothing was found wrong" and "nothing was looked at" must not share an
     /// exit code.
     pub dependencies_unread: bool,

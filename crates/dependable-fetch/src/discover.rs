@@ -21,8 +21,8 @@ use std::path::{Path, PathBuf};
 
 use dependable_core::{
     DependencyKind, Ecosystem, Gap, GapKind, Item, LockfileKind, ManifestKind,
-    UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, parse, parse_lockfile,
-    setup_declares_nothing,
+    UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, package_swift_declares_nothing,
+    parse, parse_lockfile, setup_declares_nothing,
 };
 
 /// Directories never descended into during discovery: build output, vendored
@@ -731,6 +731,10 @@ impl std::fmt::Display for LockfileNotice {
 /// binary `bun.lockb`), and one we do read that will not parse. Only the
 /// manifest's own directory is searched — a file further up governs a different
 /// project, and blaming this one for it would be noise.
+///
+/// A `Package.resolved` that is absent is reported too, since it is the dependency list
+/// itself, unless no manifest of the package can declare a dependency
+/// ([`package_swift_declares_nothing`]): SwiftPM writes none for such a package.
 #[must_use]
 pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNotice> {
     let Some(dir) = manifest.parent() else {
@@ -758,14 +762,21 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
             // what the project depends on. A missing *source* is: the manifest
             // beside it is a program this tool declines to read, so with the file
             // absent the dependency list is not short, it is unknown, and a run
-            // that reports no findings has established nothing whatsoever.
-            if source {
+            // that reports no findings has established nothing whatsoever. Unless that
+            // program cannot declare one, when no such file would be written.
+            if source && !swift_package_declares_nothing(manifest, dir) {
                 notices.push(LockfileNotice {
                     reason: format!(
                         "is not here, and {} is a program rather than a list of \
                          dependencies, so no dependency of this project could be \
                          determined: a run that reports nothing has not established that \
-                         there is nothing to report. `swift package resolve` writes one.",
+                         there is nothing to report. `swift package resolve` writes one for a \
+                         package with remote dependencies. SwiftPM writes no \
+                         Package.resolved when nothing is pinned, for example when every \
+                         dependency is a local path: an `[[acknowledge]]` entry covers \
+                         such a package. The file never lists a remote \
+                         `.binaryTarget(url:)`: neither the command nor an \
+                         acknowledgement verifies what one downloads.",
                         manifest
                             .file_name()
                             .map_or_else(|| "the manifest".into(), |n| n.to_string_lossy())
@@ -809,6 +820,35 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
     }
 
     notices
+}
+
+/// Whether the Swift package of `manifest`, in `dir`, cannot declare a dependency.
+///
+/// SwiftPM reads a `Package@swift-*.swift` in place of `Package.swift` on the versions it
+/// names, so every one of them has to declare nothing. Whatever cannot be read may
+/// declare something.
+fn swift_package_declares_nothing(manifest: &Path, dir: &Path) -> bool {
+    let declares_nothing = |path: &Path| {
+        std::fs::read_to_string(path).is_ok_and(|content| package_swift_declares_nothing(&content))
+    };
+    // The parent of a bare file name is empty, which is not a directory to list.
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    declares_nothing(manifest)
+        && std::fs::read_dir(dir).is_ok_and(|mut entries| {
+            entries.all(|entry| {
+                entry.is_ok_and(|entry| {
+                    // Lowercased, for the file systems that ignore case.
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    let is_manifest =
+                        name.starts_with("package@swift-") && name.ends_with(".swift");
+                    !is_manifest || declares_nothing(&entry.path())
+                })
+            })
+        })
 }
 
 /// Report manifests under `root` that are recognised but cannot be read, for the
@@ -1022,6 +1062,60 @@ mod tests {
         assert!(
             lockfile_notices(&root.join("Cargo.toml"), ManifestKind::CargoToml).is_empty(),
             "a missing Cargo.lock costs a locked version, not a dependency list"
+        );
+    }
+
+    const BARE_SWIFT: &str = "// swift-tools-version:6.0\nimport PackageDescription\n\
+        let package = Package(name: \"A\", targets: [.target(name: \"A\")])\n";
+    const SWIFT_WITH_DEPENDENCY: &str = "// swift-tools-version:5.9\n\
+        import PackageDescription\nlet package = Package(name: \"A\", dependencies: \
+        [.package(url: \"https://example.com/b.git\", from: \"1.0.0\")])\n";
+
+    /// SwiftPM writes no `Package.resolved` when it has nothing to pin, so demanding one
+    /// of a package that cannot declare a dependency demands what cannot exist.
+    #[test]
+    fn a_swift_package_that_declares_nothing_needs_no_package_resolved() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("Package.swift");
+        write(&manifest, BARE_SWIFT);
+        write(&dir.path().join("Package@swift-5.9.swift"), BARE_SWIFT);
+        assert_eq!(
+            lockfile_notices(&manifest, ManifestKind::PackageSwift),
+            Vec::new()
+        );
+    }
+
+    /// SwiftPM reads `Package@swift-*.swift` instead of `Package.swift` on the versions
+    /// it names, so each of them has to declare nothing too.
+    #[test]
+    fn a_version_specific_swift_manifest_can_keep_the_notice() {
+        for name in ["Package@swift-5.swift", "Package@swift-5.9.1.swift"] {
+            for content in [SWIFT_WITH_DEPENDENCY.as_bytes(), b"\xff\xfe"] {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let manifest = dir.path().join("Package.swift");
+                write(&manifest, BARE_SWIFT);
+                std::fs::write(dir.path().join(name), content).expect("write");
+                let notices = lockfile_notices(&manifest, ManifestKind::PackageSwift);
+                assert_eq!(notices.len(), 1, "{name}: {notices:?}");
+                assert!(notices[0].dependency_list_unread);
+            }
+        }
+    }
+
+    #[test]
+    fn a_swift_manifest_that_cannot_be_read_keeps_the_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = dir.path().join("Package.swift");
+        assert_eq!(
+            lockfile_notices(&manifest, ManifestKind::PackageSwift).len(),
+            1,
+            "there is no manifest"
+        );
+        std::fs::write(&manifest, [BARE_SWIFT.as_bytes(), b"\xff"].concat()).expect("write");
+        assert_eq!(
+            lockfile_notices(&manifest, ManifestKind::PackageSwift).len(),
+            1,
+            "the manifest is not text"
         );
     }
 
