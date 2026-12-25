@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dependable_core::semver::has_version_order;
 use dependable_core::{Ecosystem, GapKind, result::Advisory};
@@ -33,6 +33,11 @@ const MAX_BATCH: usize = 200;
 
 /// How long one request may take, in place of the shared client's shorter limit.
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long after OSV failed every attempt a new request is refused without asking.
+///
+/// A run asks once per file, and each would otherwise wait out the same dead server.
+const COOL_DOWN: Duration = Duration::from_secs(60);
 
 /// Pages followed for one batch. Reaching it is an error, never a partial answer.
 const MAX_PAGES: usize = 100;
@@ -82,6 +87,8 @@ struct Live {
     batch_url: String,
     answers: Cache<Ask, Arc<Vec<VulnRef>>>,
     disk: Option<PathBuf>,
+    /// When OSV last failed every attempt, and how.
+    down: Mutex<Option<(Instant, String)>>,
 }
 
 /// What a source holds about one query. `None` is "it was never asked".
@@ -108,6 +115,7 @@ impl OsvClient {
                 .max_capacity(100_000)
                 .build(),
             disk: None,
+            down: Mutex::default(),
         }))
     }
 
@@ -160,7 +168,16 @@ impl OsvClient {
             })
             .collect();
         let evidence = match &self.source {
-            Source::Live(live) => self.fetch(live, &queries).await?,
+            Source::Live(live) => {
+                live.is_up()?;
+                let fetched = self.fetch(live, &queries).await;
+                if let Err(error) = &fetched
+                    && error.is_transient()
+                {
+                    *live.down() = Some((Instant::now(), error.to_string()));
+                }
+                fetched?
+            }
             Source::Replay(snapshot) => queries.iter().map(|q| recall(snapshot, q)).collect(),
         };
         Ok(queries
@@ -362,6 +379,19 @@ fn judge(query: &OsvQuery, evidence: Evidence) -> Answer {
 }
 
 impl Live {
+    fn down(&self) -> MutexGuard<'_, Option<(Instant, String)>> {
+        self.down.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn is_up(&self) -> Result<(), FetchError> {
+        match &*self.down() {
+            Some((at, error)) if at.elapsed() < COOL_DOWN => {
+                Err(FetchError::Osv(format!("not asked again after: {error}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Ask one batch, following every page, and return the answers in order.
     async fn post(&self, asks: Vec<Ask>) -> Result<Vec<Vec<VulnRef>>, FetchError> {
         let mut out: Vec<Vec<VulnRef>> = asks.iter().map(|_| Vec::new()).collect();

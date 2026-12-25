@@ -1374,3 +1374,20 @@ fn a_scanned_projects_npmrc_cannot_read_the_environment() {
     let (_, stderr, code) = from(&elsewhere);
     assert_eq!(code, 2, "the variable was filled in: {stderr}");
 }
+
+#[test]
+fn a_glob_that_matches_nothing_fails_and_an_unused_ecosystem_does_not() {
+    let (_tmp, dir) = workdir("nothing_matches");
+    fs::write(dir.join("package.json"), "{}").unwrap();
+    let check = |extra: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+        command.arg("check").arg(&dir).args(extra);
+        command.env_remove("DEPENDABLE_FAIL_ON");
+        outcome(&command.output().unwrap())
+    };
+    let (_, stderr, code) = check(&["--manifest-glob", "packges/*/package.json"]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("no manifest matched packges/"), "{stderr}");
+    let (_, stderr, code) = check(&["--ecosystem", "go"]);
+    assert_eq!(code, 0, "{stderr}");
+}

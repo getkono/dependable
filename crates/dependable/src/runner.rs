@@ -2070,14 +2070,20 @@ fn collect_manifests(
         .filter(|manifest| set.is_match(output::posix(&relative_to(&root, manifest))))
         .cloned()
         .collect();
-    if kept.is_empty() && !found.is_empty() {
-        // Say what was searched, not just that the answer was empty.
-        eprintln!(
-            "no manifest matched {} (searched {} manifest{} up to --depth {depth})",
-            globs.join(", "),
-            found.len(),
-            if found.len() == 1 { "" } else { "s" }
-        );
+    // A pattern that picks nothing is more likely mistyped than meant. An ecosystem the
+    // repository does not use is not a mistake: a CI matrix asks for each in turn.
+    if kept.is_empty() && (ecosystems.is_empty() || !found.is_empty()) {
+        gaps.push(Gap::new(
+            GapKind::PathMissing,
+            root.display().to_string(),
+            // Say what was searched, not just that the answer was empty.
+            format!(
+                "no manifest matched {} (searched {} manifest{} up to --depth {depth})",
+                globs.join(", "),
+                found.len(),
+                if found.len() == 1 { "" } else { "s" }
+            ),
+        ));
     }
     // A glob picks manifests. The lockfiles that come with it are the ones governing them.
     Ok(Selection {
@@ -2159,9 +2165,9 @@ fn ecosystem_names(ecosystems: &[Ecosystem]) -> String {
 /// without [`collect_manifests`] reporting back which filter emptied the set,
 /// and that return type is deliberately still `Vec<PathBuf>`.
 ///
-/// Either way the exit code is 0 — an empty selection is an answer, not a tool
-/// error, and a per-ecosystem CI matrix job must not fail on the ecosystems a
-/// repository does not use.
+/// This line changes no exit code: a repository may well have no dependencies, and a
+/// per-ecosystem CI matrix job must not fail on the ecosystems a repository does not
+/// use. An empty folder and a glob that matched nothing are gaps, reported as such.
 fn report_no_manifests(ecosystems: &[Ecosystem]) {
     if ecosystems.is_empty() {
         eprintln!("No supported manifests found.");

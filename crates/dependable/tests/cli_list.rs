@@ -439,10 +439,23 @@ fn an_empty_selection_is_an_empty_document_not_empty_stdout() {
 
     // The other way a selection empties: the glob path, which prints its own
     // diagnostic and reached the same byte-empty stdout.
-    let globbed = list_json(&npm, &["--manifest-glob", "nope/*"]);
+    // A glob that matches nothing is a mistake, so the document comes with exit code 2.
+    let path = npm.to_str().expect("utf-8 path");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args([
+            "list",
+            path,
+            "--format",
+            "json",
+            "--manifest-glob",
+            "nope/*",
+        ])
+        .output()
+        .expect("run dependable");
+    assert_eq!(output.status.code(), Some(2));
+    let globbed: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
     assert_eq!(globbed["summary"]["projects"], 0);
 
-    let path = npm.to_str().expect("utf-8 path");
     for format in ["table", "text"] {
         assert!(
             run(&["list", path, "--format", format, "--ecosystem", "rust"]).is_empty(),

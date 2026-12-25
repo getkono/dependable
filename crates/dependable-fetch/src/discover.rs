@@ -104,7 +104,16 @@ pub fn discover(root: &Path, max_depth: usize, enabled: impl Fn(Ecosystem) -> bo
     // Canonicalized once here rather than per unreadable file: it is the bound the
     // supersession walk stops at, and it is the same answer every time.
     let scan_root = std::fs::canonicalize(root).ok();
-    if scan_root.is_some() {
+    // What a CI job without a checkout step sees, which must not read as a clean project.
+    let is_empty = std::fs::read_dir(root)
+        .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() == ".git")));
+    if is_empty {
+        found.gaps.push(Gap::new(
+            GapKind::PathMissing,
+            label(root),
+            "this folder is empty",
+        ));
+    } else if scan_root.is_some() {
         walk(
             root,
             scan_root.as_deref(),
@@ -871,6 +880,16 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let found = discover(&dir.path().join("nope"), 3, |_| true);
         assert_eq!(found.gaps[0].kind, GapKind::PathMissing);
+    }
+
+    #[test]
+    fn an_empty_root_is_a_gap_and_one_without_dependencies_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let found = discover(dir.path(), 3, |_| true);
+        assert_eq!(found.gaps[0].kind, GapKind::PathMissing);
+        std::fs::write(dir.path().join("README.md"), "").unwrap();
+        assert!(discover(dir.path(), 3, |_| true).gaps.is_empty());
     }
 
     #[cfg(unix)]

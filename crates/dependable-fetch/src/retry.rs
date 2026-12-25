@@ -31,9 +31,18 @@ where
     Fut: Future<Output = Result<T, FetchError>>,
 {
     let mut delay = BASE_DELAY;
+    let mut timed_out = false;
     for attempt in 1..MAX_ATTEMPTS {
         match operation().await {
+            // Each of these already cost a full time limit, so a server that never
+            // answers gets a second chance and no third.
+            Err(FetchError::Http(error))
+                if error.is_timeout() && !error.is_connect() && timed_out =>
+            {
+                return Err(FetchError::Http(error));
+            }
             Err(error) if error.is_transient() => {
+                timed_out |= matches!(&error, FetchError::Http(e) if e.is_timeout());
                 tracing::debug!(attempt, %error, "transient fetch failure; retrying");
                 tokio::time::sleep(delay).await;
                 delay *= 3;
@@ -121,5 +130,22 @@ mod tests {
         .await;
         assert!(matches!(result, Err(FetchError::Status { code: 429, .. })));
         assert_eq!(calls.load(Ordering::SeqCst), MAX_ATTEMPTS);
+    }
+
+    /// A server that takes the request and never answers is asked twice, not four times.
+    #[tokio::test]
+    async fn a_server_that_never_answers_is_asked_twice() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let calls = AtomicU32::new(0);
+        let result: Result<(), _> = with_retry(|| async {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let request = reqwest::Client::new().get(&url);
+            request.timeout(Duration::from_millis(100)).send().await?;
+            Ok(())
+        })
+        .await;
+        assert!(matches!(result, Err(FetchError::Http(e)) if e.is_timeout()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

@@ -5,7 +5,6 @@ use serde_json::{Map, Value};
 
 use crate::error::ParseError;
 use crate::parsers::json_scan::JsonStringValue;
-use crate::parsers::position::line_starts;
 
 /// Deeper than any real lockfile, and shallow enough that nothing walking the result
 /// can exhaust the stack.
@@ -84,7 +83,13 @@ pub(crate) fn strings(content: &str) -> Result<Vec<JsonStringValue>, ParseError>
         0
     };
     let text = &content[bom..];
-    let starts = line_starts(text);
+    // YAML also ends a line at a lone carriage return.
+    let bytes = text.as_bytes();
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain((1..=bytes.len()).filter(|&at| {
+            bytes[at - 1] == b'\n' || (bytes[at - 1] == b'\r' && bytes.get(at) != Some(&b'\n'))
+        }))
+        .collect();
     let offset = |line: usize, column: usize| {
         let start = starts.get(line - 1).copied().unwrap_or(text.len());
         let rest = &text[start..];
@@ -111,7 +116,9 @@ pub(crate) fn strings(content: &str) -> Result<Vec<JsonStringValue>, ParseError>
                 }
                 let quoted = matches!(style, ScalarStyle::SingleQuoted | ScalarStyle::DoubleQuoted);
                 let start = offset(span.start.line(), span.start.col()) + usize::from(quoted);
-                let verbatim = text[start..].starts_with(value.as_ref());
+                let verbatim = text
+                    .get(start..)
+                    .is_some_and(|rest| rest.starts_with(value.as_ref()));
                 out.push(JsonStringValue {
                     path: path.iter().flatten().cloned().collect(),
                     content_start: bom + start,
@@ -170,6 +177,17 @@ mod tests {
                 json!({"b": {"c": ["x", "y"]}, "d": ""})
             ]
         );
+    }
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line() {
+        let text = "a: 1\rb: \"2\"\r\nc: 3";
+        let found: Vec<_> = strings(text)
+            .unwrap()
+            .iter()
+            .map(|s| text[s.content_start..s.content_end].to_owned())
+            .collect();
+        assert_eq!(found, ["1", "2", "3"]);
     }
 
     #[test]

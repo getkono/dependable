@@ -341,6 +341,11 @@ impl Scanner<'_> {
             match self.bytes[j] {
                 b'\\' => {
                     escaped = true;
+                    let known = self
+                        .bytes
+                        .get(j + 1)
+                        .is_some_and(|c| b"\"\\/bfnrtu".contains(c));
+                    self.well_formed &= known;
                     // A trailing backslash, or one before a multi-byte character, must
                     // not carry `j` past the end or onto a continuation byte — the
                     // `src[..j]` slice below would panic on either.
@@ -364,7 +369,11 @@ impl Scanner<'_> {
                         escaped,
                     });
                 }
-                _ => j += 1,
+                // JSON writes a line break as `\n`. A real one means a quote is missing.
+                c => {
+                    self.well_formed &= c >= b' ';
+                    j += 1;
+                }
             }
         }
         self.i = self.bytes.len();
@@ -713,6 +722,13 @@ mod tests {
 
     /// The signal a reader of a file that *is* a dependency list depends on: a
     /// document that did not scan to its end must not pass as one that did.
+    #[test]
+    fn a_string_broken_across_lines_is_not_json() {
+        assert!(!scan_document("{\"a\": \"1\n2\"}").well_formed);
+        assert!(!scan_document(r#"{"a": "\q"}"#).well_formed);
+        assert!(scan_document(r#"{"a": "\u0040x\n"}"#).well_formed);
+    }
+
     #[test]
     fn well_formedness_separates_a_whole_document_from_a_prefix() {
         let src = r#"{ "a": [1, 2, {"b": "c"}], "d": null, "e": true }"#;

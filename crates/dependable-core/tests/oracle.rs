@@ -1,4 +1,5 @@
-//! Ranges and versions are judged as npm's `semver` and Python's `packaging` judge them.
+//! Ranges and versions are judged as npm's `semver`, Python's `packaging` and
+//! Go's `x/mod` judge them.
 //!
 //! The `.tsv` files are those libraries' own answers; the scripts beside them say how to
 //! make them again.
@@ -75,6 +76,27 @@ fn python_specifiers_and_versions_match_packaging() {
             if constraint.contains(&version.parse().unwrap()) != (expected == "+") {
                 wrong.push(format!("`{text}` {answer}"));
             }
+        }
+    }
+    agree(&wrong, asked);
+}
+
+#[test]
+fn go_versions_match_the_go_toolchain() {
+    let (mut wrong, mut asked) = (Vec::new(), 0);
+    for line in include_str!("oracle/go.tsv").lines() {
+        let [a, expected, b] = line.split('\t').collect::<Vec<_>>()[..] else {
+            panic!("{line}");
+        };
+        asked += 1;
+        let order = match compare_versions(Ecosystem::Go, a, b) {
+            Some(Ordering::Less) => "<",
+            Some(Ordering::Greater) => ">",
+            Some(Ordering::Equal) => "=",
+            None => "?",
+        };
+        if order != expected {
+            wrong.push(format!("{a} {expected} {b}, not {order}"));
         }
     }
     agree(&wrong, asked);

@@ -483,3 +483,19 @@ async fn live_go_matching_agrees_with_osv() {
     )
     .await;
 }
+
+/// A run asks once per file, and must not wait out the same dead server each time.
+#[tokio::test]
+async fn a_dead_server_is_not_asked_again_at_once() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let client = client(&server);
+    assert!(client.check(&[time()]).await.is_err());
+    let asked = server.received_requests().await.unwrap().len();
+    let error = client.check(&[time()]).await.unwrap_err().to_string();
+    assert!(error.contains("503"), "{error}");
+    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+}
