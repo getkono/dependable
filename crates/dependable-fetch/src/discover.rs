@@ -763,7 +763,7 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
             // beside it is a program this tool declines to read, so with the file
             // absent the dependency list is not short, it is unknown, and a run
             // that reports no findings has established nothing whatsoever. Unless that
-            // program names no way to declare one, when no such file would be written.
+            // program cannot declare one, when no such file would be written.
             if source && !swift_package_declares_nothing(manifest, dir) {
                 notices.push(LockfileNotice {
                     reason: format!(
@@ -774,7 +774,9 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
                          package with remote dependencies. SwiftPM writes no \
                          Package.resolved when nothing is pinned, for example when every \
                          dependency is a local path: an `[[acknowledge]]` entry covers \
-                         such a package.",
+                         such a package. The file never lists a remote \
+                         `.binaryTarget(url:)`: neither the command nor an \
+                         acknowledgement verifies what one downloads.",
                         manifest
                             .file_name()
                             .map_or_else(|| "the manifest".into(), |n| n.to_string_lossy())

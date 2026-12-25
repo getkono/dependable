@@ -816,7 +816,30 @@ fn a_swift_package_that_may_declare_a_dependency_still_fails_without_a_package_r
         "{BARE}package.targets.append(.binaryTarget(\n    name: \"B\",\n    \
          url: \"https://example.com/b.zip\",\n    checksum: \"00\"))\n"
     );
+    let reference = format!(
+        "{BARE}let remote: (String, String, String) -> Target = Target.binaryTarget\n\n/* x */\n"
+    );
+    let extension = format!(
+        "{BARE}extension Package {{ typealias D = Dependency }}\nextension Package.D {{\n    \
+         static func make(_ url: String, _ r: Requirement) -> Package.D {{\n        \
+         let f: (String, Requirement) -> Package.D = package; return f(url, r)\n    }}\n}}\n\
+         package.dependencies.append(Package.D.make(\"https://example.com/b.git\", .branch(\"main\")))\n"
+    );
+    let internal = format!(
+        "@_spi(PackageDescriptionInternal) {}package.targets.append(Target(name: \"B\", \
+         url: \"https://example.com/b.zip\", type: .binary, packageAccess: false, checksum: \"00\"))\n",
+        BARE.trim_start_matches("// swift-tools-version:6.0\n")
+    );
     for (name, files) in [
+        (
+            "swift_reference",
+            vec![("Package.swift", reference.as_str())],
+        ),
+        (
+            "swift_extension",
+            vec![("Package.swift", extension.as_str())],
+        ),
+        ("swift_internal", vec![("Package.swift", internal.as_str())]),
         ("swift_loop", vec![("Package.swift", looped)]),
         ("swift_if", vec![("Package.swift", conditional.as_str())]),
         ("swift_comment", vec![("Package.swift", commented.as_str())]),
@@ -835,6 +858,7 @@ fn a_swift_package_that_may_declare_a_dependency_still_fails_without_a_package_r
             "`swift package resolve`",
             "writes no Package.resolved when nothing is pinned",
             "`[[acknowledge]]`",
+            "never lists a remote `.binaryTarget(url:)`",
         ] {
             assert!(stderr.contains(part), "{name}, {part}: {stderr}");
         }
