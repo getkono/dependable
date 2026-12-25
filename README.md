@@ -147,14 +147,17 @@ Google's repository, so name both, in the order Gradle has them:
 registry = ["https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/maven2"]
 ```
 
-Each package comes from the first repository that has it. The next is asked only when one
-says it does not have the package. If one fails to answer, the package is not verified,
-whatever a later one would say.
+Each package comes from the first repository that lists the version you use. Between these two
+the order does not matter for that: each has old copies of some of the other's packages, and
+is passed over where it lacks the version. If one fails to answer, the package is not
+verified, whatever a later one would say.
 
 In a list, any other repository counts as private: its packages are not looked up in advisory
 data and are listed as not verified. A repository after it never hears their names, and one
-before it does, so **list your own first**. A single `registry = "URL"` stands in for Maven
-Central, as for every other ecosystem.
+before it does, so **list your own first**.
+
+A single `registry = "URL"` is assumed to be a mirror of Maven Central, so the names of its
+packages **are sent to OSV even if it is private**.
 
 ### Part of a repository
 

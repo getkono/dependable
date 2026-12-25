@@ -386,8 +386,9 @@ pub trait RegistryFetcher: Send + Sync {
         self.registry_root()
     }
 
-    /// The repositories this fetcher asks in order, taking each package from the first that
-    /// has it. Empty for a fetcher that asks one registry about a name.
+    /// The repositories this fetcher asks in order. [`fetch_versions`](Self::fetch_versions)
+    /// answers from the first that has the package. Empty for a fetcher that asks one
+    /// registry about a name.
     ///
     /// Whether a name is private is then known only from the answer, so a fetcher that
     /// returns any must say which one gave it ([`FetchedVersions::from_repository`]), and
@@ -396,6 +397,24 @@ pub trait RegistryFetcher: Send + Sync {
     /// data. The list and its order also scope the cache.
     fn repositories(&self) -> &[Repository] {
         &[]
+    }
+
+    /// Fetch the versions of `name` from one of [`repositories`](Self::repositories) only,
+    /// by position.
+    ///
+    /// Asked of a public repository after another public one that has `name` but not the
+    /// version in use. A fetcher with several repositories must implement it. The default
+    /// has none, and says so.
+    ///
+    /// # Errors
+    /// As [`fetch_versions`](Self::fetch_versions).
+    fn fetch_versions_in<'a>(
+        &'a self,
+        name: &'a str,
+        repository: usize,
+    ) -> BoxFuture<'a, Result<FetchedVersions, FetchError>> {
+        let _ = repository;
+        futures::future::ready(Err(FetchError::NotFound(name.to_owned()))).boxed()
     }
 }
 

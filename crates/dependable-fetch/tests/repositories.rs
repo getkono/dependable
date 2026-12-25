@@ -250,24 +250,244 @@ async fn an_unreachable_later_repository_is_not_no_such_package() {
     assert!(!sent.contains(&"g:x".to_owned()), "{sent:?}");
 }
 
-/// Which repository serves a package is settled by the first that has it, so a version only
-/// a later one has is not the version this build would get.
+/// Google and Maven Central each hold a stale copy of some of the other's packages.
+async fn stale_copies(net: &MockServer) {
+    serve(net, GOOGLE, "ksp", metadata(&["1.5.30-1.0.0"])).await;
+    serve(net, CENTRAL, "ksp", metadata(&["2.3.4", "2.3.5"])).await;
+    serve(net, GOOGLE, "agp", metadata(&["9.3.2", "9.4.0"])).await;
+    serve(net, CENTRAL, "agp", metadata(&["2.3.0"])).await;
+}
+
 #[tokio::test]
-async fn a_version_only_a_later_repository_has_is_a_gap() {
+async fn a_stale_copy_in_one_public_repository_passes_on_to_the_other() {
+    for order in [[GOOGLE, CENTRAL], [CENTRAL, GOOGLE]] {
+        let net = internet().await;
+        stale_copies(&net).await;
+        let checker = checker(&net, &order, None);
+        let check = check(&checker, &[("ksp", "2.3.4"), ("agp", "9.3.2")]).await;
+        assert_eq!(gaps(&check), [], "{order:?}");
+        assert_eq!(check.coverage.verified(), 2, "{order:?}");
+        let newest: Vec<_> = check
+            .results
+            .iter()
+            .map(|r| (r.item.name.as_str(), r.latest_available.as_deref()))
+            .collect();
+        assert_eq!(
+            newest,
+            [("g:ksp", Some("2.3.5")), ("g:agp", Some("9.4.0"))],
+            "updates come from the repository that serves the version: {order:?}"
+        );
+        for (name, version, newest) in [("g:ksp", "2.3.4", "2.3.5"), ("g:agp", "9.3.2", "9.4.0")] {
+            let listed = checker
+                .fetch_versions_for(Ecosystem::Jvm, name, version)
+                .await
+                .unwrap();
+            assert_eq!(listed.versions[0], newest, "{order:?}");
+            let answer = checker.scan_package(Ecosystem::Jvm, name, version).await;
+            assert_eq!(answer.unwrap().unwrap().problem, None, "{order:?}");
+        }
+    }
+}
+
+/// Two versions of one package may come from two repositories.
+#[tokio::test]
+async fn each_version_in_use_finds_its_own_repository() {
     let net = internet().await;
-    serve(&net, GOOGLE, "x", metadata(&["1.0.0"])).await;
-    serve(&net, CENTRAL, "x", metadata(&["2.0.0"])).await;
-    let check = check(&checker(&net, &[GOOGLE, CENTRAL], None), &[("x", "2.0.0")]).await;
+    stale_copies(&net).await;
+    let manifest = "[libraries]\n\
+                    old = { module = \"g:ksp\", version = \"1.5.30-1.0.0\" }\n\
+                    new = { module = \"g:ksp\", version = \"2.3.4\" }\n";
+    let check = checker(&net, &[GOOGLE, CENTRAL], None)
+        .check_manifest(ManifestKind::GradleVersionCatalog, manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(gaps(&check), []);
+    let newest: Vec<_> = check.results.iter().map(|r| &r.latest_available).collect();
+    assert_eq!(
+        newest,
+        [&Some("1.5.30-1.0.0".to_owned()), &Some("2.3.5".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_version_no_public_repository_has_is_a_gap_and_offers_nothing() {
+    let net = internet().await;
+    stale_copies(&net).await;
+    let checker = checker(&net, &[GOOGLE, CENTRAL], None);
+    let check = check(&checker, &[("ksp", "7.0.0")]).await;
     assert_eq!(
         gaps(&check),
         [(
             GapKind::NotInRegistry,
-            Some("g:x"),
-            "dl.google.com has this package without version 2.0.0, and the repositories after \
-             it are not asked"
+            Some("g:ksp"),
+            "dl.google.com has this package, and no configured repository has version 7.0.0"
         )]
     );
     assert_eq!(check.coverage.verified(), 0);
+    let ksp = &check.results[0];
+    assert_eq!(ksp.status, DependencyStatus::Undetermined);
+    assert_eq!(
+        (&ksp.latest_compatible, &ksp.latest_available),
+        (&None, &None)
+    );
+    let answer = checker.scan_package(Ecosystem::Jvm, "g:ksp", "7.0.0").await;
+    assert_eq!(
+        answer.unwrap().unwrap().problem.unwrap().0,
+        GapKind::NotInRegistry
+    );
+    let listed = checker.fetch_versions_for(Ecosystem::Jvm, "g:ksp", "7.0.0");
+    assert_eq!(listed.await.unwrap().versions, Vec::<String>::new());
+}
+
+/// The same name in a private repository and a public one may be two packages, so a version
+/// is not looked for from one to the other.
+#[tokio::test]
+async fn a_version_is_never_looked_for_across_a_private_repository() {
+    let net = internet().await;
+    serve(&net, "/corp", "x", metadata(&["1.0.0"])).await;
+    serve(&net, GOOGLE, "x", metadata(&["1.5.0"])).await;
+    serve(&net, CENTRAL, "x", metadata(&["2.0.0"])).await;
+    serve(&net, "/corp", "y", metadata(&["2.0.0"])).await;
+    serve(&net, GOOGLE, "y", metadata(&["1.5.0"])).await;
+    let corp = format!("{}/corp", net.uri());
+
+    // Out of a private one.
+    let out = check(
+        &checker(&net, &[&corp, GOOGLE, CENTRAL], None),
+        &[("x", "2.0.0")],
+    )
+    .await;
+    assert_eq!(gaps(&out)[0].0, GapKind::UnidentifiedSource);
+    assert_eq!(out.coverage.verified(), 0);
+    assert_eq!(out.results[0].latest_available, None);
+    assert_eq!(asked(&net, "/maven2").await + asked(&net, "/dl").await, 0);
+    assert_eq!(names_sent_to_osv(&net).await, Vec::<String>::new());
+
+    // Into one, and over one to a public repository that does have the version.
+    for (name, order) in [
+        ("y", vec![GOOGLE, &corp]),
+        ("y", vec![GOOGLE, CENTRAL, &corp]),
+        ("x", vec![GOOGLE, &corp, CENTRAL]),
+    ] {
+        let into = check(&checker(&net, &order, None), &[(name, "2.0.0")]).await;
+        assert_eq!(
+            gaps(&into),
+            [(
+                GapKind::NotInRegistry,
+                Some(format!("g:{name}").as_str()),
+                "dl.google.com has this package without version 2.0.0, which is not looked for \
+                 across a private repository"
+            )],
+            "{order:?}"
+        );
+        assert_eq!(into.coverage.verified(), 0);
+    }
+    assert_eq!(
+        asked(&net, "/corp").await,
+        1,
+        "only when it was listed first"
+    );
+}
+
+/// One that does not have the package at all is passed as before.
+#[tokio::test]
+async fn a_private_repository_without_the_package_does_not_stop_two_public_ones() {
+    let net = internet().await;
+    stale_copies(&net).await;
+    let corp = format!("{}/corp", net.uri());
+    let check = check(
+        &checker(&net, &[&corp, GOOGLE, CENTRAL], None),
+        &[("ksp", "2.3.4")],
+    )
+    .await;
+    assert_eq!(gaps(&check), []);
+    assert_eq!(check.coverage.verified(), 1);
+}
+
+#[tokio::test]
+async fn a_failure_while_looking_for_the_version_is_still_a_failure() {
+    let net = internet().await;
+    serve(&net, GOOGLE, "x", metadata(&["1.0.0"])).await;
+    serve(&net, CENTRAL, "x", status(403)).await;
+    let checker = checker(&net, &[GOOGLE, CENTRAL], None);
+    let check = check(&checker, &[("x", "2.0.0")]).await;
+    assert_eq!(check.coverage.verified(), 0);
+    assert!(
+        gaps(&check)
+            .iter()
+            .all(|g| g.0 == GapKind::RegistryUnavailable),
+        "{:?}",
+        gaps(&check)
+    );
+    assert!(
+        gaps(&check)
+            .iter()
+            .any(|g| g.1 == Some("g:x") && g.2.starts_with("repo1.maven.org: ")),
+        "{:?}",
+        gaps(&check)
+    );
+    assert_eq!(
+        check.unreachable_registries[0].root.as_deref(),
+        Some(CENTRAL)
+    );
+    let answer = checker.scan_package(Ecosystem::Jvm, "g:x", "2.0.0").await;
+    assert_eq!(
+        answer.unwrap().unwrap().problem.unwrap().0,
+        GapKind::RegistryUnavailable
+    );
+}
+
+/// A range names no version in use, so it stays a gap. What it is compared with is the first
+/// repository that has something it allows.
+#[tokio::test]
+async fn a_range_takes_the_first_repository_with_something_it_allows() {
+    let net = internet().await;
+    stale_copies(&net).await;
+    for (range, newest) in [
+        ("[9.0,10.0)", Some("9.4.0")),
+        ("[2.0,3.0)", Some("2.3.0")),
+        ("[20.0,21.0)", None),
+    ] {
+        let check = check(&checker(&net, &[CENTRAL, GOOGLE], None), &[("agp", range)]).await;
+        let kinds: Vec<_> = gaps(&check).iter().map(|g| g.0).collect();
+        assert_eq!(kinds, [GapKind::NoExactVersion], "{range}");
+        assert_eq!(check.coverage.verified(), 0, "{range}");
+        assert_eq!(
+            check.results[0].latest_available.as_deref(),
+            newest,
+            "{range}"
+        );
+    }
+}
+
+/// What one version needed is cached for each repository apart, so another version of the
+/// package reads neither a list too short nor one from the wrong place.
+#[tokio::test]
+async fn the_disk_cache_keeps_the_repositories_of_a_list_apart() {
+    let net = internet().await;
+    stale_copies(&net).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (version, newest, requests) in [
+        ("2.3.4", "2.3.5", 2),
+        ("2.3.4", "2.3.5", 2),
+        ("1.5.30-1.0.0", "1.5.30-1.0.0", 2),
+        ("2.3.5", "2.3.5", 2),
+    ] {
+        // A new checker has only the disk to remember by.
+        let checker = checker(&net, &[GOOGLE, CENTRAL], Some(dir.path()));
+        let check = check(&checker, &[("ksp", version)]).await;
+        assert_eq!(gaps(&check), [], "{version}");
+        assert_eq!(
+            check.results[0].latest_available.as_deref(),
+            Some(newest),
+            "{version}"
+        );
+        assert_eq!(
+            asked(&net, "/maven2").await + asked(&net, "/dl").await,
+            requests,
+            "{version}"
+        );
+    }
 }
 
 #[tokio::test]

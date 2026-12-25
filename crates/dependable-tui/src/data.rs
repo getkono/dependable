@@ -166,7 +166,11 @@ async fn lookup(
 
     // Freshness and advisories are enrichment: if either is unavailable, still
     // show what we have, with a note, rather than failing the whole pane.
-    match checker.fetch_versions(ecosystem, name).await {
+    match checker.fetch_versions_for(ecosystem, name, version).await {
+        // No repository has this version, so there is nothing to compare it with.
+        Ok(versions) if versions.versions.is_empty() && versions.repository.is_some() => facts
+            .warnings
+            .push("no repository that was asked lists this version".to_owned()),
         Ok(versions) => {
             let evaluation = freshness(ecosystem, &versions, version);
             facts.latest = evaluation.latest_available.clone();

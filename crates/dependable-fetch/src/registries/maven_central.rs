@@ -45,12 +45,17 @@ impl MavenCentralFetcher {
         Self::with_registries(client, [registry_url])
     }
 
-    /// A fetcher that asks each of `registry_urls` in turn, as Gradle does.
+    /// A fetcher that asks each of `registry_urls` in turn.
     ///
-    /// The next is asked only when one answers that it does not have the artifact. One that
-    /// fails to answer ends the lookup as [`FetchError::Repository`], because it might have
-    /// been the one that serves the artifact. A repeated address counts once, and no address
-    /// at all means Maven Central.
+    /// [`fetch_versions`](RegistryFetcher::fetch_versions) gives what the first repository
+    /// that has the artifact lists, and asks the next only when one answers that it does not
+    /// have it. One that fails to answer ends the lookup as [`FetchError::Repository`],
+    /// because it might have been the one that serves the artifact.
+    ///
+    /// That first list may lack the version in use. A [`Checker`](crate::Checker) then goes
+    /// on to the next repository, as Gradle does, but unlike Gradle only from one public
+    /// repository to another. A repeated address counts once, and no address at all means
+    /// Maven Central.
     #[must_use]
     pub fn with_registries<I>(client: reqwest::Client, registry_urls: I) -> Self
     where
@@ -143,19 +148,36 @@ impl RegistryFetcher for MavenCentralFetcher {
             if let [only] = self.repositories.as_slice() {
                 return self.ask(only.root(), &path, name).await;
             }
-            for (position, repository) in self.repositories.iter().enumerate() {
-                match self.ask(repository.root(), &path, name).await {
-                    Ok(fetched) => return Ok(fetched.from_repository(position)),
+            for position in 0..self.repositories.len() {
+                match self.fetch_versions_in(name, position).await {
                     Err(error) if error.is_permanent_absence() => {}
-                    Err(error) => {
-                        return Err(FetchError::Repository {
-                            repository: repository.clone(),
-                            error: Box::new(error),
-                        });
-                    }
+                    settled => return settled,
                 }
             }
             Err(FetchError::NotFound(name.to_string()))
+        }
+        .boxed()
+    }
+
+    fn fetch_versions_in<'a>(
+        &'a self,
+        name: &'a str,
+        position: usize,
+    ) -> BoxFuture<'a, Result<FetchedVersions, FetchError>> {
+        async move {
+            let (Some(path), Some(repository)) =
+                (metadata_path(name), self.repositories.get(position))
+            else {
+                return Err(FetchError::NotFound(name.to_string()));
+            };
+            match self.ask(repository.root(), &path, name).await {
+                Ok(fetched) => Ok(fetched.from_repository(position)),
+                Err(error) if error.is_permanent_absence() => Err(error),
+                Err(error) => Err(FetchError::Repository {
+                    repository: repository.clone(),
+                    error: Box::new(error),
+                }),
+            }
         }
         .boxed()
     }
