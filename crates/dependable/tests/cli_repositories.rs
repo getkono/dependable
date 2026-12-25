@@ -125,12 +125,14 @@ fn check(dir: &PathBuf, proxy: &str) -> (String, i32) {
         .env("HOME", dir)
         .env("NO_COLOR", "1")
         .env("DEPENDABLE_NO_CACHE", "1")
-        .env("http_proxy", proxy)
-        .env("no_proxy", "127.0.0.1")
+        // Removed before the lowercase ones are set: Windows ignores case in these names,
+        // so removing them afterwards would remove the proxy too.
         .env_remove("HTTP_PROXY")
         .env_remove("NO_PROXY")
         .env_remove("ALL_PROXY")
         .env_remove("all_proxy")
+        .env("http_proxy", proxy)
+        .env("no_proxy", "127.0.0.1")
         .env_remove("DEPENDABLE_FAIL_ON")
         .env_remove("DEPENDABLE_NO_VULN")
         .output()
