@@ -88,7 +88,8 @@ pub struct ManifestResults {
     ///
     /// Only a SwiftPM project can set this: a `Package.swift` is a program the
     /// checker declines to read, so with no readable `Package.resolved` beside it
-    /// there is no dependency list at all. A renderer that omits this reports a
+    /// there is no dependency list at all, unless the package cannot declare a
+    /// dependency in the first place. A renderer that omits this reports a
     /// project nothing was read from exactly as it reports a clean one.
     ///
     /// `false` from [`ManifestResults::new`]; set it with

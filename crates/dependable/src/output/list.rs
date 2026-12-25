@@ -56,7 +56,8 @@ pub struct ProjectReport {
     /// for `check`, and set from the same notices: only a SwiftPM project can set
     /// it, because a `Package.swift` is a program this tool declines to read, so
     /// with no readable `Package.resolved` beside it there is no dependency list at
-    /// all. A `Package.resolved` that parses to zero pins leaves this `false` — that
+    /// all. A `Package.resolved` that parses to zero pins leaves this `false`, and so
+    /// does a missing one beside a manifest that cannot declare a dependency — that
     /// project really does declare nothing.
     pub dependencies_unread: bool,
     /// Dependencies whose constraint was inherited from a workspace root.
@@ -347,8 +348,9 @@ struct ProjectDto<'a> {
     /// empty `dependencies` says nothing about the project. Always emitted — the
     /// answer is always known — and `false` for every ecosystem but SwiftPM.
     ///
-    /// `lockfile: null` is not a substitute: `--no-lock-file` produces that too, and
-    /// a `Package.resolved` that parses to zero pins leaves this `false` because the
+    /// `lockfile: null` is not a substitute: `--no-lock-file` produces that too, and so
+    /// does a Swift package that cannot declare a dependency. That one, like a
+    /// `Package.resolved` that parses to zero pins, leaves this `false` because the
     /// project really does declare nothing. Additive, so the schema is unchanged.
     dependencies_unread: bool,
     dependencies: Vec<DependencyDto<'a>>,
