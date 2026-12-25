@@ -749,6 +749,120 @@ fn a_swift_project_with_no_package_resolved_says_so_and_fails_a_strict_gate() {
     );
 }
 
+/// The package SwiftPM writes no `Package.resolved` for, because it has nothing to pin.
+const BARE: &str = "// swift-tools-version:6.0\nimport PackageDescription\n\
+    let package = Package(name: \"A\", targets: [.target(name: \"A\")])\n";
+
+/// `check` on a directory of these files, from inside it, with the default gate.
+fn check_package(name: &str, files: &[(&str, &str)]) -> std::process::Output {
+    let (_tmp, dir) = scratch(name);
+    for (file, content) in files {
+        std::fs::write(dir.join(file), content).unwrap();
+    }
+    std::process::Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["check", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("run dependable")
+}
+
+#[test]
+fn a_swift_package_without_dependencies_passes_without_a_package_resolved() {
+    let output = check_package("swift_bare", &[("Package.swift", BARE)]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+    assert!(!stderr.contains("Package.resolved"), "{stderr}");
+    assert!(
+        !stdout.contains("unread") && !stdout.contains("NOT VERIFIED"),
+        "{stdout}"
+    );
+}
+
+/// The same answer from every command that reads the notices, and with the manifest
+/// named without a directory.
+#[test]
+fn a_swift_package_without_dependencies_is_not_called_unread_anywhere() {
+    let (_tmp, dir) = scratch("swift_bare_json");
+    std::fs::write(dir.join("Package.swift"), BARE).unwrap();
+    for command in ["check", "list"] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dependable"))
+            .args([command, "--manifest", "Package.swift", "--format", "json"])
+            .current_dir(&dir)
+            .output()
+            .expect("run dependable");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{command}: {stderr}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+        assert_eq!(json["summary"]["manifests_unread"], 0, "{command}: {json}");
+        assert!(!stderr.contains("Package.resolved"), "{command}: {stderr}");
+    }
+}
+
+#[test]
+fn a_swift_package_that_may_declare_a_dependency_still_fails_without_a_package_resolved() {
+    let looped = "// swift-tools-version:6.0\nimport PackageDescription\n\
+        let package = Package(name: \"A\", targets: [.target(name: \"A\")])\n\
+        for name in [\"b\", \"c\"] {\n    package.dependencies.append(\n        \
+        .package(url: \"https://example.com/\\(name).git\", from: \"1.0.0\"))\n}\n";
+    let conditional = format!(
+        "{BARE}#if os(Linux)\npackage.dependencies.append(\
+         .package(url: \"https://example.com/b.git\", from: \"1.0.0\"))\n#endif\n"
+    );
+    let commented =
+        format!("{BARE}// .package(url: \"https://example.com/b.git\", from: \"1.0.0\")\n");
+    let local = format!("{BARE}package.dependencies = [.package(path: \"../B\")]\n");
+    let binary = format!(
+        "{BARE}package.targets.append(.binaryTarget(\n    name: \"B\",\n    \
+         url: \"https://example.com/b.zip\",\n    checksum: \"00\"))\n"
+    );
+    for (name, files) in [
+        ("swift_loop", vec![("Package.swift", looped)]),
+        ("swift_if", vec![("Package.swift", conditional.as_str())]),
+        ("swift_comment", vec![("Package.swift", commented.as_str())]),
+        ("swift_local", vec![("Package.swift", local.as_str())]),
+        ("swift_binary", vec![("Package.swift", binary.as_str())]),
+        (
+            "swift_sibling",
+            vec![("Package.swift", BARE), ("Package@swift-5.9.swift", looped)],
+        ),
+    ] {
+        let output = check_package(name, &files);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {stderr}");
+        // The command only helps where there is something to pin, and the message says so.
+        for part in [
+            "`swift package resolve`",
+            "writes no Package.resolved when nothing is pinned",
+            "`[[acknowledge]]`",
+        ] {
+            assert!(stderr.contains(part), "{name}, {part}: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn a_swift_package_with_a_local_binary_target_passes_without_a_package_resolved() {
+    let manifest = format!(
+        "{BARE}package.targets.append(.binaryTarget(name: \"B\", path: \"B.xcframework\"))\n"
+    );
+    let output = check_package("swift_local_binary", &[("Package.swift", &manifest)]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+}
+
+#[test]
+fn a_missing_package_resolved_can_be_acknowledged() {
+    let manifest = format!("{BARE}package.dependencies = [.package(path: \"../B\")]\n");
+    let config = "[[acknowledge]]\npath = \"Package.resolved\"\nreason = \"local paths only\"\n";
+    let output = check_package(
+        "swift_acknowledged",
+        &[("Package.swift", &manifest), (".dependable.toml", config)],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+}
+
 /// A half-written `Package.resolved` used to crash the process outright, and the
 /// degradation waiting behind that crash was worse: a *prefix* of the pins,
 /// presented as the whole dependency list, with the packages past the cut never

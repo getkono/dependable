@@ -7,7 +7,8 @@
 use std::path::{Path, PathBuf};
 
 use dependable_fetch::core::parsers::{
-    parse, parse_project, position::line_starts, setup_declares_nothing,
+    package_swift_declares_nothing, parse, parse_project, position::line_starts,
+    setup_declares_nothing,
 };
 use dependable_fetch::core::{LockfileKind, ManifestKind, parse_lockfile, parse_npmrc};
 
@@ -140,6 +141,7 @@ fn read(path: &Path, text: &str) {
     let kind = ManifestKind::detect(path).unwrap();
     let _ = parse_project(kind, text);
     let _ = (parse_npmrc(text), setup_declares_nothing(text, Some(text)));
+    let _ = package_swift_declares_nothing(text);
     let Ok(manifest) = parse(kind, text) else {
         return;
     };
