@@ -16,6 +16,9 @@ fn fixture(rel: &str) -> PathBuf {
 fn run(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
         .args(args)
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .output()
         .expect("run dependable");
     assert!(
@@ -30,6 +33,9 @@ fn run(args: &[&str]) -> String {
 fn run_stderr(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
         .args(args)
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .output()
         .expect("run dependable");
     assert!(output.status.success(), "list failed");
@@ -183,6 +189,31 @@ fn licenses_are_reported_when_asked_for() {
         "{:?}",
         dependency(app, "leftpad")
     );
+}
+
+/// `list` with the color variables set to exactly `env`, whatever the caller exports.
+fn run_colored(format: &str, env: &[(&str, &str)]) -> String {
+    let path = fixture("sample-npm");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+    command.args(["list", path.to_str().unwrap(), "--format", format]);
+    for name in ["NO_COLOR", "FORCE_COLOR", "CLICOLOR_FORCE", "CLICOLOR"] {
+        command.env_remove(name);
+    }
+    let output = command.envs(env.iter().copied()).output().expect("run");
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).expect("utf-8 output")
+}
+
+/// Color follows what stdout can show: none down a pipe, some when it is forced, and never
+/// in a format a program reads.
+#[test]
+fn color_is_only_for_a_stdout_that_can_show_it() {
+    let forced = [("FORCE_COLOR", "1")];
+    assert!(!run_colored("table", &[]).contains('\u{1b}'));
+    assert!(run_colored("table", &forced).contains("\u{1b}[36mtypescript\u{1b}["));
+    for format in ["json", "text"] {
+        assert!(!run_colored(format, &forced).contains('\u{1b}'), "{format}");
+    }
 }
 
 /// The default format stays human-readable, and now names the package it describes.

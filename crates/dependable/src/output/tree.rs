@@ -8,7 +8,9 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use dependable_fetch::{DependencyGraph, NodeKind, Placement, TreeNode, TreeOptions};
-use owo_colors::{OwoColorize, Stream, Style};
+use owo_colors::Style;
+
+use super::paint;
 use serde::Serialize;
 
 use crate::cli::TreeFormat;
@@ -164,10 +166,7 @@ fn label(graph: &DependencyGraph, nested: &BTreeMap<usize, PathBuf>, node: &Tree
     if collapsed(node) {
         style = style.dimmed();
     }
-    format!(
-        "{}",
-        text.if_supports_color(Stream::Stdout, |t| t.style(style))
-    )
+    paint(&text, style)
 }
 
 /// Whether a node's dependencies are shown somewhere other than beneath it.
@@ -392,7 +391,7 @@ source = "registry+https://x"
 
     /// `raw` with any terminal styling removed.
     ///
-    /// [`label`] colours through `if_supports_color`, which asks the ambient
+    /// [`label`] colours through [`paint`], which asks the ambient
     /// environment whether stdout can take ANSI — and `FORCE_COLOR`, which a
     /// terminal multiplexer or a task runner may well export, answers yes even
     /// under a captured test harness. These tests assert on the shape of the

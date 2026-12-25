@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use dependable_fetch::{CheckResult, DependencyKind, DependencyStatus, Ecosystem};
+use owo_colors::{OwoColorize, Stream, Style};
 
 use crate::cli::CheckFormat;
 use crate::gate::{Base, Verdict};
@@ -205,6 +206,17 @@ pub fn printable(text: &str) -> String {
             escaped.into_iter().flatten().chain(plain)
         })
         .collect()
+}
+
+/// `text` in `style` where stdout can show it, and `text` alone where it cannot.
+///
+/// What stdout can show is its own answer: a pipe, `NO_COLOR` and `TERM=dumb` get plain
+/// text, and `FORCE_COLOR` gets color anywhere. Only the terminal's own sixteen colors are
+/// used, so the result follows the user's theme.
+#[must_use]
+pub fn paint(text: &str, style: Style) -> String {
+    text.if_supports_color(Stream::Stdout, |t| t.style(style))
+        .to_string()
 }
 
 /// A path with `/` separators, whatever the platform uses.

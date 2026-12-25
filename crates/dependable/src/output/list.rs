@@ -5,14 +5,16 @@
 //! declares — which is why the two do not share a renderer.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 
 use dependable_fetch::core::ProjectRole;
 use dependable_fetch::{Ecosystem, Item, PackageSource};
+use owo_colors::Style;
 use serde::Serialize;
 
 use crate::cli::Format;
-use crate::output::{kind_annotation, posix};
+use crate::output::{kind_annotation, paint, posix};
 
 /// The identifier of the JSON document's shape. Consumers can pin on it; any
 /// incompatible change to the shape takes a new version.
@@ -99,56 +101,123 @@ pub fn render(format: Format, reports: &[ProjectReport], root: &Path) -> anyhow:
 }
 
 /// Human-readable output: a header per project, then one line per dependency.
+///
+/// On a terminal the names and constraints are padded into columns, which is what makes
+/// the listing readable where color is off. Anywhere else each line keeps single spaces,
+/// so what `grep` and scripts match does not depend on the other dependencies.
 fn table(reports: &[ProjectReport]) {
+    let align = std::io::stdout().is_terminal();
     for (index, report) in reports.iter().enumerate() {
         if index > 0 {
             println!();
         }
-        let identity = match (&report.name, &report.version) {
-            (Some(name), Some(version)) => format!("{name} v{version} — "),
-            (Some(name), None) => format!("{name} — "),
-            (None, _) => String::new(),
-        };
-        let role = match report.role {
-            ProjectRole::Workspace => " [workspace]",
-            _ => "",
-        };
-        // A count is a claim about the project. Where the file that *is* the
-        // dependency list went unread there was nothing to count, so the heading
-        // says that instead — in the same words `check` and the HTML report use, so
-        // a reader comparing the three sees one phrase and not three. The
-        // `is_empty` conjunct is load-bearing: a partially-read list still gets
-        // counted rather than disclaimed.
-        let scope = if report.items.is_empty() && report.dependencies_unread {
-            "dependency list unread".to_owned()
+        println!("{}", heading(report));
+        let columns = if align {
+            Columns::of(&report.items)
         } else {
-            format!("{} dependencies", report.items.len())
+            Columns::default()
         };
-        println!(
-            "{} — {identity}{}{role} ({scope})",
-            report.relative.display(),
-            report.ecosystem.display_name(),
-        );
         for item in &report.items {
-            let constraint = if item.version_constraint.is_empty() {
-                "—"
-            } else {
-                &item.version_constraint
-            };
-            println!(
-                "  {} {}{}{}{}",
-                item.name,
-                constraint,
-                locked_note(item),
-                annotation(item),
-                license_note(report, item)
-            );
+            println!("{}", dependency_line(report, item, &columns));
             if let Some(features) = report.features.get(&item.name)
                 && !features.is_empty()
             {
-                println!("      features: {}", features.join(", "));
+                let features = format!("features: {}", features.join(", "));
+                println!("      {}", paint(&features, Style::new().dimmed()));
             }
         }
+    }
+}
+
+/// `path — name v1.0.0 — Rust [workspace] (3 dependencies)`.
+fn heading(report: &ProjectReport) -> String {
+    let named = Style::new().cyan().bold();
+    let identity = match (&report.name, &report.version) {
+        (Some(name), Some(version)) => {
+            format!("{} — ", paint(&format!("{name} v{version}"), named))
+        }
+        (Some(name), None) => format!("{} — ", paint(name, named)),
+        (None, _) => String::new(),
+    };
+    let role = match report.role {
+        ProjectRole::Workspace => " [workspace]",
+        _ => "",
+    };
+    // A count is a claim about the project. Where the file that *is* the
+    // dependency list went unread there was nothing to count, so the heading
+    // says that instead — in the same words `check` and the HTML report use, so
+    // a reader comparing the three sees one phrase and not three. The
+    // `is_empty` conjunct is load-bearing: a partially-read list still gets
+    // counted rather than disclaimed.
+    let scope = if report.items.is_empty() && report.dependencies_unread {
+        paint("(dependency list unread)", Style::new().yellow())
+    } else {
+        let count = format!("({} dependencies)", report.items.len());
+        paint(&count, Style::new().dimmed())
+    };
+    format!(
+        "{} — {identity}{}{role} {scope}",
+        paint(&report.relative.display().to_string(), Style::new().bold()),
+        report.ecosystem.display_name(),
+    )
+}
+
+/// How wide to pad the columns of one project's dependencies. Zero pads nothing.
+#[derive(Default)]
+struct Columns {
+    name: usize,
+    constraint: usize,
+}
+
+impl Columns {
+    fn of(items: &[Item]) -> Self {
+        let widest = |cell: fn(&Item) -> &str| {
+            let widths = items.iter().map(|item| cell(item).chars().count());
+            widths.max().unwrap_or(0)
+        };
+        Self {
+            name: widest(|item| &item.name),
+            constraint: widest(|item| blank_as_dash(&item.version_constraint)),
+        }
+    }
+}
+
+/// One dependency: its name, its constraint, then whatever else there is to say.
+fn dependency_line(report: &ProjectReport, item: &Item, columns: &Columns) -> String {
+    let constraint = blank_as_dash(&item.version_constraint);
+    let notes = [
+        (locked_note(item), Style::new().green()),
+        (annotation(item).to_owned(), annotation_style(item)),
+        (license_note(report, item), Style::new().magenta()),
+    ];
+    // Padding goes outside the styled text, so escapes are never counted as width.
+    let mut line = format!("  {}", paint(&item.name, Style::new().cyan()));
+    line.push_str(&padding(&item.name, columns.name));
+    line.push(' ');
+    line.push_str(constraint);
+    if notes.iter().any(|(note, _)| !note.is_empty()) {
+        line.push_str(&padding(constraint, columns.constraint));
+    }
+    for (note, style) in notes {
+        if !note.is_empty() {
+            line.push_str(&paint(&note, style));
+        }
+    }
+    line
+}
+
+/// The spaces that bring `text` up to `width`.
+fn padding(text: &str, width: usize) -> String {
+    " ".repeat(width.saturating_sub(text.chars().count()))
+}
+
+/// Yellow for a dependency whose version or identity was never established, which is a
+/// gap to notice, and dimmed for one that is only being described.
+fn annotation_style(item: &Item) -> Style {
+    match item.source {
+        PackageSource::Unidentified | PackageSource::Unresolved => Style::new().yellow(),
+        PackageSource::Inherited if item.version_constraint.is_empty() => Style::new().yellow(),
+        _ => Style::new().dimmed(),
     }
 }
 
@@ -467,5 +536,25 @@ mod tests {
                 let _ = annotation(&item);
             }
         }
+    }
+
+    /// Columns line up by character, not by byte, and a dependency with nothing after
+    /// its constraint gets no trailing spaces.
+    #[test]
+    fn columns_line_up_only_when_asked_to() {
+        let mut items = dependable_fetch::core::parse(
+            dependable_fetch::ManifestKind::CargoToml,
+            "[dependencies]\nab = \"1.0\"\nlonger = { path = \"x\" }\n",
+        )
+        .expect("parse the fixture manifest")
+        .items;
+        items[0].locked_version = Some("1.0.3".to_owned());
+        assert_eq!(padding("—", 3), "  ");
+
+        let aligned = Columns::of(&items);
+        assert_eq!((aligned.name, aligned.constraint), (6, 3));
+        assert_eq!(padding(&items[0].name, aligned.name), "    ");
+        let none = Columns::default();
+        assert_eq!(padding(&items[0].name, none.name), "");
     }
 }

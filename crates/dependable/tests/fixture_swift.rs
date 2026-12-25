@@ -200,6 +200,10 @@ fn a_branch_pin_and_a_local_package_report_what_they_always_did() {
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_dependable"))
         .args(args)
+        // These assert on the text, never on its color.
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .output()
         .expect("run dependable")
 }

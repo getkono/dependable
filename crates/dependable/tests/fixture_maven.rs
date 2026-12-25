@@ -252,6 +252,10 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dependable"))
         .current_dir(dir)
         .args(all)
+        // These assert on the text, never on its color.
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("NO_COLOR", "1")
         .output()
         .expect("run dependable")
 }
