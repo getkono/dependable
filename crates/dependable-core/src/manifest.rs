@@ -32,6 +32,10 @@ pub struct ParsedManifest {
     /// What the parser could not turn into a package and a version. Their path is empty,
     /// since a parser is given no path; whoever has it fills it in.
     pub gaps: Vec<Gap>,
+    /// Other requirements files this one installs (`-r`), as it names them.
+    pub includes: Vec<String>,
+    /// Files that only limit versions (`-c`), as this one names them.
+    pub constraints: Vec<String>,
     /// The Python versions the project supports, as it declares them.
     pub requires_python: Option<String>,
 }
@@ -46,6 +50,8 @@ impl ParsedManifest {
             alternate_registries: Vec::new(),
             notices: Vec::new(),
             gaps: Vec::new(),
+            includes: Vec::new(),
+            constraints: Vec::new(),
             requires_python: None,
         }
     }
@@ -298,7 +304,7 @@ impl ManifestKind {
             // Gradle reads every `*.versions.toml` under `gradle/` as a catalog;
             // `libs` is only the conventional name of the default one.
             _ if name.ends_with(".versions.toml") => ManifestKind::GradleVersionCatalog,
-            _ if is_requirements_file(name) => ManifestKind::RequirementsTxt,
+            _ if is_requirements_file(path, name) => ManifestKind::RequirementsTxt,
             _ if name.ends_with(".csproj") => ManifestKind::Csproj,
             _ => return None,
         };
@@ -651,10 +657,12 @@ impl LockfileKind {
     }
 }
 
-/// Whether `name` is a Python requirements file (`requirements.txt`,
-/// `requirements-dev.txt`, `requirements.in`, …).
-fn is_requirements_file(name: &str) -> bool {
-    name.starts_with("requirements") && (name.ends_with(".txt") || name.ends_with(".in"))
+/// Whether `path` is a Python requirements file: `requirements.txt`,
+/// `dev-requirements.in`, `requirements/base.txt`.
+fn is_requirements_file(path: &Path, name: &str) -> bool {
+    let directory = path.parent().and_then(Path::file_name);
+    (name.ends_with(".txt") || name.ends_with(".in"))
+        && (name.contains("requirements") || directory.is_some_and(|d| d == "requirements"))
 }
 
 #[cfg(test)]
@@ -674,6 +682,8 @@ mod tests {
             ("requirements.txt", ManifestKind::RequirementsTxt),
             ("requirements-dev.txt", ManifestKind::RequirementsTxt),
             ("requirements.in", ManifestKind::RequirementsTxt),
+            ("dev-requirements.txt", ManifestKind::RequirementsTxt),
+            ("requirements/base.txt", ManifestKind::RequirementsTxt),
             ("pyproject.toml", ManifestKind::PyprojectToml),
             ("pixi.toml", ManifestKind::PyprojectToml),
             ("pubspec.yaml", ManifestKind::PubspecYaml),

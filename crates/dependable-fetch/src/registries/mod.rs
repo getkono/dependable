@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use dependable_core::Ecosystem;
 use dependable_core::semver::compare_versions;
+use dependable_core::semver::python::Constraint;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
@@ -222,6 +223,25 @@ impl FetchedVersions {
     pub fn with_tag(mut self, name: impl Into<String>, version: impl Into<String>) -> Self {
         self.tags.insert(name.into(), version.into());
         self
+    }
+
+    /// Only what the oldest Python `project` supports can install, unless that is nothing.
+    #[must_use]
+    pub fn for_python(&self, project: &Constraint) -> Self {
+        let mut fetched = self.clone();
+        let Some(oldest) = project.minimum() else {
+            return fetched;
+        };
+        let runs = |version: &String| {
+            let needs = self.requires_python.get(version);
+            needs
+                .and_then(|needs| Constraint::parse(needs))
+                .is_none_or(|needs| needs.contains(oldest))
+        };
+        if self.versions.iter().any(runs) {
+            fetched.versions.retain(runs);
+        }
+        fetched
     }
 
     /// Why `version` was withdrawn, if it was.

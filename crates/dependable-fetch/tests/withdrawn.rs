@@ -227,6 +227,47 @@ async fn a_catalog_dependency_is_checked_at_the_version_its_workspace_states() {
     assert_eq!(gaps(&check), []);
 }
 
+fn release(requires_python: &str) -> serde_json::Value {
+    json!([{"yanked": false, "requires_python": requires_python}])
+}
+
+#[tokio::test]
+async fn python_versions_the_project_cannot_run_are_not_offered() {
+    let body = json!({"releases": {"1.0": release(">=3.8"), "1.1": release(">=3.9"), "2.0": release(">=3.12")}});
+    let server = server(&[("/tool/json", body.to_string())]).await;
+    let manifest = "[project]\nrequires-python = \">=3.9,<4\"\ndependencies = [\"tool==1.0\"]\n";
+    let check = check(&server, &[("pyproject.toml", manifest)]).await;
+    let tool = find(&check, "tool");
+    assert_eq!(tool.latest_available.as_deref(), Some("1.1"));
+}
+
+#[tokio::test]
+async fn a_constraints_or_compiled_file_gives_the_exact_version() {
+    let body = json!({"releases": {"1.0": release(">=3.8")}});
+    let server = server(&[("/tool/json", body.to_string())]).await;
+    for (name, content, pins) in [
+        ("requirements.txt", "tool\n-c pins.txt\n", "pins.txt"),
+        ("requirements.in", "tool>=1\n", "requirements.txt"),
+    ] {
+        let files = [(name, content), (pins, "Tool==1.0\nunused==9\n")];
+        let check = check(&server, &files).await;
+        assert_eq!(gaps(&check), [], "{name}");
+        assert_eq!(check.coverage.verified(), 1);
+    }
+    let files = [("requirements.txt", "tool\n-c lost.txt\n")];
+    let found = check(&server, &files).await;
+    assert!(gaps(&found).contains(&(GapKind::Unreadable, "")));
+}
+
+#[tokio::test]
+async fn a_package_from_a_private_index_is_never_named_to_anyone() {
+    let server = server(&[]).await;
+    let manifest = "--index-url https://pypi.corp.example/simple\nsecret==1.0\n";
+    let check = check(&server, &[("requirements.txt", manifest)]).await;
+    assert_eq!(gaps(&check), [(GapKind::UnidentifiedSource, "secret")]);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 /// A fetcher that never had to say so has nothing withheld.
 #[test]
 fn public_names_are_not_withheld() {

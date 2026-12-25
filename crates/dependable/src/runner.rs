@@ -4,7 +4,7 @@
 //! [`dependable_fetch::Checker`]. This module owns only CLI concerns: config
 //! layering, manifest discovery, progress UX, output rendering, and exit codes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
@@ -342,8 +342,16 @@ impl Engine {
     /// The one silent case is an ecosystem the config switched off, which is a choice
     /// and not a gap. Nothing here aborts the run: one file that cannot be read says
     /// nothing about the others.
-    async fn check_manifest(&self, path: &Path, base: &Base) -> (Option<ManifestReport>, Coverage) {
-        let outcome = self.checker.check_path(path).await;
+    async fn check_manifest(
+        &self,
+        path: &Path,
+        included_as: Option<ManifestKind>,
+        base: &Base,
+    ) -> (Option<ManifestReport>, Coverage, Vec<PathBuf>) {
+        let outcome = match included_as {
+            Some(kind) => self.checker.check_path_as(path, kind).await,
+            None => self.checker.check_path(path).await,
+        };
         // A manifest whose ecosystem is switched off is skipped, and a warning about its
         // lockfile is advice about a project nobody asked to check.
         let dependencies_unread = match outcome {
@@ -365,7 +373,7 @@ impl Engine {
                     locked_packages: check.locked_packages,
                 };
                 let coverage = check.coverage.map_paths(|path| base.label(path));
-                return (Some(report), coverage);
+                return (Some(report), coverage, check.includes);
             }
             Err(CheckError::UnsupportedEcosystem(eco)) => {
                 eprintln!(
@@ -373,7 +381,7 @@ impl Engine {
                     path.display(),
                     eco.display_name()
                 );
-                return (None, Coverage::new());
+                return (None, Coverage::new(), Vec::new());
             }
             Err(CheckError::Parse(ParseError::Unsupported(kind))) => (
                 GapKind::UnsupportedFormat,
@@ -393,7 +401,7 @@ impl Engine {
         let mut coverage = Coverage::new();
         let label = base.label(&path.to_string_lossy());
         coverage.record(Gap::new(kind, label, detail));
-        (None, coverage)
+        (None, coverage, Vec::new())
     }
 }
 
@@ -415,11 +423,23 @@ impl Engine {
         for path in &found.lockfiles {
             lockfiles.insert(real(path), (path.clone(), Vec::new()));
         }
-        for manifest in &found.manifests {
-            let (report, coverage) = self.check_manifest(manifest, base).await;
+        let mut manifests: Vec<_> = found.manifests.iter().map(|m| (m.clone(), None)).collect();
+        let mut listed: HashSet<PathBuf> = found.manifests.iter().map(|m| real(m)).collect();
+        let mut next = 0;
+        while let Some((manifest, included_as)) = manifests.get(next).cloned() {
+            next += 1;
+            let (report, coverage, includes) =
+                self.check_manifest(&manifest, included_as, base).await;
+            // A requirements file installs the ones it includes, whatever they are called
+            // and wherever they are.
+            for include in includes {
+                if listed.insert(real(&include)) {
+                    manifests.push((include, Some(ManifestKind::RequirementsTxt)));
+                }
+            }
             let Some(report) = report else {
                 if coverage.is_complete() {
-                    out.skipped.push(manifest.clone());
+                    out.skipped.push(manifest);
                 }
                 out.coverage.merge(coverage);
                 continue;
@@ -1409,7 +1429,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     let mut planned = Vec::new();
     let mut inherited = 0usize;
     for manifest in &manifests {
-        let (report, found) = engine.check_manifest(manifest, &base).await;
+        let (report, found, _) = engine.check_manifest(manifest, None, &base).await;
         coverage.merge(found);
         let Some(report) = report else {
             continue;

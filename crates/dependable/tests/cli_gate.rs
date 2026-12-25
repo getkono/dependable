@@ -994,6 +994,28 @@ fn an_accepted_advisory_is_printed_and_stops_failing_until_it_expires() {
     assert!(stderr.contains("expired on 2020-01-01"), "{stderr}");
 }
 
+/// A requirements file installs what it includes, so that is checked under any name, and
+/// one that is not there is not passed over.
+#[test]
+fn an_included_requirements_file_is_checked_whatever_it_is_called() {
+    let (_tmp, dir) = workdir("gate_includes");
+    let base = registry(vec![(
+        "/pypi/tool/json".to_string(),
+        json(r#"{"releases":{"1.0":[{"yanked":false}]}}"#),
+    )]);
+    let config = write_config(&dir, &base);
+    fs::write(dir.join("requirements.txt"), "-r base.pip\n").unwrap();
+    fs::write(dir.join("base.pip"), "tool==1.0\n-r requirements.txt\n").unwrap();
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("Verified 1 package"), "{stdout}");
+
+    fs::remove_file(dir.join("base.pip")).unwrap();
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(stderr.contains("base.pip"), "{stderr}");
+}
+
 /// Nobody maintaining a package is worth printing, and is not a vulnerability.
 #[test]
 fn an_unmaintained_package_is_printed_and_does_not_fail() {

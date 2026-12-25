@@ -186,6 +186,8 @@ impl Parser for PomXmlParser {
                 .chain(unnameable_notice(&declared))
                 .collect(),
             gaps: Vec::new(),
+            includes: Vec::new(),
+            constraints: Vec::new(),
             requires_python: None,
         })
     }

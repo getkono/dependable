@@ -6,6 +6,7 @@
 //! `dependable-fetch`. The low-level building blocks ([`crate::CratesIoFetcher`],
 //! [`crate::OsvClient`]) remain public for callers who want to compose by hand.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -13,8 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
+use dependable_core::lockfiles::python_name;
 use dependable_core::parsers::go_mod::STDLIB;
 use dependable_core::parsers::package_json::{Catalogs, parse_with_catalogs};
+use dependable_core::semver::python::Constraint;
 use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
@@ -307,6 +310,9 @@ pub struct ManifestCheck {
     /// a reader of a pass/fail verdict sees partitions a manifest by route, so passing
     /// over its answered half would certify a split nobody can inspect.
     pub unreachable_registries: Vec<UnreachableRegistry>,
+    /// Requirements files this manifest installs as well. Each is a manifest of its own,
+    /// for the caller to check with [`Checker::check_path_as`].
+    pub includes: Vec<PathBuf>,
     /// The manifest whose `[workspace.dependencies]` govern this one — itself, when it
     /// declares its own `[workspace]`, else the nearest ancestor that does.
     ///
@@ -415,7 +421,8 @@ struct FetchTask {
 /// Where the content being checked came from, and the gaps found while reading it.
 #[derive(Default)]
 struct Origin {
-    /// The manifest's path as the caller gave it; empty for content with no file.
+    path: Option<PathBuf>,
+    /// The path as printed; empty for content with no file.
     manifest: String,
     coverage: Coverage,
     /// A lockfile is there and could not be used. That one gap covers every package
@@ -884,6 +891,19 @@ impl Checker {
         let path = path.as_ref();
         let kind = ManifestKind::detect(path)
             .ok_or_else(|| CheckError::UnknownManifest(path.to_path_buf()))?;
+        self.check_path_as(path, kind).await
+    }
+
+    /// Check a manifest on disk whose name need not say what it is: a requirements file
+    /// may include one called anything. See [`ManifestCheck::includes`].
+    ///
+    /// # Errors
+    /// Those of [`Checker::check_path`], apart from [`CheckError::UnknownManifest`].
+    pub async fn check_path_as(
+        &self,
+        path: &Path,
+        kind: ManifestKind,
+    ) -> Result<ManifestCheck, CheckError> {
         let manifest = tokio::fs::read_to_string(path).await?;
         let mut coverage = Coverage::new();
         let mut lock_unusable = false;
@@ -931,6 +951,7 @@ impl Checker {
             Catalogs::default()
         };
         let origin = Origin {
+            path: Some(path.to_owned()),
             manifest: label(path),
             coverage,
             lock_unusable,
@@ -1094,6 +1115,7 @@ impl Checker {
             vulnerability_scan_failed: false,
             registry_unreachable: false,
             unreachable_registries: Vec::new(),
+            includes: Vec::new(),
             workspace_root: None,
             lockfile: Some(path.to_path_buf()),
             locked_packages: Some(0),
@@ -1279,6 +1301,7 @@ impl Checker {
         origin: Origin,
     ) -> Result<ManifestCheck, CheckError> {
         let Origin {
+            path,
             manifest: manifest_label,
             mut coverage,
             lock_unusable,
@@ -1319,6 +1342,25 @@ impl Checker {
         // nothing in this file.
         let mut warnings = Vec::new();
         warnings.extend(std::mem::take(&mut parsed.notices));
+        let beside = |name: &String| path.as_ref().map(|path| path.with_file_name(name));
+        let includes: Vec<PathBuf> = parsed.includes.iter().filter_map(beside).collect();
+        if kind == ManifestKind::RequirementsTxt {
+            let mut limits: Vec<PathBuf> = parsed.constraints.iter().filter_map(beside).collect();
+            // `pip-compile` writes what `requirements.in` resolves to beside it.
+            limits.extend(
+                path.iter()
+                    .filter(|path| path.extension().is_some_and(|e| e == "in"))
+                    .map(|path| path.with_extension("txt"))
+                    .filter(|path| path.is_file()),
+            );
+            for gap in apply_pins(&mut parsed.items, &limits) {
+                coverage.record(gap.in_ecosystem(ecosystem));
+            }
+        }
+        let python = parsed
+            .requires_python
+            .as_deref()
+            .and_then(Constraint::parse);
         for mut gap in std::mem::take(&mut parsed.gaps) {
             gap.path.clone_from(&manifest_label);
             coverage.record(gap.in_ecosystem(ecosystem));
@@ -1460,7 +1502,14 @@ impl Checker {
                             return CheckResult::new(item.clone(), DependencyStatus::Undetermined);
                         }
                         let (_, cache_key) = self.route_item(item, fetcher, ecosystem);
-                        evaluate_item(item, &fetched, &cache_key, ecosystem, self.unstable)
+                        evaluate_item(
+                            item,
+                            &fetched,
+                            &cache_key,
+                            ecosystem,
+                            python.as_ref(),
+                            self.unstable,
+                        )
                     })
                     .collect();
                 (results, unreachable_registries)
@@ -1544,6 +1593,7 @@ impl Checker {
             registry_unreachable: !unreachable_registries.is_empty(),
             unreachable_registries,
             workspace_root: workspace.into_root(),
+            includes,
             lockfile: lockfile_path,
             locked_packages: None,
             coverage,
@@ -1754,6 +1804,41 @@ impl Checker {
             p(event);
         }
     }
+}
+
+/// Take the exact version of each item from the requirements files that pin it: those
+/// given with `-c`, or the compiled twin of a `.in` file.
+fn apply_pins(items: &mut [Item], files: &[PathBuf]) -> Vec<Gap> {
+    let mut gaps = Vec::new();
+    for file in files {
+        // A URL is not read. Whatever it would have pinned is listed as having no version.
+        if file.to_string_lossy().contains(":/") {
+            continue;
+        }
+        let gap = |kind, detail: String| Gap::new(kind, label(file), detail);
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) => {
+                gaps.push(gap(GapKind::Unreadable, error.to_string()));
+                continue;
+            }
+        };
+        let pins = match parse(ManifestKind::RequirementsTxt, &text) {
+            Ok(parsed) => parsed.items,
+            Err(error) => {
+                gaps.push(gap(GapKind::Malformed, error.to_string()));
+                continue;
+            }
+        };
+        for item in items.iter_mut() {
+            let named = |pin: &&Item| python_name(&pin.name) == python_name(&item.name);
+            let pin = pins.iter().find(named);
+            if let Some(version) = pin.and_then(|pin| exact_version(pin, Ecosystem::Python)) {
+                item.locked_version.get_or_insert(version);
+            }
+        }
+    }
+    gaps
 }
 
 /// The catalogs of the nearest workspace above `package_json` that declares any.
@@ -2053,6 +2138,7 @@ fn evaluate_item(
     fetched: &FetchedMap,
     cache_key: &str,
     ecosystem: Ecosystem,
+    python: Option<&Constraint>,
     unstable: UnstableFilter,
 ) -> CheckResult {
     if !item.is_checkable() {
@@ -2068,7 +2154,10 @@ fn evaluate_item(
                 evaluate_versions(
                     ecosystem,
                     &item.version_constraint,
-                    versions,
+                    &python.map_or_else(
+                        || Cow::Borrowed(&**versions),
+                        |python| Cow::Owned(versions.for_python(python)),
+                    ),
                     item.locked_version.as_deref(),
                     unstable,
                 ),
@@ -3460,7 +3549,7 @@ mod tests {
                 versions.iter().map(|v| (*v).to_string()).collect(),
             ))),
         );
-        evaluate_item(item, &fetched, CACHE_KEY, ecosystem, unstable)
+        evaluate_item(item, &fetched, CACHE_KEY, ecosystem, None, unstable)
     }
 
     /// A locked version is compared in the same translation as the list it is
