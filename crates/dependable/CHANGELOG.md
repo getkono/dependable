@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/dependable/compare/v0.2.0...v0.3.0) - 2026-12-26
+
+### Added
+
+- *(jvm)* ask more than one Maven repository
+- color the headings, versions and unverified count of check and fix
+- *(list)* color the listing, and line up its columns on a terminal
+- show the commit, profile, compiler and build time in --version
+
+### Fixed
+
+- *(swift)* report a remote binary target beside a Package.resolved ([#231](https://github.com/getkono/dependable/pull/231))
+- *(core)* report Gradle libraries without a version and plugins as not verified ([#230](https://github.com/getkono/dependable/pull/230))
+- *(swift)* pass a package that cannot declare a dependency
+
+### Other
+
+- *(cli)* keep the stand-in proxy on Windows
+
 ## [0.2.0](https://github.com/getkono/dependable/compare/v0.1.3...v0.2.0) - 2026-12-25
 
 ### Added

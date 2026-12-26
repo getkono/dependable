@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/dependable/compare/dependable-tui-v0.2.0...dependable-tui-v0.3.0) - 2026-12-26
+
+### Added
+
+- *(jvm)* ask more than one Maven repository
+
+### Fixed
+
+- *(tui)* keep names from private registries out of the package lookup ([#232](https://github.com/getkono/dependable/pull/232))
+- *(core)* report Gradle libraries without a version and plugins as not verified ([#230](https://github.com/getkono/dependable/pull/230))
+
 ## [0.2.0](https://github.com/getkono/dependable/compare/dependable-tui-v0.1.3...dependable-tui-v0.2.0) - 2026-12-25
 
 ### Added
