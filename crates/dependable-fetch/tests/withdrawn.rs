@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use dependable_fetch::core::GapKind;
 use dependable_fetch::{
-    CheckResult, Checker, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher, NuGetFetcher,
-    PyPiFetcher, RegistryFetcher, build_client,
+    CheckResult, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher,
+    NuGetFetcher, PyPiFetcher, RegistryFetcher, build_client,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -185,28 +185,45 @@ async fn a_deprecated_or_unlisted_nuget_release_is_named_and_never_offered() {
         {"version": "5.4.0", "listed": true, "deprecation": {}},
     ]);
     let legacy = "deprecated: Legacy, CriticalBugs; use Better.Tool; No longer maintained.";
+    let other = "deprecated: Other; use Better.Tool [2.0.0, )";
+    let (current, behind) = (
+        DependencyStatus::UpToDate,
+        DependencyStatus::UpdateAvailable,
+    );
+    // A withdrawn release newer than every one on offer is not behind them.
     let expected = [
-        ("[4.7.0]", Some("unlisted")),
-        ("[4.8.0]", Some(legacy)),
-        ("[4.8]", Some(legacy)),
-        ("4.8", Some(legacy)),
-        ("[4.9.0]", None),
-        ("[5.0.0]", None),
-        (
-            "[5.1.0]",
-            Some("deprecated: Other; use Better.Tool [2.0.0, )"),
-        ),
-        ("[5.2.0]", Some("unlisted; deprecated: Legacy")),
-        ("[5.3]", Some("unlisted")),
-        ("[5.4.0]", Some("deprecated")),
+        ("[4.7.0]", Some("unlisted"), &behind),
+        ("[4.8.0]", Some(legacy), &behind),
+        ("[4.8]", Some(legacy), &behind),
+        ("4.8", Some(legacy), &behind),
+        ("[4.9.0]", None, &behind),
+        ("[5.0.0]", None, &current),
+        ("[5.1.0]", Some(other), &current),
+        ("[5.2.0]", Some("unlisted; deprecated: Legacy"), &current),
+        ("[5.3]", Some("unlisted"), &current),
+        ("[5.4.0]", Some("deprecated"), &current),
+        ("5.4.0", Some("deprecated"), &current),
+        // Ranges only withdrawn releases satisfy, and one that has another.
+        ("[4.7.0,4.9.0)", Some(legacy), &behind),
+        ("[5.4.0,6.0.0)", Some("deprecated"), &current),
+        ("[4.8.0,6.0.0)", None, &current),
+        // No release at all satisfies this one.
+        ("[4.0.0,4.5.0)", None, &behind),
     ];
-    let pins = expected.map(|(pin, _)| pin);
+    let pins = expected.map(|(pin, ..)| pin);
     let checks = check_nuget(inlined, fetched, &pins).await;
-    for ((pin, why), check) in expected.iter().zip(&checks) {
+    for ((pin, why, status), check) in expected.iter().zip(&checks) {
         let tool = find(check, "Tool");
         assert_eq!(tool.withdrawn.as_deref(), *why, "{pin}");
+        assert_eq!(&tool.status, *status, "{pin}");
         assert_eq!(tool.latest_available.as_deref(), Some("5.0.0"), "{pin}");
-        assert_eq!(gaps(check), [], "{pin}");
+        // A range names no exact version, which is a gap of its own.
+        let expected_gaps: &[_] = if pin.contains(',') {
+            &[(GapKind::NoExactVersion, "Tool")]
+        } else {
+            &[]
+        };
+        assert_eq!(gaps(check), expected_gaps, "{pin}");
     }
 }
 
@@ -221,7 +238,9 @@ async fn an_unlisted_nuget_release_is_offered_only_where_nothing_is_listed() {
         let checks = check_nuget(inlined, fetched, &["[1.0.0]", "[1.2.0]"]).await;
         let old = find(&checks[0], "Tool");
         assert_eq!(old.latest_available.as_deref(), Some(latest));
-        let newest = find(&checks[1], "Tool").withdrawn.as_deref();
+        let newest = find(&checks[1], "Tool");
+        assert_eq!(newest.status, DependencyStatus::UpToDate);
+        let newest = newest.withdrawn.as_deref();
         assert_eq!(newest, Some("unlisted; deprecated: Legacy"));
         assert_eq!(gaps(&checks[1]), []);
     }
