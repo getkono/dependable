@@ -325,11 +325,18 @@ fn report_on_what_could_not_be_read_fails_and_names_it() {
     fs::create_dir(dir.join("web")).expect("create the project");
     fs::write(dir.join("web/yarn.lock"), "").expect("write yarn.lock");
     fs::write(dir.join("README.md"), "").expect("write the README");
+    fs::create_dir(dir.join("broken")).expect("create the broken project");
+    fs::write(dir.join("broken/Cargo.toml"), "[dependencies\n").expect("write Cargo.toml");
     let at = |name: &str| dir.join(name).to_str().expect("a UTF-8 path").to_owned();
 
     for (args, named) in [
         (vec![at("nonexistent")], "nonexistent: this path does not"),
         (vec![at("web")], "web/yarn.lock: "),
+        (vec![at("broken")], "broken/Cargo.toml: "),
+        (
+            vec!["--manifest".to_owned(), at("broken/Cargo.toml")],
+            "broken/Cargo.toml: ",
+        ),
         (
             vec!["--manifest".to_owned(), at("web/Cargo.toml")],
             "web/Cargo.toml: this file does not exist",

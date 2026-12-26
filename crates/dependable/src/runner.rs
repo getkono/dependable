@@ -2031,8 +2031,8 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     let checked = engine.check_all(&found, &base).await;
     coverage.merge(checked.coverage);
     let verdict = Verdict::new(&checked.reports, coverage, &exceptions);
-    // The one file that was asked for could not be read.
-    if args.manifest.is_some() && checked.reports.is_empty() && !verdict.coverage.is_complete() {
+    // Files were found, and none of them could be read.
+    if checked.reports.is_empty() && !verdict.coverage.is_complete() {
         return Ok(no_document(&verdict));
     }
     report.unverified = verdict.unverified();
