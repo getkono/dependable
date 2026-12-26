@@ -116,6 +116,14 @@ pub enum TreeError {
         /// The underlying IO error.
         source: std::io::Error,
     },
+    /// [`WorkspaceGraphOptions::package`] names a package the graph does not have.
+    #[error("no package named {name:?} in the dependency graph of {path}")]
+    UnknownPackage {
+        /// The name that was asked for.
+        name: String,
+        /// The project whose graph was built.
+        path: PathBuf,
+    },
     /// A manifest or lockfile failed to parse.
     #[error(transparent)]
     Parse(#[from] ParseError),
@@ -130,11 +138,32 @@ pub enum TreeError {
 ///
 /// # Errors
 /// Returns [`TreeError::NoManifest`] if no `Cargo.toml` is found, [`TreeError::Io`]
-/// on a read failure, or [`TreeError::Parse`] on a malformed lockfile.
+/// on a read failure, [`TreeError::Parse`] on a malformed lockfile, or
+/// [`TreeError::UnknownPackage`] if [`WorkspaceGraphOptions::package`] is not in the graph.
 pub fn build_workspace_graph(
     root: &Path,
     opts: &WorkspaceGraphOptions,
 ) -> Result<WorkspaceGraph, TreeError> {
+    rooted(workspace_graph(root, opts)?, root, opts)
+}
+
+/// `built`, unless `opts` asks for a package it does not have.
+fn rooted(
+    built: WorkspaceGraph,
+    path: &Path,
+    opts: &WorkspaceGraphOptions,
+) -> Result<WorkspaceGraph, TreeError> {
+    match &opts.package {
+        Some(name) if built.graph.roots().is_empty() => Err(TreeError::UnknownPackage {
+            name: name.clone(),
+            path: path.to_path_buf(),
+        }),
+        _ => Ok(built),
+    }
+}
+
+/// [`build_workspace_graph`], before it is known that the package asked for is in it.
+fn workspace_graph(root: &Path, opts: &WorkspaceGraphOptions) -> Result<WorkspaceGraph, TreeError> {
     let start = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let root_dir = locate_root(&start)?;
     let root_content = read(&root_dir.join("Cargo.toml"))?;
@@ -446,10 +475,18 @@ impl Walk<'_> {
         // `read_dir` yields filesystem order, which can differ between machines holding
         // identical contents. Descending in a fixed order is what makes the walk — and
         // with it the duplicate-name rule above — reproducible.
-        let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        //
+        // By the entry's own type, so a symlink is not followed: one into the tree leads
+        // somewhere the walk visits anyway, possibly for ever, and one out of it leads to
+        // crates that are not this repository's.
+        let mut paths: Vec<PathBuf> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+            .map(|entry| entry.path())
+            .collect();
         paths.sort();
         for path in paths {
-            if !path.is_dir() || depth_left == 0 || self.excluded.contains(&path) {
+            if depth_left == 0 || self.excluded.contains(&path) {
                 continue;
             }
             if let Some(name) = path.file_name().and_then(|n| n.to_str())
@@ -583,9 +620,18 @@ fn read(path: &Path) -> Result<String, TreeError> {
 ///
 /// # Errors
 /// Returns [`TreeError::NoManifest`] if `manifest` is not a recognized manifest,
-/// [`TreeError::Io`] if it cannot be read, or [`TreeError::Parse`] if it or its
-/// lockfile is malformed.
+/// [`TreeError::Io`] if it cannot be read, [`TreeError::Parse`] if it or its
+/// lockfile is malformed, or [`TreeError::UnknownPackage`] if
+/// [`WorkspaceGraphOptions::package`] is not in the graph.
 pub fn build_project_graph(
+    manifest: &Path,
+    opts: &WorkspaceGraphOptions,
+) -> Result<WorkspaceGraph, TreeError> {
+    rooted(project_graph(manifest, opts)?, manifest, opts)
+}
+
+/// [`build_project_graph`], before it is known that the package asked for is in it.
+fn project_graph(
     manifest: &Path,
     opts: &WorkspaceGraphOptions,
 ) -> Result<WorkspaceGraph, TreeError> {
@@ -593,7 +639,7 @@ pub fn build_project_graph(
         .ok_or_else(|| TreeError::NoManifest(manifest.to_path_buf()))?;
     if kind == ManifestKind::CargoToml {
         let dir = manifest.parent().unwrap_or(Path::new("."));
-        return build_workspace_graph(dir, opts);
+        return workspace_graph(dir, opts);
     }
 
     let content = read(manifest)?;
