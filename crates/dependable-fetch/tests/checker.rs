@@ -6,9 +6,11 @@ mod support;
 
 use std::sync::Arc;
 
+use dependable_fetch::core::GapKind;
 use dependable_fetch::{
-    Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, JsrFetcher, ManifestKind,
-    NpmFetcher, PackageSource, PackagistFetcher, PyPiFetcher, ScopedRegistry, build_client,
+    Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, HexFetcher, JsrFetcher,
+    ManifestKind, NpmFetcher, PackageSource, PackagistFetcher, PubDevFetcher, PyPiFetcher,
+    ScopedRegistry, build_client,
 };
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -340,7 +342,8 @@ async fn check_composer_json_with_lockfile() {
         .unwrap();
 
     let manifest = r#"{ "require": { "php": ">=8.0", "monolog/monolog": "^2.0" } }"#;
-    let lock = r#"{ "packages": [ { "name": "monolog/monolog", "version": "2.0.0" } ] }"#;
+    let lock = r#"{ "packages": [ { "name": "monolog/monolog", "version": "2.0.0",
+        "notification-url": "https://packagist.org/downloads/" } ] }"#;
     let check = checker
         .check_manifest(ManifestKind::ComposerJson, manifest, Some(lock))
         .await
@@ -1559,4 +1562,170 @@ beta = { version = "1", registry = "second" }
         Some(index.uri().trim_end_matches('/'))
     );
     assert!(check.registry_unreachable);
+}
+
+/// Every request `server` received, as one text to search for a name in.
+async fn sent(server: &MockServer) -> String {
+    let requests = server.received_requests().await.unwrap();
+    let text = |r: &wiremock::Request| format!("{} {}\n", r.url, String::from_utf8_lossy(&r.body));
+    requests.iter().map(text).collect()
+}
+
+/// The names of the gaps that say a package's source is not a public registry.
+fn unidentified(check: &dependable_fetch::ManifestCheck) -> Vec<&str> {
+    let gaps = check.coverage.gaps().iter();
+    gaps.filter(|gap| gap.kind == GapKind::UnidentifiedSource)
+        .filter_map(|gap| Some(gap.package.as_ref()?.name.as_str()))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_dependency_locked_to_a_private_source_is_sent_neither_to_osv_nor_the_registry() {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    for (at, body) in [
+        (
+            "/p2/acme/open.json",
+            r#"{"packages":{"acme/open":[{"version":"1.0.0"}]}}"#,
+        ),
+        (
+            "/api/packages/open",
+            r#"{"name":"open","versions":[{"version":"1.0.0"}],"releases":[{"version":"1.0.0"}]}"#,
+        ),
+        ("/open", r#"{"versions":{"1.0.0":{}}}"#),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    let client = build_client().unwrap();
+    let at = server.uri();
+    let checker = Checker::builder()
+        .http_client(client.clone())
+        .registry(
+            Ecosystem::Php,
+            Arc::new(PackagistFetcher::with_registry(client.clone(), &at)),
+        )
+        .registry(
+            Ecosystem::Dart,
+            Arc::new(PubDevFetcher::with_registry(client.clone(), &at)),
+        )
+        .registry(
+            Ecosystem::Elixir,
+            Arc::new(HexFetcher::with_registry(client.clone(), &at)),
+        )
+        .registry(
+            Ecosystem::Npm,
+            Arc::new(NpmFetcher::with_registry(client, &at)),
+        )
+        .osv_url(format!("{at}/v1/querybatch"))
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    for (kind, manifest, lock) in [
+        (
+            ManifestKind::ComposerJson,
+            r#"{"require": {"acme/open": "^1.0", "acme/secret": "^1.0"}}"#,
+            r#"{"packages": [
+                {"name": "acme/open", "version": "1.0.0",
+                 "notification-url": "https://packagist.org/downloads/"},
+                {"name": "acme/secret", "version": "1.0.0",
+                 "dist": {"type": "zip", "url": "https://satis.corp.example/secret.zip"}}]}"#,
+        ),
+        (
+            ManifestKind::PubspecYaml,
+            "dependencies:\n  open: ^1.0.0\n  secret: ^1.0.0\n",
+            "packages:
+  open: {description: {name: open, url: \"https://pub.dev\"}, source: hosted, version: \"1.0.0\"}
+  secret: {description: {name: secret, url: \"https://pub.corp.example\"}, source: hosted, version: \"1.0.0\"}
+",
+        ),
+        (
+            ManifestKind::MixExs,
+            r#"[{:open, "~> 1.0"}, {:secret, "~> 1.0"}]"#,
+            r#"%{
+  "open": {:hex, :open, "1.0.0", "x", [:mix], [], "hexpm", "y"},
+  "secret": {:hex, :secret, "1.0.0", "x", [:mix], [], "hexpm:acme", "y"},
+}"#,
+        ),
+        (
+            ManifestKind::PackageJson,
+            r#"{"dependencies": {"open": "^1.0.0", "secret": "^1.0.0"}}"#,
+            r#"{"lockfileVersion": 3, "packages": {
+                "": {"dependencies": {"open": "^1.0.0", "secret": "^1.0.0"}},
+                "node_modules/open": {"version": "1.0.0", "resolved": "https://registry.npmjs.org/open/-/open-1.0.0.tgz"},
+                "node_modules/secret": {"version": "1.0.0", "resolved": "https://npm.corp.example/secret/-/secret-1.0.0.tgz"}}}"#,
+        ),
+    ] {
+        let check = checker
+            .check_manifest(kind, manifest, Some(lock))
+            .await
+            .unwrap();
+        let named = unidentified(&check);
+        assert_eq!(named.len(), 1, "{kind:?}: {:?}", check.coverage.gaps());
+        assert!(named[0].ends_with("secret"));
+        assert_eq!(check.coverage.verified(), 1, "{kind:?}");
+    }
+    // Nothing locks this one: the manifest itself says whose it is.
+    let own = r#"[{:secret, "1.0.0", organization: "acme"}]"#;
+    let check = checker
+        .check_manifest(ManifestKind::MixExs, own, None)
+        .await
+        .unwrap();
+    assert_eq!(unidentified(&check), ["secret"]);
+    let sent = sent(&server).await;
+    assert!(sent.contains("open"), "{sent}");
+    assert!(!sent.contains("secret"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_jsr_package_is_not_compared_with_npm_advisories() {
+    let osv = MockServer::start().await;
+    let namesake = support::ranged("GHSA-npm", "npm", "@acme/pkg", "2.0.0", &["1.0.0"]);
+    support::mount(&osv, &[namesake]).await;
+    let npm = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/chalk"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"{"versions":{"5.0.0":{}}}"#))
+        .mount(&npm)
+        .await;
+    let jsr = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/@acme/pkg/meta.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_string(r#"{"latest":"1.1.0","versions":{"1.0.0":{},"1.1.0":{}}}"#),
+        )
+        .mount(&jsr)
+        .await;
+    let client = build_client().unwrap();
+    let checker = Checker::builder()
+        .http_client(client.clone())
+        .registry(
+            Ecosystem::Npm,
+            Arc::new(NpmFetcher::with_registry(client.clone(), npm.uri())),
+        )
+        .jsr_registry(Arc::new(JsrFetcher::with_registry(client, jsr.uri())))
+        .osv_url(format!("{}/v1/querybatch", osv.uri()))
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    let manifest = r#"{"imports": {"x": "jsr:@acme/pkg@1.0.0", "chalk": "npm:chalk@5.0.0"}}"#;
+    let check = checker
+        .check_manifest(ManifestKind::DenoJson, manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(unidentified(&check), ["@acme/pkg"]);
+    assert_eq!(check.coverage.verified(), 1, "chalk");
+    let found = |name: &str| check.results.iter().find(|r| r.item.name == name).unwrap();
+    assert!(found("@acme/pkg").advisories.is_empty());
+    // JSR itself is still asked, so an update is still shown.
+    assert_eq!(
+        found("@acme/pkg").latest_available.as_deref(),
+        Some("1.1.0")
+    );
+    assert!(!sent(&osv).await.contains("acme"));
+    assert!(!sent(&npm).await.contains("acme"));
 }

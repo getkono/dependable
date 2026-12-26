@@ -631,3 +631,27 @@ fn an_unrecognized_file_is_not_a_manifest() {
         .is_err()
     );
 }
+
+/// npm can publish a package under the same name, and a lookup goes by this source.
+#[test]
+fn a_jsr_dependency_is_not_a_package_from_npm() {
+    let dir = TempDir::new().expect("tempdir");
+    let manifest = dir.path().join("deno.json");
+    write(
+        &manifest,
+        r#"{ "imports": { "a": "jsr:@acme/pkg@1.0.0", "b": "npm:chalk@5.0.0" } }"#,
+    );
+    let built = build_project_graph(&manifest, &WorkspaceGraphOptions::default()).expect("graph");
+    let source = |name| {
+        let node = built.graph.nodes().iter().find(|n| n.name == name);
+        node.and_then(|n| n.source.clone())
+    };
+    assert_eq!(
+        source("@acme/pkg").as_deref(),
+        Some("registry+https://jsr.io")
+    );
+    assert_eq!(
+        source("chalk").as_deref(),
+        Some("registry+https://registry.npmjs.org")
+    );
+}

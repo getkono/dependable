@@ -787,13 +787,14 @@ fn declared_pin(item: &Item, ecosystem: Ecosystem) -> Option<&str> {
 }
 
 /// The registry `item` is declared to come from, spelled as a lockfile spells one: the one
-/// it names, by address or by alias, or else the ecosystem's default.
+/// it names, by address or by alias, JSR for a `jsr:` one, or else the ecosystem's default.
 fn declared_registry(item: &Item, ecosystem: Ecosystem) -> String {
-    let registry = item.registry.as_deref();
-    format!(
-        "registry+{}",
-        registry.unwrap_or_else(|| ecosystem.default_registry())
-    )
+    let registry = match (&item.registry, item.source) {
+        (Some(registry), _) => registry,
+        (None, PackageSource::Jsr) => crate::registries::jsr::DEFAULT_REGISTRY,
+        (None, _) => ecosystem.default_registry(),
+    };
+    format!("registry+{registry}")
 }
 
 /// Move `package` to the registry a later declaration of the same name states, when the
@@ -801,7 +802,7 @@ fn declared_registry(item: &Item, ecosystem: Ecosystem) -> String {
 /// one place must not be looked up because another place did not say so.
 fn prefer_named_registry(package: &mut LockedPackage, item: &Item, ecosystem: Ecosystem) {
     let default = format!("registry+{}", ecosystem.default_registry());
-    if item.registry.is_some() && package.source.as_deref() == Some(&default) {
+    if package.source.as_deref() == Some(&default) {
         package.source = Some(declared_registry(item, ecosystem));
     }
 }
