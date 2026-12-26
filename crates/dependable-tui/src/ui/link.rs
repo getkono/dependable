@@ -24,8 +24,33 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 /// Start of a hyperlink: `ESC ] 8 ; ; <url> ESC \`.
+///
+/// Every byte of `url` outside printable ASCII is percent-encoded, which is all OSC 8
+/// allows in one. A registry wrote it, and an escape or a C1 control left in would end
+/// the link and start a sequence of its own.
 fn open(url: &str) -> String {
-    format!("\x1b]8;;{url}\x1b\\")
+    use std::fmt::Write as _;
+
+    let mut out = String::from("\x1b]8;;");
+    for byte in url.bytes() {
+        if byte.is_ascii_graphic() {
+            out.push(char::from(byte));
+        } else {
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out.push_str("\x1b\\");
+    out
+}
+
+/// `text` without its control characters, and without the ones that reorder or break a
+/// line. A cell's symbol reaches the terminal as it is, so the label may hold neither.
+fn label(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars().filter(|c| !hidden(*c)).collect()
 }
 
 /// End of a hyperlink: the same sequence with an empty URL.
@@ -35,7 +60,7 @@ const CLOSE: &str = "\x1b]8;;\x1b\\";
 ///
 /// Does nothing when the position is outside `area`, and truncates when the text
 /// would overrun the area's right edge — a link is never worth corrupting the
-/// layout for.
+/// layout for. Neither `url` nor `text` can add a control sequence of its own.
 ///
 /// # Why it claims the whole tail
 ///
@@ -55,7 +80,7 @@ pub fn write(buf: &mut Buffer, area: Rect, x: u16, y: u16, url: &str, text: &str
         return;
     }
     let available = area.right() - x;
-    let text = truncate(text, available);
+    let text = truncate(&label(text), available);
     if text.is_empty() {
         return;
     }
@@ -153,6 +178,31 @@ mod tests {
             cell.symbol().contains(CLOSE),
             "the link is terminated before its padding"
         );
+    }
+
+    #[test]
+    fn a_registry_cannot_put_a_sequence_of_its_own_in_a_link() {
+        // ESC and BEL end the link, and U+009C and U+009D are the one-character
+        // spellings of `ESC \` and `ESC ]`.
+        let mut buf = Buffer::empty(area());
+        write(
+            &mut buf,
+            area(),
+            0,
+            1,
+            "https://e.com/\x1b\\\x07\u{9c}\u{9d}52;c;cHduZWQ=\u{e9} x",
+            "a\x1b]52;c;eA==\x07\u{9c}\u{9b}2J\u{202e}b\nc",
+            Style::default(),
+        );
+        assert_eq!(
+            buf.cell((0, 1)).unwrap().symbol().trim_end(),
+            "\x1b]8;;https://e.com/%1B\\%07%C2%9C%C2%9D52;c;cHduZWQ=%C3%A9%20x\x1b\\\
+             a]52;c;eA==2Jbc\x1b]8;;\x1b\\"
+        );
+        for x in 1..20 {
+            let symbol = buf.cell((x, 1)).unwrap().symbol();
+            assert!(!symbol.contains(char::is_control), "column {x}: {symbol:?}");
+        }
     }
 
     #[test]
