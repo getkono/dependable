@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/dependable/compare/dependable-fetch-v0.2.0...dependable-fetch-v0.3.0) - 2026-12-26
+
+### Added
+
+- *(fetch)* report deprecated and unlisted NuGet releases ([#235](https://github.com/getkono/dependable/pull/235))
+- *(jvm)* ask more than one Maven repository
+
+### Fixed
+
+- *(fetch)* withhold a snapshot a private repository may supply ([#234](https://github.com/getkono/dependable/pull/234))
+- *(tui)* keep names from private registries out of the package lookup ([#232](https://github.com/getkono/dependable/pull/232))
+- *(swift)* report a remote binary target beside a Package.resolved ([#231](https://github.com/getkono/dependable/pull/231))
+- *(core)* report Gradle libraries without a version and plugins as not verified ([#230](https://github.com/getkono/dependable/pull/230))
+- *(swift)* pass a package that cannot declare a dependency
+- treat exact Maven and NuGet versions that are not semver as exact
+
 ## [0.2.0](https://github.com/getkono/dependable/compare/dependable-fetch-v0.1.3...dependable-fetch-v0.2.0) - 2026-12-25
 
 ### Added
