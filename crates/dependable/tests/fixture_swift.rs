@@ -887,6 +887,147 @@ fn a_missing_package_resolved_can_be_acknowledged() {
     assert_eq!(output.status.code(), Some(0), "{stderr}");
 }
 
+/// An advisory service on loopback that knows of nothing against the one package
+/// asked for, under either spelling of its address.
+fn advisory_service() -> String {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let address = listener.local_addr().expect("address");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = BufReader::new(stream.expect("connection"));
+            let (mut line, mut length) = (String::new(), 0);
+            while stream.read_line(&mut line).expect("head") > 2 {
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().expect("length");
+                }
+                line.clear();
+            }
+            stream.read_exact(&mut vec![0; length]).expect("body");
+            let body = r#"{"results":[{},{}]}"#;
+            let _ = write!(
+                stream.get_mut(),
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    format!("http://{address}/v1/querybatch")
+}
+
+/// `check_package` with `swift-log` pinned and the advisory service on loopback.
+fn check_pinned(name: &str, files: &[(&str, &str)]) -> std::process::Output {
+    let resolved = r#"{"pins": [{"identity": "swift-log", "kind": "remoteSourceControl",
+        "location": "https://github.com/apple/swift-log.git",
+        "state": {"revision": "00", "version": "1.6.2"}}], "version": 2}"#;
+    let config = format!(
+        "[vulnerability]\nosv_batch_url = \"{}\"\n",
+        advisory_service()
+    );
+    let mut all = vec![
+        ("Package.resolved", resolved),
+        (".dependable.toml", &config),
+    ];
+    all.extend(files);
+    check_package(name, &all)
+}
+
+/// A manifest with an ordinary dependency and `target` in its target list.
+fn pinned_manifest(target: &str) -> String {
+    format!(
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"A\",\n  \
+         dependencies: [.package(url: \"https://github.com/apple/swift-log.git\", from: \"1.6.0\")],\n  \
+         targets: [{target}])\n"
+    )
+}
+
+const REMOTE_BINARY: &str =
+    ".binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")";
+
+/// `Package.resolved` never lists a binary target, so reading it verifies none.
+#[test]
+fn a_remote_binary_target_is_not_verified_by_a_package_resolved() {
+    let ordinary = pinned_manifest(".target(name: \"A\")");
+    let remote = pinned_manifest(REMOTE_BINARY);
+    for (name, files, path) in [
+        (
+            "swift_pinned_remote",
+            vec![("Package.swift", remote.as_str())],
+            "Package.swift",
+        ),
+        (
+            "swift_pinned_remote_sibling",
+            vec![
+                ("Package.swift", ordinary.as_str()),
+                ("Package@swift-5.9.swift", remote.as_str()),
+            ],
+            "Package@swift-5.9.swift",
+        ),
+    ] {
+        let output = check_pinned(name, &files);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{name}: {stdout}{stderr}");
+        assert!(stdout.contains("Verified 1 package"), "{name}: {stdout}");
+        let gap = format!(
+            "  {path}: seems to declare a remote `.binaryTarget(url:)` (\"B\"), \
+             which Package.resolved never lists"
+        );
+        assert!(stderr.contains(&gap), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_pinned_swift_package_without_a_remote_binary_target_passes() {
+    for (name, target) in [
+        ("swift_pinned_ordinary", ".target(name: \"A\")"),
+        (
+            "swift_pinned_local_binary",
+            ".binaryTarget(name: \"B\", path: \"B.xcframework\")",
+        ),
+    ] {
+        let manifest = pinned_manifest(target);
+        let files = [
+            ("Package.swift", manifest.as_str()),
+            ("Package@swift-5.9.swift", manifest.as_str()),
+        ];
+        let output = check_pinned(name, &files);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{name}: {stdout}{stderr}");
+        assert!(stdout.contains("Verified 1 package"), "{name}: {stdout}");
+    }
+}
+
+/// A manifest named by a directory cannot be read on any platform.
+#[test]
+fn a_swift_manifest_that_cannot_be_read_beside_a_package_resolved_is_a_gap() {
+    let (_tmp, dir) = scratch("swift_pinned_unreadable");
+    let manifest = pinned_manifest(".target(name: \"A\")");
+    std::fs::write(dir.join("Package.swift"), manifest).unwrap();
+    std::fs::write(
+        dir.join("Package.resolved"),
+        r#"{"pins": [], "version": 2}"#,
+    )
+    .unwrap();
+    let check = || {
+        let output = run(&["check", dir.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        (output.status.code(), stderr)
+    };
+    let (code, stderr) = check();
+    assert_eq!(code, Some(0), "{stderr}");
+    std::fs::create_dir(dir.join("Package@swift-5.9.swift")).unwrap();
+    let (code, stderr) = check();
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(
+        stderr.contains("  Package@swift-5.9.swift: could not be read"),
+        "{stderr}"
+    );
+}
+
 /// A half-written `Package.resolved` used to crash the process outright, and the
 /// degradation waiting behind that crash was worse: a *prefix* of the pins,
 /// presented as the whole dependency list, with the packages past the cut never
