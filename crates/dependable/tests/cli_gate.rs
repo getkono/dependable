@@ -561,6 +561,16 @@ fn a_metadata_document_listing_no_versions_is_not_exempt_from_the_gate() {
 
 /// Check a catalog of `entries` below `com.acme:thing` 1.0.0, which is up to date.
 fn check_catalog(name: &str, entries: &str, args: &[&str]) -> (String, String, i32) {
+    run_catalog("check", name, entries, args)
+}
+
+/// Run `subcommand` on the catalog [`check_catalog`] describes.
+fn run_catalog(
+    subcommand: &str,
+    name: &str,
+    entries: &str,
+    args: &[&str],
+) -> (String, String, i32) {
     let (_tmp, dir) = workdir(name);
     let base = registry(vec![(
         "/com/acme/thing/maven-metadata.xml".to_string(),
@@ -579,7 +589,7 @@ fn check_catalog(name: &str, entries: &str, args: &[&str]) -> (String, String, i
         ),
     )
     .unwrap();
-    outcome(&check(&dir, &config, args))
+    outcome(&run(subcommand, &dir, &config, args))
 }
 
 const UNCHECKED_ENTRIES: &str = "managed = { module = \"com.acme:managed\" }\n\
@@ -605,6 +615,54 @@ fn a_catalog_entry_that_was_not_checked_is_a_gap() {
             "{name}: {stderr}"
         );
     }
+}
+
+/// The gap line stops at eight names, and each plugin is acknowledged by its own.
+#[test]
+fn every_catalog_plugin_is_named_however_many_there_are() {
+    let ids: Vec<String> = (1..=12).map(|n| format!("com.acme.plugin{n:02}")).collect();
+    let mut entries = "[plugins]\n".to_owned();
+    for (n, id) in ids.iter().enumerate() {
+        entries.push_str(&format!("p{n} = {{ id = \"{id}\", version = \"1.0\" }}\n"));
+    }
+    let (stdout, stderr, code) = check_catalog("gate_catalog_plugins", &entries, &[]);
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("and 4 more"), "stderr: {stderr}");
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.contains("Gradle plugins") && ids.iter().all(|id| line.contains(id))),
+        "stderr: {stderr}"
+    );
+}
+
+const NAMELESS_LIBRARY: &str = "nameless = { version = \"1.0\" }\n";
+
+/// An entry that names no package is a gap in reading the file, so it stands whether or
+/// not the scan runs.
+#[test]
+fn a_catalog_library_that_names_no_package_is_a_gap_with_or_without_the_scan() {
+    for args in [&[][..], &["--no-vuln", "--fail-on", "outdated"]] {
+        let (stdout, stderr, code) = check_catalog("gate_catalog_nameless", NAMELESS_LIBRARY, args);
+        assert_eq!(code, 2, "{args:?} stdout: {stdout}\nstderr: {stderr}");
+        assert!(
+            stderr.contains("NOT VERIFIED (1):")
+                && stderr.contains("nameless: is a library entry that does not name"),
+            "{args:?} stderr: {stderr}"
+        );
+    }
+}
+
+/// `fix` could not look the entry up either, and its error says which entry it was.
+#[test]
+fn fix_names_the_catalog_library_it_could_not_read() {
+    let (stdout, stderr, code) = run_catalog("fix", "fix_catalog_nameless", NAMELESS_LIBRARY, &[]);
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(
+        stderr.lines().any(|line| line.starts_with("error: ")
+            && line.contains("libs.versions.toml: nameless: is a library entry")),
+        "stderr: {stderr}"
+    );
 }
 
 #[test]

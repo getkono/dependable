@@ -145,7 +145,15 @@ impl Parser for GradleCatalogParser {
             items.push(item);
         }
 
-        // A gap may be printed grouped with others, by name alone. These keep the reason.
+        // Gaps may be printed grouped: a few by name, the rest as a count, and no reason.
+        // These name every one, which is what acknowledging them takes.
+        let nameless = gap_names(&gaps, GapKind::Malformed);
+        if !nameless.is_empty() {
+            notices.push(format!(
+                "these library entries do not name a `group:artifact`, and they are not \
+                 checked: {nameless}"
+            ));
+        }
         if !managed.is_empty() {
             notices.push(format!(
                 "these libraries have no version in this catalog, so it comes from elsewhere, \
@@ -153,13 +161,30 @@ impl Parser for GradleCatalogParser {
                 managed.join(", ")
             ));
         }
-        gaps.extend(plugin_gaps(root, &versions));
+        let plugins = plugin_gaps(root, &versions);
+        if !plugins.is_empty() {
+            notices.push(format!(
+                "these are Gradle plugins, and plugins are not checked: {}",
+                gap_names(&plugins, GapKind::UnidentifiedSource)
+            ));
+        }
+        gaps.extend(plugins);
 
         let mut parsed = ParsedManifest::new(ManifestKind::GradleVersionCatalog, items);
         parsed.notices = notices;
         parsed.gaps = gaps;
         Ok(parsed)
     }
+}
+
+/// The packages the gaps of one kind are about, as a list to print.
+fn gap_names(gaps: &[Gap], kind: GapKind) -> String {
+    let names: Vec<&str> = gaps
+        .iter()
+        .filter(|gap| gap.kind == kind)
+        .filter_map(|gap| Some(gap.package.as_ref()?.name.as_str()))
+        .collect();
+    names.join(", ")
 }
 
 /// A library whose version this catalog does not give, and why.
@@ -648,6 +673,9 @@ testing = ["junit-jupiter"]
             found,
             ["nameless", "word", "number"].map(|alias| (GapKind::Malformed, alias.to_owned()))
         );
+        let notices = GradleCatalogParser.parse(content).unwrap().notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].ends_with("nameless, word, number"));
     }
 
     #[test]
