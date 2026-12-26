@@ -18,6 +18,12 @@
 //! SwiftPM writes no `Package.resolved` when there is nothing to pin, so a missing one
 //! may mean a package without dependencies. [`package_swift_declares_nothing`] tells
 //! that case apart without extracting anything.
+//!
+//! `Package.resolved` never lists a binary target that is downloaded either, so
+//! [`package_swift_remote_binary_targets`] looks for those by name.
+
+use std::collections::HashMap;
+use std::ops::Range;
 
 use crate::error::ParseError;
 use crate::manifest::ManifestKind;
@@ -119,6 +125,120 @@ pub fn package_swift_declares_nothing(content: &str) -> bool {
         }
     }
     is_manifest
+}
+
+/// The remote binary targets a `Package.swift` with this `content` seems to declare, which
+/// no `Package.resolved` lists. `None` when there is no sign of one, and otherwise the
+/// names of those that are named by a plain literal, which may be none of them.
+///
+/// Unlike [`package_swift_declares_nothing`] this is a search, because it has to pass a
+/// manifest with ordinary dependencies. It finds:
+///
+/// - `binaryTarget` used in any way but a call with a `path` and neither `url` nor
+///   `checksum`, which is the local form;
+/// - `checksum` as a label or a member, which every other way to build one needs.
+///
+/// A manifest that hides both names, for example behind another module, is not found.
+/// Lines that are plainly nothing but a `//` comment are ignored. Other comments and
+/// strings count as code, so that misreading one can only find too much.
+#[must_use]
+pub fn package_swift_remote_binary_targets(content: &str) -> Option<Vec<String>> {
+    let code: String = content
+        .split_inclusive(['\n', '\r'])
+        .map(|line| if is_only_comment(line) { "\n" } else { line })
+        .collect();
+    // Found once for the whole file: calls can hold each other, and reading the arguments
+    // of each would take time quadratic in the size of the file.
+    let ends = closing_parentheses(&code);
+    let paths = labels(&code, &["path"]);
+    let downloads = labels(&code, &["url", "checksum"]);
+    let mut found = false;
+    let mut names = Vec::new();
+    for (start, word) in words(&code) {
+        let after = &code[start + word.len()..];
+        match word {
+            "binaryTarget" => {
+                let after = after.strip_prefix('`').unwrap_or(after);
+                let after = after.trim_start_matches([' ', '\t']);
+                let open = code.len() - after.len();
+                // Up to the end of the file when nothing closes the call.
+                let arguments = after
+                    .starts_with('(')
+                    .then(|| open + 1..ends.get(&open).copied().unwrap_or(code.len()));
+                if arguments
+                    .as_ref()
+                    .is_some_and(|within| has_any(&paths, within) && !has_any(&downloads, within))
+                {
+                    continue;
+                }
+                found = true;
+                let name = arguments.and_then(|within| literal_name(&code[within]));
+                names.extend(name.map(str::to_owned));
+            }
+            "checksum" => {
+                let before = &code[..start];
+                let before = before.strip_suffix('`').unwrap_or(before);
+                found |= before.ends_with('.') || is_label(after);
+            }
+            _ => {}
+        }
+    }
+    found.then_some(names)
+}
+
+/// Where each parenthesis in `text` that is closed opens, with where it closes. One inside
+/// a string or a comment counts as well.
+fn closing_parentheses(text: &str) -> HashMap<usize, usize> {
+    let mut open = Vec::new();
+    let mut ends = HashMap::new();
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => open.push(at),
+            ')' => ends.extend(open.pop().map(|start| (start, at))),
+            _ => {}
+        }
+    }
+    ends
+}
+
+/// Where `text` has one of `names` as an argument label, in ascending order.
+fn labels(text: &str, names: &[&str]) -> Vec<usize> {
+    words(text)
+        .filter(|(start, word)| names.contains(word) && is_label(&text[start + word.len()..]))
+        .map(|(start, _)| start)
+        .collect()
+}
+
+/// Whether one of the ascending `positions` lies `within` the range.
+fn has_any(positions: &[usize], within: &Range<usize>) -> bool {
+    let first = positions.partition_point(|at| *at < within.start);
+    positions.get(first).is_some_and(|at| *at < within.end)
+}
+
+/// The name `arguments` start with, when it is a literal and nothing is added to it.
+fn literal_name(arguments: &str) -> Option<&str> {
+    let value = arguments.trim_start().strip_prefix("name")?.trim_start();
+    let value = value.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let (name, rest) = value.split_once('"')?;
+    let is_whole = rest.trim_start().starts_with(',');
+    (is_whole && !name.is_empty() && !name.contains(['\\', '\n', '\r'])).then_some(name)
+}
+
+/// Whether the word before `after` is an argument label.
+fn is_label(after: &str) -> bool {
+    let after = after.strip_prefix('`').unwrap_or(after);
+    after.trim_start().starts_with(':')
+}
+
+/// Every word in `text`, with where it starts.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let start = end + text[end..].find(is_word)?;
+        let word = leading_word(&text[start..]);
+        end = start + word.len();
+        Some((start, word))
+    })
 }
 
 /// Whether `package`, between `before` and `after` on its line, is the variable every
@@ -405,6 +525,156 @@ for target in package.targets {
 }
 "#;
         assert!(package_swift_declares_nothing(manifest));
+    }
+
+    #[test]
+    fn a_remote_binary_target_is_found_and_named_where_the_text_allows() {
+        let call =
+            ".binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")";
+        for (text, names) in [
+            (call, vec!["B"]),
+            (
+                ".binaryTarget(\n    name: \"B\",\n    url: \"https://example.com/b.zip\",\n    checksum: \"00\"\n)",
+                vec!["B"],
+            ),
+            (
+                ".binaryTarget(name: \"L\", path: \"L.xcframework\"),\n.binaryTarget(name: \"B\", url: u(\"b\"), checksum: c)",
+                vec!["B"],
+            ),
+            // Commented out in part, and an address that looks like a comment.
+            (
+                ".binaryTarget(\n    name: \"B\",\n    // path: \"B.xcframework\"\n    url: \"https://example.com/b.zip\", checksum: \"00\")",
+                vec!["B"],
+            ),
+            // A parenthesis in a string ends the arguments early or late.
+            (
+                ".binaryTarget(name: \"B)\", url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: \"B(\", url: address, checksum: sum)",
+                vec!["B("],
+            ),
+            // A name that is not only a literal is not given as one.
+            (
+                ".binaryTarget(name: \"B\\(n)\", url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: \"B\" + n, url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: n, url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                "Target.`binaryTarget`(name: \"B\", `url`: address, `checksum`: sum)",
+                vec!["B"],
+            ),
+            (
+                ".binaryTarget /* c */ (name: \"B\", url: address, checksum: sum)",
+                vec![],
+            ),
+            // References, and what does not go through `binaryTarget`.
+            (
+                "let remote: (String, String, String) -> Target = Target.binaryTarget",
+                vec![],
+            ),
+            (
+                "let remote = Target.binaryTarget(name:url:checksum:)",
+                vec![],
+            ),
+            (
+                "Target(name: \"B\", url: address, type: .binary, checksum: sum)",
+                vec![],
+            ),
+            ("target.checksum = sum", vec![]),
+            ("target.`checksum` = sum", vec![]),
+            ("target[keyPath: \\Target.checksum] = sum", vec![]),
+        ] {
+            let names = names.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                package_swift_remote_binary_targets(&bare(text)),
+                Some(names),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_a_remote_binary_target_shows_none() {
+        for manifest in [
+            String::new(),
+            "{{{ not swift".to_owned(),
+            MANIFEST.to_owned(),
+            bare(""),
+            bare(".binaryTarget(name: \"B\", path: \"B.xcframework\")"),
+            bare(".binaryTarget(\n    name: \"B\",\n    path: \"vendor/url/B.xcframework\"\n)"),
+            bare(
+                ".binaryTarget(\n    name: \"B\",\n    // url: \"https://example.com/b.zip\", checksum: \"00\"\n    path: \"B\")",
+            ),
+            bare(
+                "// .binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")",
+            ),
+            bare(".package(url: \"https://example.com/swift-checksum.git\", from: \"1.0.0\")"),
+            bare(
+                ".target(name: \"C\", dependencies: [.product(name: \"checksum\", package: \"checksum\")])",
+            ),
+        ] {
+            assert_eq!(
+                package_swift_remote_binary_targets(&manifest),
+                None,
+                "{manifest}"
+            );
+        }
+    }
+
+    /// Calls that hold each other are each judged by all of their own arguments.
+    #[test]
+    fn a_nested_binary_target_is_judged_by_its_own_arguments() {
+        let remote = "binaryTarget(name: \"R\", url: address)";
+        let local = "binaryTarget(name: \"L\", path: \"L\")";
+        for (text, names) in [
+            (format!("f({local}, {remote})"), Some(vec!["R"])),
+            (format!("f({remote}, {local})"), Some(vec!["R"])),
+            (
+                format!("binaryTarget(name: \"O\", path: f({remote}))"),
+                Some(vec!["O", "R"]),
+            ),
+            (
+                format!("binaryTarget(name: \"O\", url: f({local}))"),
+                Some(vec!["O"]),
+            ),
+            (format!("binaryTarget(name: \"O\", at: f({local}))"), None),
+            // Never closed, so everything after it counts as its arguments.
+            (
+                format!("binaryTarget(name: \"O\", path: \"O\"\n{remote}"),
+                Some(vec!["O", "R"]),
+            ),
+            (format!("binaryTarget(name: \"O\"\n{local}"), None),
+            (format!(") {local})"), None),
+        ] {
+            let names = names.map(|names| names.into_iter().map(str::to_owned).collect());
+            assert_eq!(package_swift_remote_binary_targets(&text), names, "{text}");
+        }
+    }
+
+    /// A search of the rest of the file for every call takes minutes on these.
+    #[test]
+    fn many_calls_that_hold_each_other_are_searched_in_linear_time() {
+        let count = 20_000;
+        let local = ".binaryTarget(name: \"B\", path: \"B\", ";
+        let started = std::time::Instant::now();
+        for (text, found) in [
+            (".binaryTarget(".repeat(count), Some(Vec::new())),
+            (local.repeat(count), None),
+            (local.repeat(count) + &")".repeat(count), None),
+        ] {
+            assert_eq!(package_swift_remote_binary_targets(&text), found);
+        }
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 20, "took {taken:?}");
     }
 
     /// Text that is not a manifest at all proves nothing about the package.

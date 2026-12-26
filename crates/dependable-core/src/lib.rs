@@ -45,9 +45,9 @@ pub use parsers::{
     GoModParser, GradleCatalogParser, MixExsParser, PackageField, PackageJsonParser,
     PackageSwiftParser, Parser, PnpmWorkspaceParser, PomXmlParser, ProjectMeta, ProjectRole,
     PubspecYamlParser, PyprojectTomlParser, RequirementsTxtParser, WorkspaceDecl,
-    package_swift_declares_nothing, parse, parse_cargo_config, parse_package_manifest,
-    parse_package_name, parse_project, parse_workspace, resolve_workspace_inheritance,
-    setup_declares_nothing, workspace_pointer,
+    package_swift_declares_nothing, package_swift_remote_binary_targets, parse, parse_cargo_config,
+    parse_package_manifest, parse_package_name, parse_project, parse_workspace,
+    resolve_workspace_inheritance, setup_declares_nothing, workspace_pointer,
 };
 pub use result::{CheckResult, DependencyStatus, ErrorOrigin};
 pub use semver::{

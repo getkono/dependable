@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use dependable_core::{
     DependencyKind, Ecosystem, Gap, GapKind, Item, LockfileKind, ManifestKind,
     UNREADABLE_MANIFESTS, UnreadableManifest, WorkspaceRoots, package_swift_declares_nothing,
-    parse, parse_lockfile, setup_declares_nothing,
+    package_swift_remote_binary_targets, parse, parse_lockfile, setup_declares_nothing,
 };
 
 /// Directories never descended into during discovery: build output, vendored
@@ -735,6 +735,9 @@ impl std::fmt::Display for LockfileNotice {
 /// A `Package.resolved` that is absent is reported too, since it is the dependency list
 /// itself, unless no manifest of the package can declare a dependency
 /// ([`package_swift_declares_nothing`]): SwiftPM writes none for such a package.
+/// One that is present never lists a remote binary target, so each manifest of the package
+/// that seems to declare one ([`package_swift_remote_binary_targets`]) is reported as well,
+/// and so is each that cannot be read.
 #[must_use]
 pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNotice> {
     let Some(dir) = manifest.parent() else {
@@ -788,6 +791,10 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
             }
             continue;
         }
+        // Whatever the file turns out to hold, it does not hold these.
+        if *lockfile == LockfileKind::PackageResolved {
+            notices.extend(swift_binary_target_notices(manifest, dir));
+        }
         let (kind, reason, unread) = match std::fs::read_to_string(&path) {
             Err(error) => (
                 GapKind::Unreadable,
@@ -824,31 +831,88 @@ pub fn lockfile_notices(manifest: &Path, kind: ManifestKind) -> Vec<LockfileNoti
 
 /// Whether the Swift package of `manifest`, in `dir`, cannot declare a dependency.
 ///
-/// SwiftPM reads a `Package@swift-*.swift` in place of `Package.swift` on the versions it
-/// names, so every one of them has to declare nothing. Whatever cannot be read may
-/// declare something.
+/// Every manifest of it has to declare nothing. Whatever cannot be read may declare
+/// something.
 fn swift_package_declares_nothing(manifest: &Path, dir: &Path) -> bool {
-    let declares_nothing = |path: &Path| {
-        std::fs::read_to_string(path).is_ok_and(|content| package_swift_declares_nothing(&content))
-    };
+    swift_manifests(manifest, dir).is_ok_and(|manifests| {
+        manifests.iter().all(|path| {
+            std::fs::read_to_string(path)
+                .is_ok_and(|content| package_swift_declares_nothing(&content))
+        })
+    })
+}
+
+/// `manifest` and the version-specific manifests beside it, in `dir`.
+///
+/// SwiftPM reads a `Package@swift-*.swift` in place of `Package.swift` on the versions it
+/// names, so any of them can be the one that counts.
+fn swift_manifests(manifest: &Path, dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     // The parent of a bare file name is empty, which is not a directory to list.
-    let dir = if dir.as_os_str().is_empty() {
+    let listed = if dir.as_os_str().is_empty() {
         Path::new(".")
     } else {
         dir
     };
-    declares_nothing(manifest)
-        && std::fs::read_dir(dir).is_ok_and(|mut entries| {
-            entries.all(|entry| {
-                entry.is_ok_and(|entry| {
-                    // Lowercased, for the file systems that ignore case.
-                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-                    let is_manifest =
-                        name.starts_with("package@swift-") && name.ends_with(".swift");
-                    !is_manifest || declares_nothing(&entry.path())
-                })
-            })
+    let mut manifests = vec![manifest.to_owned()];
+    for entry in std::fs::read_dir(listed)? {
+        let file_name = entry?.file_name();
+        // Lowercased, for the file systems that ignore case.
+        let name = file_name.to_string_lossy().to_ascii_lowercase();
+        if name.starts_with("package@swift-") && name.ends_with(".swift") {
+            manifests.push(dir.join(file_name));
+        }
+    }
+    manifests[1..].sort();
+    Ok(manifests)
+}
+
+/// What the manifests of a Swift package may download that its `Package.resolved` does not
+/// list: a notice for each one with a remote binary target, or that cannot be read.
+///
+/// The dependency list itself was read, or has a notice of its own, so none of these says
+/// that it was not. They are all [`GapKind::PartialTree`]: what is missing is a part of the
+/// tree, whether a manifest names it or could not be asked.
+fn swift_binary_target_notices(manifest: &Path, dir: &Path) -> Vec<LockfileNotice> {
+    let notice = |path: PathBuf, reason: String| LockfileNotice {
+        path,
+        reason,
+        kind: GapKind::PartialTree,
+        dependency_list_unread: false,
+    };
+    let unread = "so whether it declares a remote `.binaryTarget(url:)`, which \
+                  Package.resolved never lists, is not known";
+    let manifests = match swift_manifests(manifest, dir) {
+        Ok(manifests) => manifests,
+        Err(error) => {
+            return vec![notice(
+                manifest.to_owned(),
+                format!("the manifests beside it could not be listed: {error}, {unread}"),
+            )];
+        }
+    };
+    manifests
+        .into_iter()
+        .filter_map(|path| {
+            let reason = match std::fs::read_to_string(&path) {
+                Err(error) => format!("could not be read: {error}, {unread}"),
+                Ok(content) => {
+                    let names = package_swift_remote_binary_targets(&content)?;
+                    // Escaped, since the names are whatever the file says.
+                    let names: Vec<_> = names.iter().map(|name| format!("{name:?}")).collect();
+                    let names = if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", names.join(", "))
+                    };
+                    format!(
+                        "seems to declare a remote `.binaryTarget(url:)`{names}, which \
+                         Package.resolved never lists, so what it downloads is not verified"
+                    )
+                }
+            };
+            Some(notice(path, reason))
         })
+        .collect()
 }
 
 /// Report manifests under `root` that are recognised but cannot be read, for the
@@ -1117,6 +1181,57 @@ mod tests {
             1,
             "the manifest is not text"
         );
+    }
+
+    const PINNED: &str = r#"{"pins": [{"identity": "b", "kind": "remoteSourceControl",
+        "location": "https://example.com/b.git",
+        "state": {"revision": "00", "version": "1.0.0"}}], "version": 2}"#;
+    const REMOTE_BINARY: &str = "import PackageDescription\nlet package = Package(name: \"A\", \
+        targets: [.binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")])\n";
+
+    /// `Package.resolved` lists no binary target, so each manifest SwiftPM may read is
+    /// searched for one, whatever the file beside it holds.
+    #[test]
+    fn a_remote_binary_target_is_a_notice_beside_a_package_resolved() {
+        for name in ["Package.swift", "Package@swift-5.9.swift"] {
+            for (resolved, others) in [(PINNED, 0), (r#"{"pins": [], "version": 2}"#, 1), ("{", 1)]
+            {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let manifest = dir.path().join("Package.swift");
+                write(&manifest, SWIFT_WITH_DEPENDENCY);
+                write(&dir.path().join(name), REMOTE_BINARY);
+                write(&dir.path().join("Package.resolved"), resolved);
+                let notices = lockfile_notices(&manifest, ManifestKind::PackageSwift);
+                assert_eq!(notices.len(), 1 + others, "{name}, {resolved}: {notices:?}");
+                assert_eq!(notices[0].path, dir.path().join(name));
+                assert_eq!(notices[0].kind, GapKind::PartialTree);
+                assert!(!notices[0].dependency_list_unread);
+                assert!(notices[0].reason.contains("(\"B\")"), "{notices:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_swift_manifest_that_cannot_be_read_is_a_notice_beside_a_package_resolved() {
+        for name in ["Package.swift", "Package@swift-5.9.swift"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let manifest = dir.path().join("Package.swift");
+            write(&manifest, SWIFT_WITH_DEPENDENCY);
+            write(&dir.path().join("Package.resolved"), PINNED);
+            assert_eq!(
+                lockfile_notices(&manifest, ManifestKind::PackageSwift),
+                Vec::new()
+            );
+            std::fs::write(dir.path().join(name), b"\xff\xfe").expect("write");
+            let notices = lockfile_notices(&manifest, ManifestKind::PackageSwift);
+            assert_eq!(notices.len(), 1, "{name}: {notices:?}");
+            assert_eq!(notices[0].path, dir.path().join(name));
+            assert!(
+                notices[0].reason.contains("could not be read"),
+                "{notices:?}"
+            );
+            assert!(!notices[0].dependency_list_unread);
+        }
     }
 
     #[test]
