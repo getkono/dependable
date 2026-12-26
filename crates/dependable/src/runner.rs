@@ -1639,8 +1639,14 @@ fn fix_failures(coverage: &Coverage) -> usize {
 /// Exit 2, naming each cause, when `fix` could not look everything up.
 fn fix_outcome(coverage: &Coverage) -> ExitCode {
     for gap in coverage.gaps().iter().filter(|gap| stops_fix(gap)) {
+        // The detail is about the package and does not repeat its name.
+        let package = gap
+            .package
+            .as_ref()
+            .map(|package| format!("{}: ", printable(&package.name)))
+            .unwrap_or_default();
         eprintln!(
-            "error: {}: {}",
+            "error: {}: {package}{}",
             printable(&gap.path),
             printable(&gap.detail)
         );

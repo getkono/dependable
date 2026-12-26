@@ -635,6 +635,12 @@ fn account_for(
     problems: &HashMap<usize, (GapKind, String)>,
     coverage: &mut Coverage,
 ) {
+    let explained: HashSet<String> = coverage
+        .gaps()
+        .iter()
+        .filter(|gap| gap.kind == GapKind::NoExactVersion && gap.path == manifest)
+        .filter_map(|gap| Some(gap.package.as_ref()?.name.clone()))
+        .collect();
     for (i, result) in results.iter().enumerate() {
         let item = &result.item;
         let version = exact_version(item, ecosystem);
@@ -688,6 +694,8 @@ fn account_for(
                     standing.lockfile
                 ),
             ),
+            // The parser said why, which is more than is known here.
+            None if item.version_constraint.is_empty() && explained.contains(&item.name) => {}
             None if item.version_constraint.is_empty() => {
                 gap(GapKind::NoExactVersion, "states no version".to_owned());
             }
@@ -1597,6 +1605,14 @@ impl Checker {
             .as_deref()
             .and_then(Constraint::parse);
         for mut gap in std::mem::take(&mut parsed.gaps) {
+            // Which release a package is, or who publishes it, only matters to the scan.
+            let about_the_scan = matches!(
+                gap.kind,
+                GapKind::NoExactVersion | GapKind::UnidentifiedSource
+            );
+            if about_the_scan && self.osv.is_none() {
+                continue;
+            }
             gap.path.clone_from(&manifest_label);
             coverage.record(gap.in_ecosystem(ecosystem));
         }

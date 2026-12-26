@@ -14,6 +14,8 @@ guava = { group = "com.google.guava", name = "guava", version = "32.1.3-jre" }
 commons-lang3 = "org.apache.commons:commons-lang3:3.14.0"
 # Version supplied by a platform, not by this catalog.
 jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind" }
+# A reference to a version this catalog does not declare.
+snakeyaml = { module = "org.yaml:snakeyaml", version.ref = "snakeyaml" }
 
 [plugins]
 kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }

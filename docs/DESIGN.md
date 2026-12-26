@@ -27,6 +27,10 @@ A gap is a file or package that was not verified, with a reason. It is data
 record a gap. A gap that describes the project can be acknowledged. One that describes a
 failed run cannot, or the next outage would pass.
 
+In a Gradle catalog, a library without a version of its own is listed and is a gap. So is each
+`[plugins]` entry: plugins run in the build, but the Plugin Portal they come from is not
+queried. Each is its own gap, so accepting one does not accept the next.
+
 ## Advisories
 
 For each installed package the engine asks OSV for the advisories filed under its name,

@@ -36,8 +36,8 @@ fn parses_a_gradle_version_catalog() {
     let manifest = std::fs::read_to_string(&path).unwrap();
     let parsed = parse(kind, &manifest).unwrap();
 
-    // Every declaration form yields one `groupId:artifactId`; `[plugins]`,
-    // `[bundles]`, and the platform-managed entry yield none.
+    // Every declaration form yields one `groupId:artifactId`, with or without a
+    // version; `[plugins]` and `[bundles]` yield none.
     let names: Vec<&str> = parsed.items.iter().map(|i| i.name.as_str()).collect();
     assert_eq!(
         names,
@@ -48,6 +48,21 @@ fn parses_a_gradle_version_catalog() {
             "org.junit.jupiter:junit-jupiter",
             "com.google.guava:guava",
             "org.apache.commons:commons-lang3",
+            "com.fasterxml.jackson.core:jackson-databind",
+            "org.yaml:snakeyaml",
+        ]
+    );
+    let gaps: Vec<&str> = parsed
+        .gaps
+        .iter()
+        .map(|gap| gap.package.as_ref().expect("a package").name.as_str())
+        .collect();
+    assert_eq!(
+        gaps,
+        [
+            "com.fasterxml.jackson.core:jackson-databind",
+            "org.yaml:snakeyaml",
+            "org.jetbrains.kotlin.jvm",
         ]
     );
 

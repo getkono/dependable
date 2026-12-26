@@ -520,3 +520,26 @@ fn a_lockfile_is_named_relative_to_the_scanned_folder() {
     );
     assert!(!above[0].starts_with("//"), "{above:?}");
 }
+
+/// A library is listed whether or not the catalog gives it a version.
+#[test]
+fn a_catalog_library_without_a_version_is_listed() {
+    let doc = list_json(&fixture("sample-kotlin/gradle"), &[]);
+    let catalog = &doc["projects"][0];
+    for name in [
+        "com.fasterxml.jackson.core:jackson-databind",
+        "org.yaml:snakeyaml",
+    ] {
+        let library = dependency(catalog, name);
+        assert_eq!(library["constraint"], Value::Null, "{name}");
+        assert_eq!(library["source"], "inherited", "{name}");
+    }
+
+    let kotlin = fixture("sample-kotlin/gradle");
+    let table = run(&["list", kotlin.to_str().unwrap()]);
+    let row = table
+        .lines()
+        .find(|line| line.contains("org.yaml:snakeyaml"))
+        .unwrap_or_else(|| panic!("no snakeyaml in {table}"));
+    assert!(row.contains("(unresolved)"), "{row}");
+}
