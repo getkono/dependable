@@ -151,8 +151,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) -> Geometry {
     draw_search(frame, chunks[2], app);
     draw_status(frame, chunks[3], app);
 
-    if app.mode == Mode::Help {
-        draw_help(frame, frame.area());
+    match app.mode {
+        Mode::Help => draw_help(frame, frame.area()),
+        Mode::Notices => draw_notices(frame, frame.area(), app),
+        Mode::Browse | Mode::Search => {}
     }
 
     Geometry {
@@ -217,7 +219,7 @@ fn draw_search(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(Line::styled(text, style)), area);
 }
 
-/// The status bar: counts, the active caveat, and any transient message.
+/// The status bar: counts, the notices, the active caveat, and any transient message.
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     if let Some(message) = &app.message {
         let style = theme::fg(Token::Warn);
@@ -240,6 +242,15 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         format!("{} rows", app.rows().len()),
         theme::fg(Token::Muted),
     )];
+    // Ahead of the caveat, which describes one project and can run off the edge: this
+    // is the only sign that something is missing from the tree altogether.
+    if !app.notices.is_empty() {
+        let plural = if app.notices.len() == 1 { "" } else { "s" };
+        spans.push(Span::styled(
+            format!("  {} notice{plural} — press w to read", app.notices.len()),
+            theme::bold(Token::Warn),
+        ));
+    }
     if let Some(row) = app.selected()
         && let Some(caveat) = app.projects[row.project].caveat()
     {
@@ -250,6 +261,49 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled("  inverted", theme::fg(Token::KindGit)));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// Every notice in full, shown over the panes and scrolled by the movement keys.
+fn draw_notices(frame: &mut Frame, area: Rect, app: &mut App) {
+    let popup = Rect {
+        x: area.x + 2.min(area.width / 2),
+        y: area.y + 1.min(area.height / 2),
+        width: area.width.saturating_sub(4),
+        height: area.height.saturating_sub(2),
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(theme::fg(Token::Border))
+        .title(Span::styled(
+            format!(" notices ({}) — esc to close ", app.notices.len()),
+            theme::fg(Token::Muted),
+        ));
+    let inner = block.inner(popup);
+
+    let lines: Vec<Line> = app
+        .notices
+        .iter()
+        .flat_map(|notice| {
+            // The first line starts at the edge, so where each notice begins is visible.
+            detail::wrap(notice, inner.width.saturating_sub(2))
+                .into_iter()
+                .enumerate()
+                .map(|(i, line)| {
+                    let indent = if i == 0 { "" } else { "  " };
+                    Line::styled(format!("{indent}{line}"), theme::fg(Token::Text))
+                })
+        })
+        .collect();
+    let last = lines.len().saturating_sub(usize::from(inner.height));
+    app.notices_offset = app.notices_offset.min(last);
+    let shown: Vec<Line> = lines
+        .into_iter()
+        .skip(app.notices_offset)
+        .take(usize::from(inner.height))
+        .collect();
+
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(shown).block(block), popup);
 }
 
 /// The key reference, shown over the tree.
@@ -268,6 +322,7 @@ fn draw_help(frame: &mut Frame, area: Rect) {
         ("i", "invert: what depends on this"),
         ("r", "re-fetch the selected package"),
         ("o", "open this package's link in a browser"),
+        ("w", "notices: what was not read, or not in full"),
         ("click / scroll", "select a row, or open it by its marker"),
         ("drag the divider", "resize the panes"),
         ("shift-drag", "select text (bypasses mouse reporting)"),

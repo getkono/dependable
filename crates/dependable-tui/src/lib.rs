@@ -44,4 +44,12 @@ pub enum TuiError {
          one. Use `dependable check`, `list`, or `tree` for piped or CI output."
     )]
     NotATerminal,
+    /// The directory to explore does not exist or cannot be listed.
+    #[error("{}: {source}", path.display())]
+    Path {
+        /// The directory, as it was given.
+        path: std::path::PathBuf,
+        /// Why it could not be listed.
+        source: std::io::Error,
+    },
 }

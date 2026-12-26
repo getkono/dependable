@@ -1,12 +1,14 @@
 //! The async side: discovering projects, and fetching what a selected package
 //! needs without ever blocking the render loop.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dependable_fetch::core::{Gap, GapKind, parse};
 use dependable_fetch::{
-    Checker, Ecosystem, Evaluation, FetchedVersions, ManifestKind, UnstableFilter,
-    WorkspaceGraphOptions, build_project_graph, evaluate_versions,
+    Checker, Ecosystem, Evaluation, FetchedVersions, LockfileKind, ManifestKind, UnstableFilter,
+    WorkspaceGraphOptions, build_project_graph, evaluate_versions, locate_lockfile,
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -19,32 +21,53 @@ pub enum Message {
     Projects(Vec<Project>),
     /// A package lookup finished (successfully or not).
     Package(PackageKey, PackageData),
-    /// Something went wrong that the user should see in the status bar.
+    /// Something was not read, or not in full. Kept for the whole session, in
+    /// [`App::notices`](crate::app::App::notices).
     Notice(String),
 }
 
-/// Discover every project under `root` and build each one's graph.
+/// [`discover_enabled`], with every ecosystem switched on.
+#[must_use]
+pub fn discover_projects(root: &Path, depth: usize) -> (Vec<Project>, Vec<String>) {
+    discover_enabled(root, depth, |_| true)
+}
+
+/// Discover every project under `root` in an ecosystem that is `enabled`, and build
+/// each one's graph.
+///
+/// Beside the projects comes a line for everything that was not read: a directory that
+/// could not be listed, a format nothing here parses, a lockfile no project uses. An
+/// ecosystem that is switched off is in neither.
 ///
 /// Entirely offline and synchronous — it reads manifests and lockfiles — so the
 /// caller runs it on a blocking thread and the tree is ready almost immediately.
 #[must_use]
-pub fn discover_projects(root: &Path, depth: usize) -> (Vec<Project>, Vec<String>) {
+pub fn discover_enabled(
+    root: &Path,
+    depth: usize,
+    enabled: impl Fn(Ecosystem) -> bool,
+) -> (Vec<Project>, Vec<String>) {
     let mut projects = Vec::new();
-    let mut notices = Vec::new();
 
     // One walk answers both. A manifest we cannot read yields no project, so
-    // nothing later in this loop could ever mention it.
-    //
-    // The TUI reads no config file, so every ecosystem counts as enabled.
-    let found = dependable_fetch::discover(root, depth, |_| true);
-    for notice in &found.notices {
-        notices.push(notice.to_string());
-    }
+    // nothing later in this loop could ever mention it. The gaps include what
+    // `found.notices` says.
+    let found = dependable_fetch::discover(root, depth, &enabled);
+    let mut notices: Vec<String> = found
+        .gaps
+        .iter()
+        .map(|gap| described(&gap.path, gap))
+        .collect();
+    let mut used = HashSet::new();
 
     for manifest in found.manifests {
         let Some(kind) = ManifestKind::detect(&manifest) else {
             continue;
         };
+        if !enabled(kind.ecosystem()) {
+            continue;
+        }
+        used.extend(locate_lockfile(&real(&manifest), kind).map(|(path, _)| real(&path)));
         // A lockfile that is present but unusable is the state a user can act
         // on, and it used to be indistinguishable from having none.
         for notice in dependable_fetch::lockfile_notices(&manifest, kind) {
@@ -54,22 +77,84 @@ pub fn discover_projects(root: &Path, depth: usize) -> (Vec<Project>, Vec<String
         // A Cargo workspace is reached through any of its members, which would
         // otherwise produce one identical graph per member.
         match build_project_graph(&manifest, &WorkspaceGraphOptions::default()) {
-            Ok(built) => projects.push(Project {
-                label: label_for(root, &manifest),
-                manifest,
-                ecosystem: kind.ecosystem(),
-                graph: built.graph,
-                source: built.source,
-                nested_roots: built.nested_roots,
-            }),
+            Ok(built) => {
+                notices.extend(left_out(&manifest, kind));
+                projects.push(Project {
+                    label: label_for(root, &manifest),
+                    manifest,
+                    ecosystem: kind.ecosystem(),
+                    graph: built.graph,
+                    source: built.source,
+                    nested_roots: built.nested_roots,
+                });
+            }
             Err(error) => {
                 notices.push(format!("skipped {}: {error}", manifest.display()));
             }
         }
     }
 
+    // The tree is built from manifests, so what only a lockfile lists is not in it.
+    for lockfile in &found.lockfiles {
+        let on = LockfileKind::detect(lockfile)
+            .is_some_and(|kind| enabled(kind.manifest_kind().ecosystem()));
+        if on && !used.contains(&real(lockfile)) {
+            notices.push(format!(
+                "{}: no project here uses this lockfile, so what it installs is not shown",
+                lockfile.display()
+            ));
+        }
+    }
+
     dedupe_workspaces(&mut projects);
+    // A lockfile nothing here can read is reported by the walk and by its manifest.
+    let mut said = HashSet::new();
+    notices.retain(|notice| said.insert(notice.clone()));
     (projects, notices)
+}
+
+/// `path` as the file system names it, for telling whether two paths are one file.
+fn real(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// `gap` as a line to read, about the file at `path`.
+fn described(path: &str, gap: &Gap) -> String {
+    match &gap.package {
+        Some(package) => format!("{path}: {}: {}", package.name, gap.detail),
+        None => format!("{path}: {}", gap.detail),
+    }
+}
+
+/// What `manifest` declares that is not in its graph, which is built from whatever could
+/// be read and does not say what could not.
+fn left_out(manifest: &Path, kind: ManifestKind) -> Vec<String> {
+    let path = manifest.display().to_string();
+    let content = match std::fs::read_to_string(manifest) {
+        Ok(content) => content,
+        Err(error) => return vec![format!("{path}: could not be read: {error}")],
+    };
+    let parsed = match parse(kind, &content) {
+        Ok(parsed) => parsed,
+        Err(error) => return vec![format!("{path}: could not be parsed: {error}")],
+    };
+    let notices = parsed
+        .notices
+        .iter()
+        .map(|notice| format!("{path}: {notice}"));
+    // A package with no exact version, or from no public registry, is in the tree, and
+    // its own pane says what is not known about it.
+    let gaps = parsed
+        .gaps
+        .iter()
+        .filter(|gap| {
+            !matches!(
+                gap.kind,
+                GapKind::NoExactVersion | GapKind::UnidentifiedSource
+            )
+        })
+        .map(|gap| described(&path, gap));
+    notices.chain(gaps).collect()
 }
 
 /// Collapse projects that resolved to the same graph roots, which is what every
@@ -211,4 +296,80 @@ async fn lookup(checker: &Checker, key: &PackageKey) -> Result<PackageFacts, Str
     }
 
     Ok(facts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A directory holding `files`.
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (path, content) in files {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().expect("inside the directory")).expect("mkdir");
+            std::fs::write(path, content).expect("write");
+        }
+        dir
+    }
+
+    const PACKAGE: &str = r#"{ "name": "web", "dependencies": { "react": "18.2.0" } }"#;
+    const LOCK: &str = r#"{ "name": "web", "lockfileVersion": 3,
+        "packages": { "node_modules/react": { "version": "18.2.0" } } }"#;
+
+    #[test]
+    fn everything_the_walk_did_not_read_is_said_once() {
+        let dir = tree(&[
+            ("web/package.json", PACKAGE),
+            ("web/bun.lockb", ""),
+            ("deep/er/package.json", PACKAGE),
+        ]);
+        let (projects, notices) = discover_projects(dir.path(), 1);
+        assert_eq!(projects.len(), 1);
+        let about = |file: &str| notices.iter().filter(|n| n.contains(file)).count();
+        assert_eq!(about("bun.lockb"), 1, "{notices:?}");
+        assert_eq!(about("er"), 1, "{notices:?}");
+        assert!(notices.iter().any(|n| n.contains("deeper than --depth 1")));
+
+        let (projects, notices) = discover_projects(&dir.path().join("gone"), 1);
+        assert!(projects.is_empty());
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("does not exist"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_lockfile_no_project_uses_is_said_and_one_in_use_is_not() {
+        let dir = tree(&[
+            ("web/package.json", PACKAGE),
+            ("web/package-lock.json", LOCK),
+            ("web/member/package.json", PACKAGE),
+            ("alone/package-lock.json", LOCK),
+        ]);
+        let (_, notices) = discover_projects(dir.path(), 9);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("alone"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_manifest_that_does_not_parse_is_said() {
+        let dir = tree(&[("web/package.json", "{ \"dependencies\": ")]);
+        let (_, notices) = discover_projects(dir.path(), 9);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].contains("could not be parsed"), "{notices:?}");
+    }
+
+    #[test]
+    fn a_switched_off_ecosystem_is_not_listed() {
+        let dir = tree(&[
+            ("web/package.json", PACKAGE),
+            ("web/bun.lockb", ""),
+            ("alone/package-lock.json", LOCK),
+            ("mod/go.mod", "module example.com/m\n\ngo 1.22\n"),
+        ]);
+        let (projects, notices) =
+            discover_enabled(dir.path(), 9, |ecosystem| ecosystem != Ecosystem::Npm);
+        let found: Vec<_> = projects.iter().map(|p| p.ecosystem).collect();
+        assert_eq!(found, [Ecosystem::Go]);
+        assert_eq!(notices, Vec::<String>::new());
+    }
 }

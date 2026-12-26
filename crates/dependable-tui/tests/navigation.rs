@@ -640,3 +640,63 @@ fn a_member_with_no_dependencies_is_a_leaf_not_a_pointer() {
     app.apply(Action::Expand);
     assert_eq!(app.selected_index(), before + 1, "the selection stays put");
 }
+
+#[test]
+fn notices_outlive_the_keys_pressed_after_them() {
+    let mut app = App::new(Vec::new());
+    app.notices = vec!["first".to_owned(), "second".to_owned()];
+    app.set_projects(sample().projects);
+
+    for action in [Action::Move(1), Action::Hover(Some(0)), Action::ToggleHelp] {
+        app.apply(action);
+    }
+    app.apply(Action::ToggleNotices);
+    assert_eq!(app.mode, Mode::Notices);
+    assert_eq!(app.notices, ["first", "second"]);
+
+    // The movement keys scroll the notices and leave the tree where it was.
+    let selected = app.selected_index();
+    app.apply(Action::Move(1));
+    assert_eq!((app.notices_offset, app.selected_index()), (1, selected));
+    app.apply(Action::JumpTo(End::Top));
+    assert_eq!(app.notices_offset, 0);
+
+    app.apply(Action::ToggleNotices);
+    assert_eq!(app.mode, Mode::Browse);
+}
+
+#[test]
+fn asking_for_notices_when_there_are_none_says_so() {
+    let mut app = sample();
+    app.apply(Action::ToggleNotices);
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(app.message.is_some());
+}
+
+#[test]
+fn a_moving_pointer_does_not_wipe_a_message() {
+    let mut app = sample();
+    app.message = Some("could not open".to_owned());
+    app.apply(Action::Hover(Some(0)));
+    assert!(app.message.is_some());
+    app.apply(Action::Move(1));
+    assert_eq!(app.message, None);
+}
+
+#[test]
+fn projects_arriving_keep_what_the_user_already_did() {
+    let mut app = App::new(Vec::new());
+    app.scanning = true;
+    app.split = 30;
+    app.apply(Action::ToggleInvert);
+    app.apply(Action::ToggleHelp);
+
+    app.set_projects(sample().projects);
+
+    assert!(!app.scanning);
+    assert_eq!((app.split, app.mode), (30, Mode::Help));
+    // Inverted before there was anything to invert.
+    let mut inverted = sample();
+    inverted.apply(Action::ToggleInvert);
+    assert_eq!(names(&app), names(&inverted));
+}

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use dependable_fetch::Checker;
+use dependable_fetch::{Checker, Ecosystem};
 use ratatui::crossterm::event::{self, Event};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -43,13 +43,22 @@ pub struct TuiOptions {
     pub path: PathBuf,
     /// How many directories deep to search for manifests.
     pub depth: usize,
+    /// The ecosystems to show. A manifest of any other is left out.
+    pub ecosystems: Vec<Ecosystem>,
 }
 
 /// Run the UI until the user quits.
 ///
 /// # Errors
-/// Returns [`TuiError`] if the terminal cannot be configured or drawn to.
+/// Returns [`TuiError`] if the directory cannot be listed, or the terminal cannot be
+/// configured or drawn to.
 pub async fn run(options: TuiOptions, checker: Arc<Checker>) -> Result<(), TuiError> {
+    // A mistyped path would otherwise open an empty tree.
+    if let Err(source) = std::fs::read_dir(&options.path) {
+        let path = options.path;
+        return Err(TuiError::Path { path, source });
+    }
+
     // Refuse before touching raw mode. On Unix crossterm can put `/dev/tty` into
     // raw mode even when our own stdout is a pipe, which would swallow the
     // caller's keystrokes and write escape codes into whatever is reading us.
@@ -76,9 +85,12 @@ fn is_terminal() -> bool {
 /// Discover projects off the render thread: it reads the filesystem, which on a
 /// large tree is long enough to be felt.
 fn spawn_discovery(options: &TuiOptions, tx: UnboundedSender<Message>) {
-    let (path, depth) = (options.path.clone(), options.depth);
+    let options = options.clone();
     tokio::task::spawn_blocking(move || {
-        let (projects, notices) = data::discover_projects(&path, depth);
+        let (projects, notices) =
+            data::discover_enabled(&options.path, options.depth, |ecosystem| {
+                options.ecosystems.contains(&ecosystem)
+            });
         for notice in notices {
             let _ = tx.send(Message::Notice(notice));
         }
@@ -120,20 +132,9 @@ async fn event_loop(
         while let Ok(message) = rx.try_recv() {
             dirty = true;
             match message {
-                Message::Projects(projects) => {
-                    // A fresh `App`, so what discovery does not decide has to be
-                    // carried across by hand. The notices arrive immediately
-                    // before this and are drained in the same pass, so a message
-                    // left behind here is one no frame ever showed.
-                    let root = app.root.take();
-                    let notice = app.message.take();
-                    app = App::new(projects);
-                    app.root = root;
-                    app.checker = Some(Arc::clone(&checker));
-                    app.message = notice;
-                }
+                Message::Projects(projects) => app.set_projects(projects),
                 Message::Package(key, data) => app.set_data(key, data),
-                Message::Notice(text) => app.message = Some(text),
+                Message::Notice(text) => app.notices.push(text),
             }
         }
 
@@ -213,7 +214,7 @@ async fn event_loop(
         }
 
         // Queue the current selection if nothing is known about it yet.
-        if app.mode != Mode::Help
+        if !matches!(app.mode, Mode::Help | Mode::Notices)
             && let Some(key) = app.selected_key()
             && !app.packages.contains_key(&key)
             && pending.as_ref().is_none_or(|(k, _)| *k != key)
