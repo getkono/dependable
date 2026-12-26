@@ -24,6 +24,8 @@ pub enum Message {
     /// Something was not read, or not in full. Kept for the whole session, in
     /// [`App::notices`](crate::app::App::notices).
     Notice(String),
+    /// This signal asked the process to stop.
+    Terminated(i32),
 }
 
 /// [`discover_enabled`], with every ecosystem switched on.

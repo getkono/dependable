@@ -44,6 +44,10 @@ pub enum TuiError {
          one. Use `dependable check`, `list`, or `tree` for piped or CI output."
     )]
     NotATerminal,
+    /// A signal asked the process to stop. The terminal was restored first; the number
+    /// is for the caller to exit with, as a shell reports it: 128 and the signal.
+    #[error("stopped by signal {0}")]
+    Terminated(i32),
     /// The directory to explore does not exist or cannot be listed.
     #[error("{}: {source}", path.display())]
     Path {

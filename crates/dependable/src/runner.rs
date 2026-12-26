@@ -22,7 +22,7 @@ use dependable_fetch::{
     PyPiFetcher, ScopedRegistry, Snapshot, TreeOptions, UnstableFilter, WorkspaceGraphOptions,
     build_client, build_workspace_graph, workspace_root_of, workspace_source,
 };
-use dependable_tui::TuiOptions;
+use dependable_tui::{TuiError, TuiOptions};
 use futures::{StreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
@@ -1482,10 +1482,15 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
     // No progress bar: the UI draws its own screen.
     let engine = Engine::new(&settings, &cfg, &project, false)?;
 
-    dependable_tui::run(tui_options(args, &cfg), Arc::new(engine.checker))
-        .await
-        .context("running the interactive UI")?;
-    Ok(ExitCode::SUCCESS)
+    match dependable_tui::run(tui_options(args, &cfg), Arc::new(engine.checker)).await {
+        // Whoever sent the signal knows why it stopped, and reads the code.
+        Err(TuiError::Terminated(signal)) => {
+            Ok(ExitCode::from(u8::try_from(128 + signal).unwrap_or(2)))
+        }
+        outcome => outcome
+            .context("running the interactive UI")
+            .map(|()| ExitCode::SUCCESS),
+    }
 }
 
 /// What the UI explores: only the ecosystems the config leaves on, as every command does.
