@@ -362,7 +362,7 @@ fn unread_behind(
             } else if is_unread_file(&path, enabled)
                 // A link to a file the walk reads.
                 && !std::fs::canonicalize(&path)
-                    .is_ok_and(|real| real.parent().is_some_and(&visited))
+                    .is_ok_and(|real| real.parent().is_some_and(visited))
             {
                 let why = if inside {
                     "this is reached through a symlink into a directory that is not scanned"
