@@ -18,6 +18,9 @@ const VERSION: &str = concat!(
     env!("DEPENDABLE_BUILD_BUILT"),
 );
 
+/// How many directories deep a command searches when `--depth` does not say.
+pub const DEFAULT_DEPTH: usize = 64;
+
 #[derive(Parser)]
 #[command(
     name = "dependable",
@@ -136,7 +139,7 @@ pub struct CheckArgs {
     #[arg(long, value_enum, default_value_t = AnnotationMode::Auto)]
     pub annotations: AnnotationMode,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
     /// Max concurrent HTTP requests (overrides config).
     #[arg(long)]
@@ -180,7 +183,7 @@ pub struct ListArgs {
     #[arg(long, value_enum, default_value_t = Format::Table)]
     pub format: Format,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
     /// Ignore sibling lockfiles (do not report locked versions). A lockfile that
     /// *is* the dependency list rather than an annotation on one — SwiftPM's
@@ -266,7 +269,7 @@ pub struct FixArgs {
     /// Skip vulnerability scanning, so a vulnerable dependency is not upgraded for it.
     #[arg(long)]
     pub no_vuln: bool,
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
     #[arg(long)]
     pub concurrency: Option<usize>,
@@ -274,7 +277,7 @@ pub struct FixArgs {
     pub verbose: bool,
 }
 
-#[derive(Args)]
+#[derive(Debug, PartialEq, Args)]
 pub struct TuiArgs {
     /// Project directory to explore (default: current directory).
     pub path: Option<PathBuf>,
@@ -283,7 +286,7 @@ pub struct TuiArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// How many directories deep to search for manifests.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
     /// Verbose logging. Suppressed while the UI owns the screen.
     #[arg(short, long)]
@@ -296,7 +299,7 @@ impl Default for TuiArgs {
         Self {
             path: None,
             config: None,
-            depth: 3,
+            depth: DEFAULT_DEPTH,
             verbose: false,
         }
     }
@@ -320,7 +323,7 @@ pub struct ReportArgs {
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// How many directories deep to search.
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
     /// Skip vulnerability scanning.
     #[arg(long)]
@@ -503,6 +506,16 @@ mod tests {
     use super::*;
 
     use dependable_fetch::Ecosystem;
+
+    /// A bare `dependable` never reaches clap's defaults, so they are written twice.
+    #[test]
+    fn a_bare_invocation_opens_what_the_tui_subcommand_does() {
+        let cli = Cli::parse_from(["dependable", "tui"]);
+        let Some(Command::Tui(parsed)) = cli.command else {
+            panic!("`tui` is the UI's subcommand");
+        };
+        assert_eq!(TuiArgs::default(), parsed);
+    }
 
     /// Adding an ecosystem without adding its `--ecosystem` value would leave a
     /// supported ecosystem unfilterable, and — worse — leave `--ecosystem` unable

@@ -29,7 +29,8 @@ use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::Style;
 
 use crate::cli::{
-    CheckArgs, CheckFormat, EcosystemArg, FailOn, FixArgs, Format, ListArgs, TreeArgs, TuiArgs,
+    CheckArgs, CheckFormat, DEFAULT_DEPTH, EcosystemArg, FailOn, FixArgs, Format, ListArgs,
+    TreeArgs, TuiArgs,
 };
 use crate::config::{Config, GoConfig, load_config};
 #[cfg(feature = "report")]
@@ -1496,7 +1497,7 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
 fn tui_settings(cfg: &Config) -> Settings {
     Settings {
         concurrency: cfg.global.concurrency.max(1),
-        depth: 64,
+        depth: DEFAULT_DEPTH,
         check_lockfile: cfg.global.lock_file,
         check_vuln: cfg.vulnerability.enabled,
         licenses: false,
