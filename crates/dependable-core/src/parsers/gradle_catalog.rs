@@ -11,7 +11,14 @@
 //! of libraries already declared here, and `[plugins]` resolves against the Gradle
 //! Plugin Portal rather than a Maven repository — but a plugin's `version.ref` is
 //! still *counted*, because it is one more thing a `[versions]` line governs and so
-//! one more reason that line is not any single library's to rewrite.
+//! one more reason that line is not any single library's to rewrite. Each plugin is
+//! recorded as a [`Gap`], because it is code the build downloads and runs and nothing
+//! here checks it.
+//!
+//! A library whose version is not in the catalog, because a platform (BOM) supplies it
+//! or because its `version.ref` names no `[versions]` entry, is reported with no
+//! constraint and no span, and recorded as a [`Gap`] that says which of the two it is.
+//! Leaving it out would make the rest of the catalog read as the whole of it.
 //!
 //! A `[libraries]` entry is reported as a [`DependencyKind::Normal`] dependency and
 //! not as a central [`DependencyKind::Workspace`] declaration, which is what its
@@ -62,6 +69,7 @@ use toml_edit::{ImDocument, Item as TomlItem, TableLike};
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
+use crate::coverage::{Gap, GapKind};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
 use crate::manifest::{ManifestKind, ParsedManifest};
@@ -97,7 +105,7 @@ impl Parser for GradleCatalogParser {
         let starts = line_starts(content);
 
         let versions = read_versions(root);
-        let declared = read_libraries(root);
+        let (declared, mut gaps) = read_libraries(root);
 
         // An alias used by exactly one thing in the whole document is that one
         // thing's own line to fix. Counted over the document and not over
@@ -107,32 +115,118 @@ impl Parser for GradleCatalogParser {
         count_version_refs(root, &mut uses);
 
         let mut items = Vec::new();
+        let mut notices = Vec::new();
+        let mut managed = Vec::new();
         for entry in &declared {
             let item = match (&entry.version, &entry.reference) {
                 (Some(version), _) => positioned(&entry.name, version, &starts),
-                (None, Some(alias)) => {
-                    let Some(target) = versions.get(alias.as_str()) else {
-                        // The alias names nothing: the catalog states no version, so
-                        // there is nothing to ask a registry for.
-                        continue;
-                    };
-                    if uses.get(alias.as_str()).copied() == Some(1) {
+                (None, Some(alias)) => match versions.get(alias.as_str()) {
+                    Some(target) if uses.get(alias.as_str()).copied() == Some(1) => {
                         positioned(&entry.name, target, &starts)
-                    } else {
-                        inherited(&entry.name, target)
                     }
+                    Some(target) => inherited(&entry.name, target),
+                    None => {
+                        let why = unresolved(root, alias);
+                        notices.push(format!("`{}` {why}, so it is not checked", entry.name));
+                        gaps.push(no_version(&entry.name, why));
+                        unversioned(&entry.name)
+                    }
+                },
+                (None, None) => {
+                    managed.push(entry.name.as_str());
+                    gaps.push(no_version(
+                        &entry.name,
+                        "has no version in this catalog, so it comes from elsewhere, such as a \
+                         platform (BOM)",
+                    ));
+                    unversioned(&entry.name)
                 }
-                // A version supplied by a platform/BOM rather than by the catalog.
-                (None, None) => continue,
             };
             items.push(item);
         }
 
-        Ok(ParsedManifest::new(
-            ManifestKind::GradleVersionCatalog,
-            items,
-        ))
+        // A gap may be printed grouped with others, by name alone. These keep the reason.
+        if !managed.is_empty() {
+            notices.push(format!(
+                "these libraries have no version in this catalog, so it comes from elsewhere, \
+                 such as a platform (BOM), and they are not checked: {}",
+                managed.join(", ")
+            ));
+        }
+        gaps.extend(plugin_gaps(root, &versions));
+
+        let mut parsed = ParsedManifest::new(ManifestKind::GradleVersionCatalog, items);
+        parsed.notices = notices;
+        parsed.gaps = gaps;
+        Ok(parsed)
     }
+}
+
+/// A library whose version this catalog does not give, and why.
+fn no_version(name: &str, why: impl Into<String>) -> Gap {
+    Gap::new(GapKind::NoExactVersion, "", why).for_package(name, None)
+}
+
+/// Why `version.ref = "alias"` led to no version.
+fn unresolved(root: &dyn TableLike, alias: &str) -> String {
+    let declared = root
+        .get("versions")
+        .and_then(TomlItem::as_table_like)
+        .is_some_and(|versions| versions.contains_key(alias));
+    if declared {
+        format!("takes its version from `{alias}`, whose `[versions]` entry states none")
+    } else {
+        format!("takes its version from `{alias}`, which `[versions]` does not declare")
+    }
+}
+
+/// One gap per `[plugins]` entry.
+///
+/// Per plugin and not per table, so that acknowledging the plugins of today does not
+/// cover one added tomorrow. A plugin that names no `id` is reported by its alias.
+fn plugin_gaps(root: &dyn TableLike, versions: &HashMap<String, Located>) -> Vec<Gap> {
+    let Some(table) = root.get("plugins").and_then(TomlItem::as_table_like) else {
+        return Vec::new();
+    };
+    table
+        .iter()
+        .map(|(alias, item)| {
+            let (id, version) = plugin(item, versions);
+            Gap::new(
+                GapKind::UnidentifiedSource,
+                "",
+                "is a Gradle plugin, and plugins are not checked",
+            )
+            .for_package(id.unwrap_or(alias), version)
+        })
+        .collect()
+}
+
+/// A plugin's `id` and version, from the `"id:version"` shorthand or the table form.
+fn plugin<'a>(
+    item: &'a TomlItem,
+    versions: &HashMap<String, Located>,
+) -> (Option<&'a str>, Option<String>) {
+    if let Some(text) = item.as_str() {
+        return match text.rsplit_once(':') {
+            Some((id, version)) => (Some(id), Some(version.to_owned())),
+            None => (Some(text), None),
+        };
+    }
+    let Some(entry) = item.as_table_like() else {
+        return (None, None);
+    };
+    let version = entry.get("version").and_then(|version| {
+        version_literal(version)
+            .map(|literal| literal.value)
+            .or_else(|| Some(versions.get(reference(version)?)?.value.clone()))
+    });
+    (entry.get("id").and_then(TomlItem::as_str), version)
+}
+
+/// The alias a `version.ref` names.
+fn reference(version: &TomlItem) -> Option<&str> {
+    version.as_table_like()?.get("ref")?.as_str()
 }
 
 /// Read `[versions]` into alias → literal.
@@ -164,10 +258,7 @@ fn read_versions(root: &dyn TableLike) -> HashMap<String, Located> {
 fn count_version_refs(table: &dyn TableLike, uses: &mut HashMap<String, usize>) {
     for (key, item) in table.iter() {
         if key == "version"
-            && let Some(alias) = item
-                .as_table_like()
-                .and_then(|version| version.get("ref"))
-                .and_then(TomlItem::as_str)
+            && let Some(alias) = reference(item)
         {
             *uses.entry(alias.to_owned()).or_default() += 1;
             continue;
@@ -178,40 +269,43 @@ fn count_version_refs(table: &dyn TableLike, uses: &mut HashMap<String, usize>) 
     }
 }
 
-/// Read `[libraries]` into one record per entry, in source order.
-fn read_libraries(root: &dyn TableLike) -> Vec<Declared> {
+/// Read `[libraries]` into one record per entry, in source order, and a gap for each
+/// entry that names no package.
+fn read_libraries(root: &dyn TableLike) -> (Vec<Declared>, Vec<Gap>) {
     let mut out = Vec::new();
+    let mut gaps = Vec::new();
     let Some(table) = root.get("libraries").and_then(TomlItem::as_table_like) else {
-        return out;
+        return (out, gaps);
     };
-    for (_alias, item) in table.iter() {
+    for (alias, item) in table.iter() {
         // The shorthand: `commons = "org.apache.commons:commons-lang3:3.14.0"`.
-        if let Some(value) = item.as_value()
-            && let Some(text) = value.as_str()
-        {
-            if let Some(declared) = shorthand(text, value.span()) {
-                out.push(declared);
-            }
-            continue;
+        let declared = match item.as_value().and_then(|v| Some((v.as_str()?, v.span()))) {
+            Some((text, span)) => shorthand(text, span),
+            None => item.as_table_like().and_then(library),
+        };
+        match declared {
+            Some(declared) => out.push(declared),
+            None => gaps.push(
+                Gap::new(
+                    GapKind::Malformed,
+                    "",
+                    "is a library entry that does not name a `group:artifact`",
+                )
+                .for_package(alias, None),
+            ),
         }
-        let Some(entry) = item.as_table_like() else {
-            continue;
-        };
-        let Some(name) = coordinate(entry) else {
-            continue;
-        };
-        let version = entry.get("version");
-        out.push(Declared {
-            name,
-            version: version.and_then(version_literal),
-            reference: version
-                .and_then(TomlItem::as_table_like)
-                .and_then(|v| v.get("ref"))
-                .and_then(TomlItem::as_str)
-                .map(str::to_owned),
-        });
     }
-    out
+    (out, gaps)
+}
+
+/// The table form of a library: `{ module = "…", version = … }`.
+fn library(entry: &dyn TableLike) -> Option<Declared> {
+    let version = entry.get("version");
+    Some(Declared {
+        name: coordinate(entry)?,
+        version: version.and_then(version_literal),
+        reference: version.and_then(reference).map(str::to_owned),
+    })
 }
 
 /// `groupId:artifactId` from `module`, else from the `group`/`name` pair.
@@ -271,18 +365,24 @@ fn unquoted(span: Range<usize>) -> Range<usize> {
 }
 
 /// The `"group:artifact:version"` shorthand, whose version span is an offset into
-/// the quoted string.
+/// the quoted string. One with no version still names a package.
 fn shorthand(text: &str, span: Option<Range<usize>>) -> Option<Declared> {
-    let span = span?;
-    let (coordinate, version) = text.rsplit_once(':')?;
-    if coordinate.is_empty() || !coordinate.contains(':') || version.is_empty() {
+    let (group, rest) = text.split_once(':')?;
+    let (artifact, version) = rest.rsplit_once(':').unwrap_or((rest, ""));
+    if group.is_empty() || artifact.is_empty() {
         return None;
     }
-    // `span` covers the quoted string; +1 skips the opening quote.
-    let start = span.start + 1 + coordinate.len() + 1;
+    let name = format!("{group}:{artifact}");
+    let version = if version.is_empty() {
+        None
+    } else {
+        // `span` covers the quoted string; +1 skips the opening quote.
+        let start = span?.start + 1 + name.len() + 1;
+        Some(plain(version, start..start + version.len()))
+    };
     Some(Declared {
-        name: coordinate.to_owned(),
-        version: Some(plain(version, start..start + version.len())),
+        name,
+        version,
         reference: None,
     })
 }
@@ -348,6 +448,22 @@ fn inherited(name: &str, version: &Located) -> Item {
         alias: None,
         locked_version: None,
         kind: version.kind,
+    }
+}
+
+/// An item whose version this catalog does not give.
+fn unversioned(name: &str) -> Item {
+    Item {
+        name: name.to_owned(),
+        version_constraint: String::new(),
+        source: PackageSource::Inherited,
+        version_line: 0,
+        version_col_start: 0,
+        version_col_end: 0,
+        registry: None,
+        alias: None,
+        locked_version: None,
+        kind: DependencyKind::Normal,
     }
 }
 
@@ -468,15 +584,105 @@ testing = ["junit-jupiter"]
         }
     }
 
+    /// The gaps of `content`, each as its kind, package, version and reason.
+    fn gaps(content: &str) -> Vec<(GapKind, String, Option<String>, String)> {
+        GradleCatalogParser
+            .parse(content)
+            .expect("parses")
+            .gaps
+            .into_iter()
+            .map(|gap| {
+                let package = gap.package.expect("a gap about one package");
+                (gap.kind, package.name, package.version, gap.detail)
+            })
+            .collect()
+    }
+
+    /// Dropping these made a run exit 0 without mentioning them.
     #[test]
-    fn an_entry_stating_no_version_states_nothing_to_check() {
-        // A BOM supplies the version at build time; a dangling ref supplies none.
-        let parsed = items(
-            "[libraries]\n\
-             bom = { module = \"org.example:managed\" }\n\
-             dangling = { module = \"org.example:other\", version.ref = \"absent\" }\n",
+    fn a_library_without_a_version_is_an_item_and_a_gap_that_says_why() {
+        let content = "[versions]\n\
+             empty = {}\n\
+             [libraries]\n\
+             managed = { module = \"org.example:managed\" }\n\
+             short = \"org.example:short\"\n\
+             dangling = { module = \"org.example:other\", version.ref = \"absent\" }\n\
+             hollow = { module = \"org.example:hollow\", version.ref = \"empty\" }\n";
+        let expected = [
+            ("org.example:managed", "platform (BOM)"),
+            ("org.example:short", "platform (BOM)"),
+            ("org.example:other", "`absent`, which `[versions]` does not"),
+            ("org.example:hollow", "`empty`, whose `[versions]` entry"),
+        ];
+        let parsed = items(content);
+        let gaps = gaps(content);
+        assert_eq!(parsed.len(), expected.len());
+        assert_eq!(gaps.len(), expected.len());
+        for ((item, gap), (name, why)) in parsed.iter().zip(&gaps).zip(expected) {
+            assert_eq!(item.name, name);
+            assert_eq!(item.version_constraint, "", "{name}");
+            assert_eq!(item.source, PackageSource::Inherited, "{name}");
+            assert!(!item.is_checkable() && !item.is_rewritable(), "{name}");
+
+            assert_eq!(gap.0, GapKind::NoExactVersion, "{name}");
+            assert_eq!((gap.1.as_str(), &gap.2), (name, &None));
+            assert!(gap.3.contains(why), "{name}: {}", gap.3);
+        }
+
+        let notices = GradleCatalogParser.parse(content).unwrap().notices;
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices[0].contains("`org.example:other`") && notices[0].contains("`absent`"));
+        assert!(notices[1].contains("`org.example:hollow`") && notices[1].contains("`empty`"));
+        assert!(notices[2].ends_with("org.example:managed, org.example:short"));
+    }
+
+    #[test]
+    fn a_library_that_names_no_package_is_a_gap_under_its_alias() {
+        let content = "[libraries]\n\
+             nameless = { version = \"1.0\" }\n\
+             word = \"guava\"\n\
+             number = 3\n";
+        assert!(items(content).is_empty());
+        let found: Vec<_> = gaps(content).into_iter().map(|g| (g.0, g.1)).collect();
+        assert_eq!(
+            found,
+            ["nameless", "word", "number"].map(|alias| (GapKind::Malformed, alias.to_owned()))
         );
-        assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn every_plugin_is_a_gap_with_the_version_it_states() {
+        let content = "[versions]\n\
+             kotlin = \"1.9.24\"\n\
+             [plugins]\n\
+             jvm = { id = \"org.jetbrains.kotlin.jvm\", version.ref = \"kotlin\" }\n\
+             ktlint = { id = \"org.jlleitschuh.gradle.ktlint\", version = \"12.1.0\" }\n\
+             shadow = \"com.gradleup.shadow:8.3.0\"\n\
+             local = { id = \"my.convention\" }\n\
+             nameless = { version = \"1.0\" }\n";
+        assert!(items(content).is_empty(), "a plugin is not a library");
+        let found: Vec<_> = gaps(content).into_iter().map(|g| (g.0, g.1, g.2)).collect();
+        let expected = [
+            ("org.jetbrains.kotlin.jvm", Some("1.9.24")),
+            ("org.jlleitschuh.gradle.ktlint", Some("12.1.0")),
+            ("com.gradleup.shadow", Some("8.3.0")),
+            ("my.convention", None),
+            ("nameless", Some("1.0")),
+        ]
+        .map(|(name, version)| {
+            (
+                GapKind::UnidentifiedSource,
+                name.to_owned(),
+                version.map(str::to_owned),
+            )
+        });
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn a_catalog_that_states_every_version_has_no_gaps() {
+        let (libraries, _) = CATALOG.split_once("[plugins]").expect("a plugins table");
+        assert_eq!(gaps(libraries), []);
     }
 
     /// The most ordinary Gradle catalog there is: one alias, one library, one

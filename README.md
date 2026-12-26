@@ -93,6 +93,9 @@ tests and nothing more.
 `Pipfile`, `pdm.lock` or Gradle build scripts. Each is reported by name and fails the run,
 so it is never mistaken for a clean result.
 
+In a Gradle catalog, each plugin and each library whose version comes from a platform (BOM)
+is reported as not verified. Acknowledge them by the name printed.
+
 A project without a lockfile has no exact versions, so its ranges are reported as not
 verified. Commit a lockfile, or acknowledge it.
 

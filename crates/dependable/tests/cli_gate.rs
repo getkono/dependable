@@ -556,6 +556,77 @@ fn a_metadata_document_listing_no_versions_is_not_exempt_from_the_gate() {
 }
 
 // ---------------------------------------------------------------------------
+// What a Gradle catalog leaves out
+// ---------------------------------------------------------------------------
+
+/// Check a catalog of `entries` below `com.acme:thing` 1.0.0, which is up to date.
+fn check_catalog(name: &str, entries: &str, args: &[&str]) -> (String, String, i32) {
+    let (_tmp, dir) = workdir(name);
+    let base = registry(vec![(
+        "/com/acme/thing/maven-metadata.xml".to_string(),
+        xml(
+            "<metadata><groupId>com.acme</groupId><artifactId>thing</artifactId><versioning>\
+             <versions><version>1.0.0</version></versions></versioning></metadata>",
+        ),
+    )]);
+    let config = write_config(&dir, &base);
+    fs::create_dir_all(dir.join("gradle")).unwrap();
+    fs::write(
+        dir.join("gradle/libs.versions.toml"),
+        format!(
+            "[versions]\nthing = \"1.0.0\"\n[libraries]\n\
+             thing = {{ module = \"com.acme:thing\", version.ref = \"thing\" }}\n{entries}"
+        ),
+    )
+    .unwrap();
+    outcome(&check(&dir, &config, args))
+}
+
+const UNCHECKED_ENTRIES: &str = "managed = { module = \"com.acme:managed\" }\n\
+     typo = { module = \"com.acme:typo\", version.ref = \"nope\" }\n\
+     [plugins]\nbuild = { id = \"com.acme.build\", version = \"2.0.0\" }\n";
+
+/// These were dropped by the parser, so the run said nothing of them and exited 0.
+#[test]
+fn a_catalog_entry_that_was_not_checked_is_a_gap() {
+    let (stdout, stderr, code) = check_catalog("gate_catalog_gaps", UNCHECKED_ENTRIES, &[]);
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    // Three entries, each reported once.
+    assert!(stderr.contains("NOT VERIFIED (3):"), "stderr: {stderr}");
+    for (name, why) in [
+        ("com.acme:managed", "platform (BOM)"),
+        ("com.acme:typo", "`nope`"),
+        ("com.acme.build", "Gradle plugin"),
+    ] {
+        assert!(
+            stderr
+                .lines()
+                .any(|line| line.contains(name) && line.contains(why)),
+            "{name}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn a_catalog_that_states_every_version_passes() {
+    let (stdout, stderr, code) = check_catalog("gate_catalog_complete", "", &[]);
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(!stderr.contains("NOT VERIFIED"), "stderr: {stderr}");
+}
+
+/// Without the scan there is nothing these entries were left out of.
+#[test]
+fn a_catalog_entry_is_not_a_gap_when_scanning_is_off() {
+    let (stdout, stderr, code) = check_catalog(
+        "gate_catalog_no_scan",
+        UNCHECKED_ENTRIES,
+        &["--no-vuln", "--fail-on", "outdated"],
+    );
+    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(!stderr.contains("NOT VERIFIED"), "stderr: {stderr}");
+}
+
+// ---------------------------------------------------------------------------
 // The ranges npm, Composer and Dart document
 // ---------------------------------------------------------------------------
 

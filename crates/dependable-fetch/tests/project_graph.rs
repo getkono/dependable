@@ -271,6 +271,9 @@ fn a_manifest_only_graph_reports_the_versions_the_manifest_settled() {
             // The declared spelling, not `maven_to_semver`'s `32.1.3`.
             ("com.google.guava:guava", Some("32.1.3-jre")),
             ("org.apache.commons:commons-lang3", Some("3.14.0")),
+            // Neither has a version in the catalog, and neither is left out for it.
+            ("com.fasterxml.jackson.core:jackson-databind", None),
+            ("org.yaml:snakeyaml", None),
         ],
     );
     assert!(
@@ -280,15 +283,6 @@ fn a_manifest_only_graph_reports_the_versions_the_manifest_settled() {
             .iter()
             .all(|n| n.version.as_deref() != Some("")),
         "an unknown version is `None`, never an empty string"
-    );
-    // A catalog entry stating no version at all — a BOM supplies it at build time
-    // — is not a dependency this file resolved, and is not in the graph.
-    assert!(
-        !built
-            .graph
-            .nodes()
-            .iter()
-            .any(|n| n.name.contains("jackson-databind")),
     );
 }
 
