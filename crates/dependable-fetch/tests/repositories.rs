@@ -69,6 +69,7 @@ fn checker(server: &MockServer, repositories: &[&str], cache: Option<&Path>) -> 
         .http_client(client)
         .registry(Ecosystem::Jvm, Arc::new(maven))
         .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .vet_upgrades(true)
         .disk_cache(cache.is_some());
     if let Some(dir) = cache {
         builder = builder.disk_cache_dir(dir.to_path_buf());
@@ -707,6 +708,131 @@ async fn a_snapshot_is_compared_as_with_one_repository() {
             assert_eq!(gaps(&list)[0].0, GapKind::NoExactVersion);
         }
     }
+}
+
+/// A public repository with something newer is not where a snapshot has to come from. A
+/// private one listed later may have it, so nothing about it is sent.
+#[tokio::test]
+async fn a_snapshot_that_may_be_a_private_repositorys_is_not_sent() {
+    let versions = [
+        "2.0.0-SNAPSHOT",
+        "2.0-SNAPSHOT",
+        "2.0.0-snapshot",
+        "[2.0.0-SNAPSHOT]",
+    ];
+    let stated = ["2.0.0-SNAPSHOT", "2.0-SNAPSHOT", "2.0.0-snapshot", "2.1.0"];
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &stated);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, CENTRAL, "fork", metadata(&["2.1.0"])).await;
+    serve(&net, GOOGLE, "fork", metadata(&["1.0.0"])).await;
+    serve(&net, "/corp", "fork", metadata(&["2.0.0-SNAPSHOT"])).await;
+    let corp = format!("{}/corp", net.uri());
+    for order in [
+        vec![CENTRAL, &corp],
+        vec![CENTRAL, GOOGLE, &corp],
+        vec![GOOGLE, CENTRAL, &corp],
+        vec![CENTRAL, &corp, GOOGLE],
+    ] {
+        let checker = checker(&net, &order, None);
+        for version in versions {
+            let case = format!("{version} {order:?}");
+            let check = check(&checker, &[("fork", version)]).await;
+            let kinds: Vec<_> = gaps(&check).iter().map(|g| g.0).collect();
+            assert_eq!(kinds, [GapKind::NoExactVersion], "{case}");
+            assert_eq!(check.coverage.verified(), 0, "{case}");
+            let fork = &check.results[0];
+            assert!(fork.advisories.is_empty(), "{case}");
+            assert!(fork.current_vulnerabilities.is_empty(), "{case}");
+            assert_eq!(fork.status, DependencyStatus::UpdateAvailable, "{case}");
+            assert_eq!(fork.latest_available.as_deref(), Some("2.1.0"), "{case}");
+            let vetted = fork.upgrade_vulnerabilities.as_ref().unwrap();
+            assert!(vetted.is_empty(), "2.1.0 was not looked up: {case}");
+        }
+        let answer = checker
+            .scan_package(Ecosystem::Jvm, "g:fork", "2.0.0-SNAPSHOT")
+            .await;
+        let answer = answer.unwrap().unwrap();
+        assert_eq!(answer.problem.unwrap().0, GapKind::NotInRegistry);
+        assert!(answer.advisories.is_empty(), "{order:?}");
+    }
+    assert_eq!(names_sent_to_osv(&net).await, Vec::<String>::new());
+    assert_eq!(asked(&net, "/corp").await, 0);
+}
+
+/// A public repository that lists the very snapshot is its source, and one that is not
+/// known to list it, because it did not answer, is not.
+#[tokio::test]
+async fn a_snapshot_a_public_repository_lists_is_still_looked_up() {
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &["2.0.0-SNAPSHOT"]);
+    let snapshot = [("fork", "2.0.0-SNAPSHOT")];
+    let has = || metadata(&["2.0.0-SNAPSHOT", "2.1.0"]);
+    let newer = || metadata(&["2.1.0"]);
+    for (first, second, private_at, sent) in [
+        // The first one has it.
+        (has(), status(404), 2, true),
+        // The first has something newer, and the second has it.
+        (newer(), has(), 2, true),
+        (newer(), status(403), 2, false),
+        // The private one was asked, and does not have the package.
+        (newer(), status(404), 0, true),
+        // It is not known what comes after a private one.
+        (newer(), has(), 1, false),
+    ] {
+        let net = MockServer::start().await;
+        support::mount(&net, std::slice::from_ref(&advisory)).await;
+        serve(&net, CENTRAL, "fork", first).await;
+        serve(&net, GOOGLE, "fork", second).await;
+        let corp = format!("{}/corp", net.uri());
+        let mut order = vec![CENTRAL, GOOGLE];
+        order.insert(private_at, &corp);
+
+        let check = check(&checker(&net, &order, None), &snapshot).await;
+        let fork = &check.results[0];
+        let held = !fork.current_vulnerabilities.is_empty();
+        assert_eq!(held, sent, "{order:?}");
+        assert_eq!(!names_sent_to_osv(&net).await.is_empty(), sent, "{order:?}");
+        assert_eq!(fork.latest_available.as_deref(), Some("2.1.0"), "{order:?}");
+        let kinds: Vec<_> = gaps(&check).iter().map(|g| g.0).collect();
+        assert_eq!(kinds, [GapKind::NoExactVersion], "{order:?}");
+        let vetted = fork.upgrade_vulnerabilities.as_ref().unwrap();
+        assert_eq!(vetted.contains_key("2.1.0"), sent, "{order:?}");
+    }
+}
+
+/// With only public repositories no snapshot is a secret, and no other one is asked for it.
+#[tokio::test]
+async fn a_snapshot_with_only_public_repositories_is_looked_up() {
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &["2.0.0-SNAPSHOT"]);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, CENTRAL, "fork", metadata(&["2.1.0"])).await;
+    let checker = checker(&net, &[CENTRAL, GOOGLE], None);
+    let check = check(&checker, &[("fork", "2.0.0-SNAPSHOT")]).await;
+    let fork = &check.results[0];
+    assert_eq!(fork.current_vulnerabilities, ["GHSA-f"]);
+    assert_eq!(fork.latest_available.as_deref(), Some("2.1.0"));
+    assert_eq!(gaps(&check)[0].0, GapKind::NoExactVersion);
+    assert_eq!(asked(&net, "/dl").await, 0);
+}
+
+/// A range that ends at a snapshot is not one: what the public repository has in it is
+/// looked up, though a private repository is listed later.
+#[tokio::test]
+async fn a_range_that_ends_at_a_snapshot_is_still_looked_up() {
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &["1.5.0"]);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, CENTRAL, "fork", metadata(&["1.5.0", "2.1.0"])).await;
+    let corp = format!("{}/corp", net.uri());
+    let checker = checker(&net, &[CENTRAL, &corp], None);
+    let check = check(&checker, &[("fork", "[1.0,2.0-SNAPSHOT]")]).await;
+    let fork = &check.results[0];
+    assert_eq!(fork.latest_compatible.as_deref(), Some("1.5.0"));
+    assert_eq!(fork.current_vulnerabilities, ["GHSA-f"]);
+    let vetted = fork.upgrade_vulnerabilities.as_ref().unwrap();
+    assert!(vetted.contains_key("2.1.0"));
+    assert_eq!(gaps(&check)[0].0, GapKind::NoExactVersion);
 }
 
 /// Before anyone has answered, a name may be a private one.

@@ -68,6 +68,10 @@ experimental.
   update is offered, since it is not known whose versions would be one.
 - **A range** is a gap anyway, as it names no version in use. It is compared with the first
   repository, under the same rules, that has something it allows.
+- **A snapshot** is a gap too. It is compared with the first repository, under the same rules,
+  that has it or something as new. Where that is not the snapshot itself, a private repository
+  later in the list may be its source, so its advisories are not looked up. See
+  [Privacy](#privacy).
 - An empty list is an error. A repeated address counts once. A list of one is the same as the
   plain form.
 
@@ -94,6 +98,10 @@ other is private. The repository that answered decides:
 - When the list has a private one, a name that no repository has, or that one failed to answer
   for, may be private, so it is not sent either. Nor is one whose version may be in a private
   repository, because the search for it stopped there.
+- A snapshot is not sent, and neither are the newer versions offered for it, when a private
+  repository is listed after the public one it is compared with and no public one before the
+  private one is known to list that snapshot. The newer versions are still shown, and `fix`
+  does not write them, as they were not checked for vulnerabilities.
 - Each name goes to the repositories in order until one answers for it. A public repository
   listed before a private one is therefore asked about private names. List private ones first.
 
