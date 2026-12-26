@@ -84,6 +84,10 @@ pub struct PackageFacts {
     /// Whether every advisory for the resolved version was looked up. Without it an
     /// empty [`Self::vulnerabilities`] says nothing.
     pub verified: bool,
+    /// Whether the answers showed that the public registry's page for the name is this
+    /// package's. `false` says only that they did not: see
+    /// [`App::has_public_page`](crate::app::App::has_public_page).
+    pub public_page: bool,
     /// Non-fatal notes — a skipped vulnerability scan, a registry warning.
     pub warnings: Vec<String>,
 }

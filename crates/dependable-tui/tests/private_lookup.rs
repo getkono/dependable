@@ -7,7 +7,9 @@
 use std::fs;
 use std::sync::Arc;
 
-use dependable_fetch::{Checker, Ecosystem, NpmFetcher, PyPiFetcher, ScopedRegistry, build_client};
+use dependable_fetch::{
+    Checker, Ecosystem, MavenCentralFetcher, NpmFetcher, PyPiFetcher, ScopedRegistry, build_client,
+};
 use dependable_tui::app::{Action, App, End};
 use dependable_tui::data::{Message, discover_projects, spawn_lookup};
 use dependable_tui::model::PackageData;
@@ -308,12 +310,95 @@ async fn a_package_from_the_registry_its_scope_is_routed_to_is_looked_up_there()
         ),
         ("package-lock.json", &lock),
     ]);
+    let checker = checker(&server, &corp.uri());
+    app.checker = Some(Arc::clone(&checker));
     select(&mut app, "@corp/secret", 0);
-    look_up(&mut app, &checker(&server, &corp.uri())).await;
+    assert_eq!(app.selected_url(), None, "before the lookup");
+    look_up(&mut app, &checker).await;
     assert!(!matches!(
         app.selected_data(),
         Some(PackageData::Withheld(_))
     ));
     assert!(was_sent(&corp, "secret").await);
+    assert!(!was_sent(&server, "secret").await);
+
+    // An answer does not make the public page of that name this package's.
+    assert_eq!(app.selected_url(), None, "after the lookup");
+    assert!(!screen(&mut app).contains("npmjs.com"));
+
+    // A link the private registry publishes is the package's own.
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"name":"@corp/secret","dist-tags":{"latest":"1.0.0"},
+                "repository":{"url":"https://git.corp.example/secret"},
+                "versions":{"1.0.0":{"name":"@corp/secret","version":"1.0.0"}}}"#,
+        ))
+        .mount(&corp)
+        .await;
+    look_up(&mut app, &checker).await;
+    assert_eq!(
+        app.selected_url().as_deref(),
+        Some("https://git.corp.example/secret")
+    );
+    assert!(!screen(&mut app).contains("npmjs.com"));
+}
+
+/// With no lockfile the source is only the ecosystem's default, so the routing is all that
+/// says a name is private.
+#[tokio::test]
+async fn a_routed_scope_has_no_public_page_without_a_lockfile() {
+    let (server, corp) = (stand_in().await, stand_in().await);
+    let (_dir, mut app) = app(&[(
+        "package.json",
+        r#"{"name":"app","dependencies":{"@corp/secret":"1.0.0","left-pad":"1.3.0"}}"#,
+    )]);
+    let checker = checker(&server, &corp.uri());
+    app.checker = Some(Arc::clone(&checker));
+    select(&mut app, "@corp/secret", 0);
+    assert_eq!(app.selected_url(), None, "before the lookup");
+    look_up(&mut app, &checker).await;
+    assert_eq!(app.selected_url(), None, "after the lookup");
+    assert!(!was_sent(&server, "secret").await);
+
+    select(&mut app, "left-pad", 0);
+    let page = Some("https://www.npmjs.com/package/left-pad");
+    assert_eq!(app.selected_url().as_deref(), page);
+    look_up(&mut app, &checker).await;
+    assert_eq!(app.selected_url().as_deref(), page);
+}
+
+/// With several Maven repositories, only the answer says which one has a package.
+#[tokio::test]
+async fn an_artifact_a_private_repository_answered_for_has_no_public_page() {
+    let (server, corp) = (stand_in().await, stand_in().await);
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            "<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>",
+        ))
+        .mount(&corp)
+        .await;
+    let client = build_client().unwrap();
+    let central = "https://repo.maven.apache.org/maven2".to_owned();
+    let maven = MavenCentralFetcher::with_registries(client.clone(), [corp.uri(), central]);
+    let checker = Checker::builder()
+        .http_client(client)
+        .registry(Ecosystem::Jvm, Arc::new(maven))
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    let checker = Arc::new(checker);
+    let (_dir, mut app) = app(&[(
+        "pom.xml",
+        "<project><groupId>com.corp</groupId><artifactId>app</artifactId><version>1</version>\
+         <dependencies><dependency><groupId>com.corp</groupId><artifactId>secret</artifactId>\
+         <version>1.0.0</version></dependency></dependencies></project>",
+    )]);
+    app.checker = Some(Arc::clone(&checker));
+    select(&mut app, "com.corp:secret", 0);
+    assert_eq!(app.selected_url(), None, "before the lookup");
+    look_up(&mut app, &checker).await;
+    assert!(matches!(app.selected_data(), Some(PackageData::Ready(_))));
+    assert_eq!(app.selected_url(), None, "after the lookup");
     assert!(!was_sent(&server, "secret").await);
 }

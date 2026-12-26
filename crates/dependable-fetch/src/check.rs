@@ -991,6 +991,11 @@ impl Checker {
     /// knows the source ([`Node::source`](crate::Node::source)) asks this first. On a
     /// reason, it calls none of them: the name may be private, and the answers would
     /// describe another package.
+    ///
+    /// A source on the host of the configured registry is not withheld, because that
+    /// registry is taken to serve the public packages. `check_*` is stricter about a
+    /// dependency whose manifest names its registry: it reports that one as not verified
+    /// even on this host.
     #[must_use]
     pub fn withheld_source(
         &self,
@@ -1006,6 +1011,35 @@ impl Checker {
             .get(&ecosystem)
             .and_then(|fetcher| fetcher.registry_root_for(name));
         unpublished(source, ecosystem, own)
+    }
+
+    /// Whether the public registry's page for `name` is about the package from `source`, so
+    /// that opening it shows the right package and tells nobody a private name.
+    ///
+    /// Goes by the source and by where this checker's configuration sends the name. It asks
+    /// nothing. Where several repositories are configured, only the one that answered tells,
+    /// so `versions` is what [`fetch_versions_for`](Self::fetch_versions_for) gave, or `None`
+    /// before that, when the answer is `false`.
+    #[must_use]
+    pub fn has_public_page(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        source: Option<&str>,
+        versions: Option<&FetchedVersions>,
+    ) -> bool {
+        if self.withheld_source(ecosystem, name, source).is_some() {
+            return false;
+        }
+        match self.route(ecosystem, name) {
+            Route::Public => true,
+            Route::Private(_) => false,
+            Route::ByAnswer => {
+                let fetcher = self.registries.get(&ecosystem);
+                let repositories = fetcher.map_or(&[][..], |fetcher| fetcher.repositories());
+                versions.is_some_and(|v| matches!(place(repositories, Ok(v)), Place::Public))
+            }
+        }
     }
 
     /// The advisory data every check so far relied on, to print its hash or save it.

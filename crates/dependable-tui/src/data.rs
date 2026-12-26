@@ -121,7 +121,7 @@ pub fn spawn_lookup(checker: Arc<Checker>, key: PackageKey, tx: UnboundedSender<
         let withheld = checker.withheld_source(key.ecosystem, &key.name, key.source.as_deref());
         let data = match withheld {
             Some(why) => PackageData::Withheld(why),
-            None => match lookup(&checker, key.ecosystem, &key.name, &key.version).await {
+            None => match lookup(&checker, &key).await {
                 Ok(facts) => PackageData::Ready(Box::new(facts)),
                 Err(error) => PackageData::Failed(error),
             },
@@ -155,12 +155,8 @@ pub fn freshness(ecosystem: Ecosystem, published: &FetchedVersions, version: &st
 }
 
 /// Gather metadata, freshness, and advisories for one package.
-async fn lookup(
-    checker: &Checker,
-    ecosystem: Ecosystem,
-    name: &str,
-    version: &str,
-) -> Result<PackageFacts, String> {
+async fn lookup(checker: &Checker, key: &PackageKey) -> Result<PackageFacts, String> {
+    let (ecosystem, name, version) = (key.ecosystem, key.name.as_str(), key.version.as_str());
     let mut facts = PackageFacts::default();
 
     // Metadata is the headline; a failure here is the one worth reporting.
@@ -171,7 +167,10 @@ async fn lookup(
 
     // Freshness and advisories are enrichment: if either is unavailable, still
     // show what we have, with a note, rather than failing the whole pane.
-    match checker.fetch_versions_for(ecosystem, name, version).await {
+    let versions = checker.fetch_versions_for(ecosystem, name, version).await;
+    let answer = versions.as_deref().ok();
+    facts.public_page = checker.has_public_page(ecosystem, name, key.source.as_deref(), answer);
+    match versions {
         // No repository has this version, so there is nothing to compare it with.
         Ok(versions) if versions.versions.is_empty() && versions.repository.is_some() => facts
             .warnings

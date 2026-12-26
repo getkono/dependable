@@ -97,6 +97,7 @@ async fn event_loop(
     let mut app = App::new(Vec::new());
     app.root = Some(root);
     app.scanning = true;
+    app.checker = Some(Arc::clone(&checker));
     let mut pending: Option<(PackageKey, std::time::Instant)> = None;
     // Only redraw when something actually changed: an idle UI should cost nothing.
     let mut dirty = true;
@@ -128,6 +129,7 @@ async fn event_loop(
                     let notice = app.message.take();
                     app = App::new(projects);
                     app.root = root;
+                    app.checker = Some(Arc::clone(&checker));
                     app.message = notice;
                 }
                 Message::Package(key, data) => app.set_data(key, data),

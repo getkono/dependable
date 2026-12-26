@@ -5,9 +5,10 @@
 //! terminal or a network. The event loop feeds it actions; the renderer reads it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use dependable_fetch::lock::unpublished;
-use dependable_fetch::{Ecosystem, NodeKind};
+use dependable_fetch::{Checker, Ecosystem, NodeKind};
 
 use crate::filter::Filter;
 use crate::model::{PackageData, PackageKey, PackageStore, Project, key};
@@ -119,6 +120,9 @@ pub struct App {
     pub mode: Mode,
     /// Per-package lookups.
     pub packages: PackageStore,
+    /// The checker lookups go through, asked here only where its configuration sends a
+    /// name, which takes no IO. Without one, a package's source alone decides.
+    pub checker: Option<Arc<Checker>>,
     /// Whether the user asked to quit.
     pub quit: bool,
     /// A transient message shown in the status bar.
@@ -195,6 +199,7 @@ impl App {
             filter: None,
             mode: Mode::Browse,
             packages: PackageStore::new(),
+            checker: None,
             quit: false,
             message: None,
             root: None,
@@ -257,19 +262,23 @@ impl App {
 
     /// Whether the registry's public page for the selected name is this package's own.
     ///
-    /// Not for one that was withheld, whose public namesake is someone else's. Until the
-    /// lookup says, only a package from the public registry itself is taken to have one.
+    /// Decided by where the package came from and where this run sends its name, and not by
+    /// whether a lookup succeeded: a private registry can answer too, and the public page of
+    /// that name is still someone else's. See [`Checker::has_public_page`].
     #[must_use]
     pub fn has_public_page(&self) -> bool {
         let Some(key) = self.selected_key() else {
             return false;
         };
-        match self.packages.get(&key) {
-            Some(PackageData::Withheld(_)) => false,
-            Some(PackageData::Ready(_) | PackageData::Failed(_)) => true,
-            None | Some(PackageData::Unloaded | PackageData::Loading) => {
-                unpublished(key.source.as_deref(), key.ecosystem, None).is_none()
-            }
+        if let Some(PackageData::Ready(facts)) = self.packages.get(&key)
+            && facts.public_page
+        {
+            return true;
+        }
+        let source = key.source.as_deref();
+        match &self.checker {
+            Some(checker) => checker.has_public_page(key.ecosystem, &key.name, source, None),
+            None => unpublished(source, key.ecosystem, None).is_none(),
         }
     }
 
@@ -623,15 +632,13 @@ impl App {
     /// selected and on one whose registry published no links at all.
     ///
     /// Returns `None` only for a row with no registry package behind it — a
-    /// project, a workspace member, or a git or path dependency — and for one whose
-    /// registry page is not its own ([`Self::has_public_page`]).
+    /// project, a workspace member, or a git or path dependency — and for one that
+    /// published no link and whose registry page is not its own
+    /// ([`Self::has_public_page`]).
     #[must_use]
     pub fn selected_url(&self) -> Option<String> {
         let row = self.selected()?;
         let key = self.selected_key()?;
-        if !self.has_public_page() {
-            return None;
-        }
         let published = match self.packages.get(&key) {
             Some(PackageData::Ready(facts)) => facts.metadata.as_ref().and_then(|meta| {
                 // Each is taken only if it was actually published: a field a
@@ -646,7 +653,10 @@ impl App {
             }),
             _ => None,
         };
-        Some(published.unwrap_or_else(|| self.ecosystem_of(row).package_url(&row.name)))
+        published.or_else(|| {
+            self.has_public_page()
+                .then(|| self.ecosystem_of(row).package_url(&row.name))
+        })
     }
 
     /// Take the URL the user asked to open, if any.
