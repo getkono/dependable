@@ -381,7 +381,8 @@ impl DependencyGraph {
     ///
     /// Each package is classified via `workspace_names` (member set) and its
     /// lockfile `source`. `roots` names the crates to render from (typically the
-    /// workspace members, or a single `-p` crate); if none are found, every
+    /// workspace members, or a single `-p` crate). A name no package has adds no root,
+    /// so a graph asked for one crate it lacks has none. If `roots` is empty, every
     /// workspace node becomes a root.
     #[must_use]
     pub fn from_resolved(
@@ -439,7 +440,7 @@ impl DependencyGraph {
                 }
             })
             .collect();
-        if root_indices.is_empty() {
+        if roots.is_empty() {
             root_indices = nodes
                 .iter()
                 .enumerate()
@@ -903,6 +904,18 @@ source = "registry+https://x"
         let resolved = parse_cargo_lock(lock).unwrap();
         let g = DependencyGraph::from_resolved(&resolved, &names(&["app"]), &["dep".into()]);
         assert_eq!(g.roots().len(), 2);
+    }
+
+    #[test]
+    fn a_root_the_graph_lacks_is_not_replaced_by_the_whole_workspace() {
+        let lock = "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let resolved = parse_cargo_lock(lock).unwrap();
+        let roots = |roots: &[String]| {
+            let g = DependencyGraph::from_resolved(&resolved, &names(&["app"]), roots);
+            g.roots().len()
+        };
+        assert_eq!(roots(&["nosuch".into()]), 0);
+        assert_eq!(roots(&[]), 1);
     }
 
     #[test]

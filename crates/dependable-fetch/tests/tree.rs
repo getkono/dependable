@@ -4,8 +4,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dependable_fetch::{
-    DependencyGraph, GraphSource, NodeKind, TreeOptions, WorkspaceGraph, WorkspaceGraphOptions,
-    build_workspace_graph,
+    DependencyGraph, GraphSource, NodeKind, TreeError, TreeOptions, WorkspaceGraph,
+    WorkspaceGraphOptions, build_project_graph, build_workspace_graph,
 };
 use tempfile::TempDir;
 
@@ -1067,4 +1067,67 @@ fn two_members_that_pin_one_crate_differently_resolve_to_nothing() {
     assert_eq!(version_of(&built.graph, "serde"), None);
     // Agreement is not ambiguity: two members naming the same release still name it.
     assert_eq!(version_of(&built.graph, "agreed"), Some("1.0.0"));
+}
+
+/// Two links to an ancestor made the walk exponential, and one out of the repository made
+/// crates that are not in it look like members.
+#[cfg(unix)]
+#[test]
+fn symlinks_are_not_followed_when_collecting_members() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new().unwrap();
+    fs::write(
+        outside.path().join("Cargo.toml"),
+        "[package]\nname = \"stranger\"\nversion = \"9.0.0\"\n",
+    )
+    .unwrap();
+    let dir = TempDir::new().unwrap();
+    write_workspace(dir.path());
+    symlink(dir.path(), dir.path().join("crates/one")).unwrap();
+    symlink(dir.path(), dir.path().join("crates/two")).unwrap();
+    symlink(outside.path(), dir.path().join("crates/stranger")).unwrap();
+
+    // On a thread, so that a walk that does not end fails the test and does not hang it.
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let root = dir.path().to_path_buf();
+    std::thread::spawn(move || {
+        let _ = sender.send(build_workspace_graph(
+            &root,
+            &WorkspaceGraphOptions::default(),
+        ));
+    });
+    let built = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the walk ends")
+        .unwrap();
+    let mut members: Vec<&str> = built
+        .graph
+        .nodes()
+        .iter()
+        .filter(|node| node.kind == NodeKind::Workspace)
+        .map(|node| node.name.as_str())
+        .collect();
+    members.sort_unstable();
+    assert_eq!(members, ["a", "b", "c"]);
+}
+
+#[test]
+fn a_package_the_graph_lacks_is_an_error_naming_it() {
+    let dir = TempDir::new().unwrap();
+    write_workspace(dir.path());
+    let npm = dir.path().join("web/package.json");
+    fs::create_dir_all(npm.parent().unwrap()).unwrap();
+    fs::write(&npm, "{\"name\":\"web\"}").unwrap();
+    let mut opts = WorkspaceGraphOptions::default();
+    opts.package = Some("nosuch".to_owned());
+
+    let shallow = build_workspace_graph(dir.path(), &opts);
+    write_lockfile(dir.path());
+    let locked = build_workspace_graph(dir.path(), &opts);
+    for built in [shallow, locked, build_project_graph(&npm, &opts)] {
+        let error = built.expect_err("there is no such package");
+        assert!(matches!(&error, TreeError::UnknownPackage { name, .. } if name == "nosuch"));
+        assert!(error.to_string().contains("nosuch"), "{error}");
+    }
 }

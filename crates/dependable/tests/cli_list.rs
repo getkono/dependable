@@ -543,3 +543,37 @@ fn a_catalog_library_without_a_version_is_listed() {
         .unwrap_or_else(|| panic!("no snakeyaml in {table}"));
     assert!(row.contains("(unresolved)"), "{row}");
 }
+
+/// `list` reads manifests only, so anything else would be left out without a word.
+#[test]
+fn a_named_file_that_is_not_a_manifest_is_an_error_naming_it() {
+    let lockfile = fixture("sample-rust/Cargo.lock");
+    let config = fixture("sample-rust/README.md");
+    for (path, why) in [
+        (&lockfile, "is a lockfile"),
+        (&config, "is not a manifest this tool can read"),
+    ] {
+        let path = path.to_str().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+            .args(["list", "--manifest", path])
+            .output()
+            .expect("run dependable");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(&format!("{path} {why}")), "{stderr}");
+    }
+}
+
+/// It used to print the whole workspace.
+#[test]
+fn a_tree_of_a_package_that_is_not_there_is_an_error_naming_it() {
+    let path = fixture("sample-workspace");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["tree", path.to_str().unwrap(), "-p", "nosuch"])
+        .output()
+        .expect("run dependable");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(output.stdout.is_empty());
+    assert!(stderr.contains("no package named \"nosuch\""), "{stderr}");
+}

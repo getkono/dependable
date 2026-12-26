@@ -436,6 +436,26 @@ fn no_lock_file_still_suppresses_an_annotating_lockfile() {
     );
 }
 
+/// It is still read, with its manifest or without one, so it is not reported as ignored.
+#[test]
+fn no_lock_file_does_not_report_package_resolved_as_ignored() {
+    let resolved = fixture("sample-swift/Package.resolved");
+    let alone = temp_dir("swift_resolved_alone");
+    std::fs::copy(&resolved, alone.path().join("Package.resolved")).unwrap();
+    for dir in [resolved.parent().unwrap(), alone.path()] {
+        let output = run(&[
+            "check",
+            dir.to_str().unwrap(),
+            "--no-lock-file",
+            "--no-vuln",
+        ]);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains(" — Swift ("), "{stdout}{stderr}");
+        assert!(!stderr.contains("was ignored"), "{stderr}");
+    }
+}
+
 /// Switching Swift off has to switch it off. Without the checker-level opt-in this
 /// key would parse, validate, and do nothing.
 #[test]
