@@ -92,19 +92,85 @@ pub(crate) const NPM_SOURCE: &str = "registry+https://registry.npmjs.org/";
 
 /// Where an npm tarball URL came from, as [`LockedPackage::source`] spells it.
 ///
-/// Yarn's host is an alias of npm's own registry. Any other host is kept, because the
-/// package there need not be the one npm publishes under the same name.
+/// Yarn's host is an alias of npm's own registry. Any other registry is kept, because the
+/// package there need not be the one npm publishes under the same name. One host can serve
+/// several, which are told apart by what comes before `/<name>/-/<file>`. A URL not laid out
+/// that way gives its host alone.
 ///
 /// [`LockedPackage::source`]: crate::lockfiles::LockedPackage::source
 pub(crate) fn tarball_source(url: &str) -> String {
-    let Some((scheme @ ("http" | "https"), rest)) = url.split_once("://") else {
+    let Some((scheme, host, path)) = web_address(url) else {
         return url.to_owned();
     };
-    // Userinfo is a credential, and this string is printed.
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit('@').next().unwrap_or_default();
     match host {
         "registry.npmjs.org" | "registry.yarnpkg.com" => NPM_SOURCE.to_owned(),
-        host => format!("registry+{scheme}://{host}/"),
+        host => {
+            let registry = path
+                .rsplit_once("/-/")
+                .map(|(package, _)| match package.rsplit_once('/') {
+                    // `@scope/name` is two segments, unless its slash is escaped.
+                    Some((scope, _))
+                        if scope.rsplit('/').next().unwrap_or(scope).starts_with('@') =>
+                    {
+                        scope.rsplit_once('/').map_or("", |(before, _)| before)
+                    }
+                    Some((before, _)) => before,
+                    None => "",
+                })
+                .filter(|registry| !registry.is_empty() && !registry.contains('@'));
+            match registry {
+                Some(registry) => format!("registry+{scheme}://{host}{registry}/"),
+                None => format!("registry+{scheme}://{host}/"),
+            }
+        }
+    }
+}
+
+/// The scheme, host and path of an `http` or `https` URL.
+///
+/// Userinfo and the query are left out: either can be a credential, and what is made of
+/// this is printed.
+pub(crate) fn web_address(url: &str) -> Option<(&str, &str, &str)> {
+    let (scheme @ ("http" | "https"), rest) = url.split_once("://")? else {
+        return None;
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    Some((
+        scheme,
+        authority.rsplit('@').next().unwrap_or_default(),
+        path,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tarball_names_the_registry_it_is_in_and_not_only_the_host() {
+        for (url, source) in [
+            ("https://registry.yarnpkg.com/a/-/a-1.0.0.tgz", NPM_SOURCE),
+            (
+                "https://u:p@nexus.corp/repository/npm-a/foo/-/foo-1.0.0.tgz?token=x",
+                "registry+https://nexus.corp/repository/npm-a/",
+            ),
+            (
+                "https://nexus.corp/repository/npm-a/@acme/foo/-/foo-1.0.0.tgz",
+                "registry+https://nexus.corp/repository/npm-a/",
+            ),
+            (
+                "https://nexus.corp/repository/npm-a/@acme%2ffoo/-/foo-1.0.0.tgz",
+                "registry+https://nexus.corp/repository/npm-a/",
+            ),
+            (
+                "https://npm.corp/@acme/foo/-/foo-1.0.0.tgz",
+                "registry+https://npm.corp/",
+            ),
+            ("https://npm.corp/foo.tgz", "registry+https://npm.corp/"),
+            ("file:foo.tgz", "file:foo.tgz"),
+        ] {
+            assert_eq!(tarball_source(url), source, "{url}");
+        }
     }
 }

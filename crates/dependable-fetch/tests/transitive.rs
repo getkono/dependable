@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use dependable_fetch::core::GapKind;
 use dependable_fetch::{
-    Checker, DependencyKind, Ecosystem, ManifestCheck, NpmFetcher, build_client,
+    Checker, DependencyKind, Ecosystem, HexFetcher, ManifestCheck, NpmFetcher, PackagistFetcher,
+    PubDevFetcher, build_client,
 };
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -198,4 +199,159 @@ async fn an_unanswered_scan_of_a_lockfile_verifies_nothing() {
         GapKind::AdvisoriesUnavailable
     );
     assert_eq!(check.coverage.verified(), 0);
+}
+
+/// Every request `server` received, as one text to search for a name in.
+async fn sent(server: &MockServer) -> String {
+    let requests = server.received_requests().await.unwrap();
+    let text = |r: &wiremock::Request| format!("{} {}\n", r.url, String::from_utf8_lossy(&r.body));
+    requests.iter().map(text).collect()
+}
+
+#[tokio::test]
+async fn a_private_copy_does_not_hide_the_public_one_in_either_order() {
+    let copy = |source| {
+        format!("[[package]]\nname = \"deep\"\nversion = \"1.0.0\"\nsource = \"{source}\"\n\n")
+    };
+    let private = copy("sparse+https://crates.corp.example/index/");
+    let public = copy(CRATES_IO);
+    for copies in [
+        format!("{private}{public}"),
+        format!("{public}{private}"),
+        format!("{private}{public}{private}{public}"),
+    ] {
+        let server = server().await;
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile = dir.path().join("Cargo.lock");
+        std::fs::write(&lockfile, format!("version = 4\n\n{copies}")).unwrap();
+        let check = check(&server, &lockfile).await;
+        assert_eq!(check.results.len(), 1, "{copies}");
+        assert_eq!(check.results[0].current_vulnerabilities, ["GHSA-deep"]);
+        let kinds: Vec<GapKind> = check.coverage.gaps().iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, [GapKind::UnidentifiedSource], "{copies}");
+        // The version itself is one question. The other is for every advisory on the name.
+        let asked: usize = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/v1/querybatch")
+            .map(|r| {
+                String::from_utf8_lossy(&r.body)
+                    .matches(r#""version":"1.0.0""#)
+                    .count()
+            })
+            .sum();
+        assert_eq!(asked, 1, "{copies}");
+    }
+}
+
+#[tokio::test]
+async fn another_registry_on_the_mirrors_host_is_not_the_mirror() {
+    let server = server().await;
+    let lock = format!(
+        r#"version = 4
+
+[[package]]
+name = "deep"
+version = "1.0.1"
+source = "sparse+{0}/"
+
+[[package]]
+name = "secret"
+version = "1.0.0"
+source = "sparse+{0}/private/"
+"#,
+        server.uri()
+    );
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("Cargo.lock"), lock).unwrap();
+    let checked = check(&server, &dir.path().join("Cargo.lock")).await;
+    assert_eq!(checked.coverage.verified(), 1);
+    assert_eq!(checked.coverage.gaps()[0].kind, GapKind::UnidentifiedSource);
+
+    let lock = format!(
+        r#"{{"lockfileVersion":3,"packages":{{
+      "node_modules/deep":{{"version":"2.0.0","resolved":"{0}/deep/-/deep-2.0.0.tgz"}},
+      "node_modules/secret":{{"version":"1.0.0","resolved":"{0}/private/secret/-/secret-1.0.0.tgz"}}
+    }}}}"#,
+        server.uri()
+    );
+    std::fs::write(dir.path().join("package-lock.json"), lock).unwrap();
+    let checked = check(&server, &dir.path().join("package-lock.json")).await;
+    assert_eq!(checked.coverage.verified(), 1);
+    assert_eq!(checked.coverage.gaps().len(), 1);
+    let sent = sent(&server).await;
+    assert!(sent.contains("deep") && !sent.contains("secret"), "{sent}");
+}
+
+#[tokio::test]
+async fn private_dart_hex_and_composer_packages_are_gaps_and_are_never_sent() {
+    let server = MockServer::start().await;
+    let known = support::ranged("GHSA-ecto", "Hex", "ecto", "3.11.0", &["3.10.3"]);
+    support::mount(&server, &[known]).await;
+    let client = build_client().unwrap();
+    let checker = Checker::builder()
+        .http_client(client.clone())
+        .registry(
+            Ecosystem::Php,
+            Arc::new(PackagistFetcher::with_registry(
+                client.clone(),
+                server.uri(),
+            )),
+        )
+        .registry(
+            Ecosystem::Dart,
+            Arc::new(PubDevFetcher::with_registry(client.clone(), server.uri())),
+        )
+        .registry(
+            Ecosystem::Elixir,
+            Arc::new(HexFetcher::with_registry(client, server.uri())),
+        )
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut found = Vec::new();
+    for (name, content) in [
+        (
+            "composer.lock",
+            r#"{"packages": [
+              {"name": "acme/open", "version": "1.0.0", "notification-url": "https://packagist.org/downloads/"},
+              {"name": "acme/secret", "version": "1.0.0", "dist": {"type": "zip", "url": "https://satis.corp.example/a.zip"}},
+              {"name": "acme/secret-path", "version": "1.0.0", "dist": {"type": "path", "url": "../a"}}]}"#,
+        ),
+        (
+            "pubspec.lock",
+            "packages:
+  open: {description: {name: open, url: \"https://pub.dev\"}, source: hosted, version: \"1.0.0\"}
+  secret: {description: {name: secret, url: \"https://pub.corp.example\"}, source: hosted, version: \"1.0.0\"}
+",
+        ),
+        (
+            "mix.lock",
+            r#"%{
+  "app_a": {:hex, :open, "1.0.0", "x", [:mix], [{:my_ecto, "~> 3.0", [hex: :ecto, repo: "hexpm", optional: false]}], "hexpm", "y"},
+  "my_ecto": {:hex, :ecto, "3.10.3", "x", [:mix], [], "hexpm", "y"},
+  "secret": {:hex, :secret, "1.0.0", "x", [:mix], [], "hexpm:acme", "y"},
+}"#,
+        ),
+    ] {
+        let lockfile = dir.path().join(name);
+        std::fs::write(&lockfile, content).unwrap();
+        let check = checker.check_lockfile(&lockfile).await.unwrap();
+        let kinds: Vec<GapKind> = check.coverage.gaps().iter().map(|g| g.kind).collect();
+        assert_eq!(kinds, [GapKind::UnidentifiedSource], "{name}");
+        let public = if name == "mix.lock" { 2 } else { 1 };
+        assert_eq!(check.coverage.verified(), public, "{name}");
+        found.extend(check.results);
+    }
+    // Asked about under the name it is published as, and still reached from its parent.
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].item.name, "ecto");
+    assert_eq!(found[0].current_vulnerabilities, ["GHSA-ecto"]);
+    assert_eq!(found[0].via, ["open 1.0.0"]);
+    let sent = sent(&server).await;
+    assert!(sent.contains("open") && !sent.contains("secret"), "{sent}");
 }

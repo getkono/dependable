@@ -295,6 +295,9 @@ pub(crate) fn unsupported_lock(
     None
 }
 
+/// The source of a graph node whose manifest does not say which published package it is.
+pub(crate) const UNIDENTIFIED: &str = "unidentified";
+
 /// Why nothing published about a package from `source` can be looked up under its name, or
 /// `None` when it is what the public registry serves.
 ///
@@ -302,8 +305,9 @@ pub(crate) fn unsupported_lock(
 /// it. A package without one is first-party code, which this has nothing to say about.
 ///
 /// `mirror` is the registry this run was configured with, which is taken to serve the
-/// public registry's packages. Anything else served under a public name may be different
-/// code, and its name may be private, so it is neither matched nor sent anywhere.
+/// public registry's packages. Another registry on the same host is not that mirror.
+/// Anything else served under a public name may be different code, and its name may be
+/// private, so it is neither matched nor sent anywhere.
 #[must_use]
 pub fn unpublished(
     source: Option<&str>,
@@ -315,6 +319,9 @@ pub fn unpublished(
         return Some(
             "comes from a git repository, which advisories are not published against".to_owned(),
         );
+    }
+    if source == UNIDENTIFIED {
+        return Some("is declared without saying which published package it is".to_owned());
     }
     let url = source
         .strip_prefix("registry+")
@@ -334,11 +341,16 @@ pub fn unpublished(
         Ecosystem::Rust => &["index.crates.io"],
         Ecosystem::Npm => &["registry.npmjs.org"],
         Ecosystem::Python => &["pypi.org"],
+        Ecosystem::Php => &["repo.packagist.org"],
+        Ecosystem::Dart => &["pub.dev"],
+        Ecosystem::Elixir => &["hex.pm"],
         _ if url.is_some() => return None,
         _ => &[],
     };
-    let mirror = mirror.and_then(crate::check::authority_of);
-    if host.as_deref().is_some_and(|h| public.contains(&h)) || (host.is_some() && host == mirror) {
+    let mirrored = url
+        .zip(mirror)
+        .is_some_and(|(url, mirror)| is_mirrored(url, mirror, ecosystem));
+    if mirrored || host.as_deref().is_some_and(|h| public.contains(&h)) {
         return None;
     }
     Some(match host {
@@ -348,6 +360,43 @@ pub fn unpublished(
         ),
         None => "was not installed from a package registry".to_owned(),
     })
+}
+
+/// Whether `url`, as a lockfile states it, is in the registry at `mirror`.
+///
+/// One host can serve several registries, so the path has to agree too.
+fn is_mirrored(url: &str, mirror: &str, ecosystem: Ecosystem) -> bool {
+    let host = |url| crate::check::authority_of(url).map(|host| host.to_ascii_lowercase());
+    if host(url).is_none() || host(url) != host(mirror) {
+        return false;
+    }
+    let (url, mirror) = (path_of(url), path_of(mirror));
+    let inside = || {
+        url.strip_prefix(mirror)
+            .is_some_and(|rest| mirror.is_empty() || rest.starts_with('/'))
+    };
+    match ecosystem {
+        // The lockfile has the index pip reads, and the mirror is the JSON API beside it.
+        Ecosystem::Python => {
+            let base = |path: &str, end| path.strip_suffix(end).map(str::to_owned);
+            url == mirror
+                || base(url, "/simple").is_some_and(|index| {
+                    index == mirror || base(mirror, "/pypi").is_some_and(|api| api == index)
+                })
+        }
+        // The lockfile has a package's file, somewhere under the repository.
+        Ecosystem::Php => inside(),
+        _ => url == mirror,
+    }
+}
+
+/// The path of a URL, without the slashes at its end.
+fn path_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let rest = rest.split(['?', '#']).next().unwrap_or_default();
+    rest.find('/')
+        .map_or("", |at| &rest[at..])
+        .trim_end_matches('/')
 }
 
 #[cfg(test)]
@@ -448,7 +497,7 @@ mod tests {
     #[test]
     fn only_what_the_public_registry_serves_counts_as_published() {
         let why = |eco, source: &str, mirror| unpublished(Some(source), eco, mirror);
-        use Ecosystem::{Npm, Python, Rust};
+        use Ecosystem::{Dart, Elixir, Npm, Php, Python, Rust};
         for (eco, source) in [
             (
                 Rust,
@@ -457,6 +506,9 @@ mod tests {
             (Rust, "sparse+https://index.crates.io/"),
             (Npm, "registry+https://registry.npmjs.org/"),
             (Python, "registry+https://pypi.org/simple"),
+            (Php, "registry+https://repo.packagist.org"),
+            (Dart, "registry+https://pub.dev"),
+            (Elixir, "registry+https://hex.pm"),
         ] {
             assert_eq!(why(eco, source, None), None, "{source}");
         }
@@ -467,13 +519,42 @@ mod tests {
             (Npm, "registry+https://npm.corp.example/"),
             (Npm, "file:x.tgz"),
             (Python, "registry+https://download.example/whl"),
+            (Php, "registry+https://satis.corp.example/dist/a.zip"),
+            (Dart, "registry+https://pub.corp.example"),
+            (Elixir, "registry+hexpm:acme"),
+            (Elixir, "registry+acme"),
         ] {
             assert!(why(eco, source, None).is_some(), "{source}");
         }
-        let mirror = Some("https://npm.corp.example/api");
-        assert_eq!(why(Npm, "registry+https://npm.corp.example/", mirror), None);
         // A credential in the URL is never repeated.
         let said = why(Python, "registry+https://u:hunter2@corp.example/s", None).unwrap();
         assert!(!said.contains("hunter2"), "{said}");
+    }
+
+    #[test]
+    fn a_mirror_vouches_for_its_own_path_and_not_for_its_host() {
+        use Ecosystem::{Dart, Npm, Php, Python, Rust};
+        let on = |path: &str| format!("https://nexus.corp/repository/{path}");
+        for (eco, mirror, same, other) in [
+            (Rust, "crates", "crates/", "crates-private/"),
+            (Npm, "npm", "npm/", "npm-private/"),
+            (Dart, "pub", "pub", "pub-private"),
+            (Php, "php", "php/a/b/1.zip", "php-private/a/b/1.zip"),
+            (Python, "py/pypi", "py/simple", "py-private/simple"),
+            (Python, "py", "py/simple", "py-private/simple"),
+            // The mirror's last segment is its name here, and not the API's.
+            (Python, "pypi", "pypi/simple", "private/simple"),
+        ] {
+            let mirror = on(mirror);
+            let why = |path| {
+                let source = format!("registry+{}", on(path));
+                unpublished(Some(&source), eco, Some(&mirror))
+            };
+            assert_eq!(why(same), None, "{mirror} {same}");
+            assert!(why(other).is_some(), "{mirror} {other}");
+        }
+        let root = Some("https://NPM.corp.example");
+        let source = Some("registry+https://npm.corp.example/");
+        assert_eq!(unpublished(source, Npm, root), None);
     }
 }

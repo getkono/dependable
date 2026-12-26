@@ -1000,10 +1000,10 @@ impl Checker {
     /// reason, it calls none of them: the name may be private, and the answers would
     /// describe another package.
     ///
-    /// A source on the host of the configured registry is not withheld, because that
-    /// registry is taken to serve the public packages. `check_*` is stricter about a
+    /// A source that is the configured registry is not withheld, because that registry is
+    /// taken to serve the public packages. `check_*` is stricter about a
     /// dependency whose manifest names its registry: it reports that one as not verified
-    /// even on this host.
+    /// even then.
     #[must_use]
     pub fn withheld_source(
         &self,
@@ -1439,7 +1439,7 @@ impl Checker {
             .registries
             .get(&ecosystem)
             .and_then(|f| f.registry_root());
-        let mut seen: HashSet<(&str, Option<&str>)> = HashSet::new();
+        let mut seen: HashSet<(&str, Option<&str>, Option<String>)> = HashSet::new();
         let mut at: Vec<usize> = Vec::new();
         for (i, package) in lock.packages.iter().enumerate() {
             // Without a source it is a project in this repository.
@@ -1461,7 +1461,7 @@ impl Checker {
                         .then(|| "may come from a private repository".to_owned()),
                 }
             });
-            if !seen.insert((&package.name, version)) && why.is_none() {
+            if !seen.insert((&package.name, version, why.clone())) {
                 continue;
             }
             let gap = |kind, why| {
@@ -1704,6 +1704,8 @@ impl Checker {
             lock_unusable,
             ..Standing::default()
         };
+        // Locked to a source that is not the default registry, which is then not asked.
+        let mut elsewhere: HashSet<usize> = HashSet::new();
         let mut lockfile_path = None;
         if let Some(LockInput { project, pins }) = lockfile {
             standing.lockfile = project
@@ -1741,6 +1743,7 @@ impl Checker {
                             if let Some(why) =
                                 unpublished(package.source.as_deref(), ecosystem, mirror)
                             {
+                                elsewhere.insert(i);
                                 standing.unpublished.insert(i, why);
                             }
                         }
@@ -1762,6 +1765,10 @@ impl Checker {
                 Some(alias) => Some(format!(
                     "comes from the registry `{alias}`, and advisories describe public packages"
                 )),
+                // npm can have a package of the same name, which is another one.
+                None if item.source == PackageSource::Jsr => {
+                    Some("comes from JSR, which advisories are not published against".to_owned())
+                }
                 None => match self.route(ecosystem, &item.name) {
                     Route::Private(why) => Some(why),
                     // `ByAnswer` is decided below, once they have answered.
@@ -1790,12 +1797,23 @@ impl Checker {
                 // resolved alternate Rust registry to that registry, and everything else
                 // to the ecosystem fetcher — each with a distinct cache key. Deduplicated
                 // by (cache_key, name).
-                let mut seen: HashSet<(String, String)> = HashSet::new();
-                let mut tasks: Vec<FetchTask> = Vec::new();
-                for item in parsed
+                let unasked: HashSet<usize> = parsed
                     .items
                     .iter()
-                    .filter(|i| i.is_checkable() && !self.is_unasked(i, fetcher))
+                    .enumerate()
+                    .filter(|(i, item)| {
+                        self.is_unasked(item, fetcher, ecosystem)
+                            || (elsewhere.contains(i) && self.asks_default(item, ecosystem))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let mut seen: HashSet<(String, String)> = HashSet::new();
+                let mut tasks: Vec<FetchTask> = Vec::new();
+                for (_, item) in parsed
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, item)| item.is_checkable() && !unasked.contains(i))
                 {
                     let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
                     if seen.insert((cache_key.clone(), item.name.clone())) {
@@ -1814,7 +1832,7 @@ impl Checker {
                 let mut own_key: HashMap<usize, String> = HashMap::new();
                 let mut nowhere: HashSet<usize> = HashSet::new();
                 for (i, served) in self
-                    .settle(&parsed.items, fetcher, ecosystem, &fetched)
+                    .settle(&parsed.items, &unasked, fetcher, ecosystem, &fetched)
                     .await
                 {
                     let outcome = match served {
@@ -1855,7 +1873,7 @@ impl Checker {
                     .sort_by(|a, b| unreachable_sort_key(a).cmp(&unreachable_sort_key(b)));
                 unreachable_registries.dedup();
                 for (i, item) in parsed.items.iter().enumerate() {
-                    if !item.is_checkable() || self.is_unasked(item, fetcher) {
+                    if !item.is_checkable() || unasked.contains(&i) {
                         continue;
                     }
                     let (task_fetcher, cache_key) = self.route_item(item, fetcher, ecosystem);
@@ -1888,9 +1906,7 @@ impl Checker {
                     .iter()
                     .enumerate()
                     .map(|(i, item)| {
-                        if nowhere.contains(&i)
-                            || (item.is_checkable() && self.is_unasked(item, fetcher))
-                        {
+                        if nowhere.contains(&i) || (item.is_checkable() && unasked.contains(&i)) {
                             return CheckResult::new(item.clone(), DependencyStatus::Undetermined);
                         }
                         let (_, cache_key) = self.route_item(item, fetcher, ecosystem);
@@ -2021,13 +2037,14 @@ impl Checker {
     async fn settle(
         &self,
         items: &[Item],
+        unasked: &HashSet<usize>,
         default: &Arc<dyn RegistryFetcher>,
         ecosystem: Ecosystem,
         fetched: &FetchedMap,
     ) -> Vec<(usize, Result<Served, FetchError>)> {
         let mut found = Vec::new();
         for (i, item) in items.iter().enumerate() {
-            if !item.is_checkable() || self.is_unasked(item, default) {
+            if !item.is_checkable() || unasked.contains(&i) {
                 continue;
             }
             let (fetcher, key) = self.route_item(item, default, ecosystem);
@@ -2085,7 +2102,8 @@ impl Checker {
             );
             return (jsr.clone(), key);
         }
-        if let Some(alias) = &item.registry
+        if ecosystem == Ecosystem::Rust
+            && let Some(alias) = &item.registry
             && let Some(fetcher) = self.rust_registries.get(alias)
         {
             // By address, since two projects may give the same name to different registries.
@@ -2101,13 +2119,28 @@ impl Checker {
     }
 
     /// Whether no registry here may be asked about `item`: it names a registry this run
-    /// has no address for, or its name is private. Asking the default registry instead
+    /// has no address for, JSR among them, or its name is private. Asking the default registry instead
     /// would answer for some other package, and publish the name.
-    fn is_unasked(&self, item: &Item, default: &Arc<dyn RegistryFetcher>) -> bool {
-        item.registry
-            .as_ref()
-            .is_some_and(|alias| !self.rust_registries.contains_key(alias))
-            || (item.source != PackageSource::Jsr && default.withheld(&item.name).is_some())
+    fn is_unasked(
+        &self,
+        item: &Item,
+        default: &Arc<dyn RegistryFetcher>,
+        ecosystem: Ecosystem,
+    ) -> bool {
+        item.registry.as_ref().is_some_and(|alias| {
+            ecosystem != Ecosystem::Rust || !self.rust_registries.contains_key(alias)
+        }) || match item.source {
+            PackageSource::Jsr => self.jsr.is_none(),
+            _ => default.withheld(&item.name).is_some(),
+        }
+    }
+
+    /// Whether the ecosystem's default registry is the one asked about `item`, and not JSR,
+    /// one the item names, or one its npm scope is routed to.
+    fn asks_default(&self, item: &Item, ecosystem: Ecosystem) -> bool {
+        item.source != PackageSource::Jsr
+            && item.registry.is_none()
+            && !matches!(self.route(ecosystem, &item.name), Route::Private(_))
     }
 
     /// Whether this checker reads and writes the on-disk registry cache.
@@ -3258,7 +3291,7 @@ async fn vet_upgrades(
             if maybe_private.contains(&i) {
                 continue;
             }
-            if withheld.contains(&i) || result.item.source == PackageSource::Jsr {
+            if withheld.contains(&i) {
                 // No advisory describes it, and its name may be private.
                 known.insert(version.clone(), Vec::new());
             } else {

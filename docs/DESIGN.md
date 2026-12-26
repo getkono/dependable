@@ -85,6 +85,15 @@ repository or a local path are never sent to OSV, nor are names routed elsewhere
 `.npmrc`, Cargo config, a Python index or `GOPRIVATE`. They are listed as not verified. A
 scanned project's own `.npmrc` cannot read your environment unless you run from inside it.
 
+A dependency that its lockfile takes from a private registry or a git repository is not looked
+up on the default registry either, so no updates are shown for it. The same goes for a
+`mix.exs` dependency whose `organization:`, `repo:` or `hex:` is not a literal, since which
+package it is cannot be read.
+
+A `jsr:` dependency is looked up on JSR only. No advisories are published for JSR, and npm can
+have another package of the same name, so it is always listed as not verified. A run with one
+exits 2 until it is acknowledged.
+
 **Limitation:** the one default registry configured for an ecosystem is assumed to be a mirror
 of the public one, so the names of its packages are sent to OSV even if it is private. That is
 `registry` in any ecosystem's section, such as `[npm]` or `[jvm]`, and a plain `registry=` in

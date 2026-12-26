@@ -7,13 +7,14 @@
 use std::collections::HashMap;
 
 use crate::error::ParseError;
+use crate::lockfiles::json::web_address;
 use crate::lockfiles::resolved::{LockedPackage, ResolvedLockfile};
 use crate::parsers::json_scan::scan_strings;
 
 /// The lockfile arrays holding resolved packages.
 const SECTIONS: &[&str] = &["packages", "packages-dev"];
 
-/// The registry source recorded for resolved packages.
+/// The registry source recorded for packages from Packagist.
 const COMPOSER_SOURCE: &str = "registry+https://repo.packagist.org";
 
 /// One array element, accumulated across the scan.
@@ -22,6 +23,52 @@ struct Entry {
     name: Option<String>,
     version: Option<String>,
     requires: Vec<String>,
+    /// Where Composer reports an install, which the repository that listed it sets.
+    notification_url: Option<String>,
+    dist: Origin,
+    source: Origin,
+}
+
+/// A `dist` or `source` table.
+#[derive(Default)]
+struct Origin {
+    kind: Option<String>,
+    url: Option<String>,
+}
+
+impl Origin {
+    fn set(&mut self, field: &str, value: String) {
+        match field {
+            "type" => self.kind = Some(value),
+            "url" => self.url = Some(value),
+            _ => {}
+        }
+    }
+}
+
+impl Entry {
+    /// Where the package came from, as [`LockedPackage::source`] spells it.
+    ///
+    /// The files of a Packagist package are on a git forge, where those of a private one can
+    /// be too. What tells them apart is the notification address, which Composer writes for
+    /// every package Packagist lists and for none from a bare repository.
+    fn origin(&self) -> Option<String> {
+        if self.dist.kind.as_deref() == Some("path") {
+            return None;
+        }
+        let listed_by = self.notification_url.as_deref().and_then(web_address);
+        if let Some((_, "packagist.org" | "repo.packagist.org", _)) = listed_by {
+            return Some(COMPOSER_SOURCE.to_owned());
+        }
+        let served_by = self.dist.url.as_deref().and_then(web_address);
+        if let Some((scheme, host, path)) = listed_by.or(served_by) {
+            return Some(format!("registry+{scheme}://{host}{path}"));
+        }
+        Some(match &self.source.url {
+            Some(url) => format!("{}+{url}", self.source.kind.as_deref().unwrap_or("git")),
+            None => "an unknown source".to_owned(),
+        })
+    }
 }
 
 /// Parse `composer.lock` into a [`ResolvedLockfile`], preserving edges.
@@ -51,6 +98,9 @@ pub fn parse_composer_lock(content: &str) -> Result<ResolvedLockfile, ParseError
         match rest {
             [field] if field == "name" => slot.name = Some(entry.value),
             [field] if field == "version" => slot.version = Some(entry.value),
+            [field] if field == "notification-url" => slot.notification_url = Some(entry.value),
+            [table, field] if table == "dist" => slot.dist.set(field, entry.value),
+            [table, field] if table == "source" => slot.source.set(field, entry.value),
             [table, dep] if table == "require" && !is_platform_requirement(dep) => {
                 slot.requires.push(dep.clone());
             }
@@ -67,7 +117,7 @@ pub fn parse_composer_lock(content: &str) -> Result<ResolvedLockfile, ParseError
             Some(LockedPackage::new(
                 name,
                 version,
-                Some(COMPOSER_SOURCE.to_owned()),
+                entry.origin(),
                 entry.requires.clone(),
             ))
         })
@@ -181,6 +231,48 @@ mod tests {
         for name in ["psr/log", "phpunit/phpunit", "league/flysystem"] {
             assert!(!is_platform_requirement(name), "{name} is a real package");
         }
+    }
+
+    #[test]
+    fn only_a_package_packagist_lists_is_from_packagist() {
+        let source = |fields: &str| {
+            let lock =
+                format!(r#"{{"packages": [{{"name": "acme/a", "version": "1.0.0", {fields}}}]}}"#);
+            parse_composer_lock(&lock).unwrap().packages[0]
+                .source
+                .clone()
+        };
+        let forge = r#""source": {"type": "git", "url": "https://github.com/acme/a.git"},
+            "dist": {"type": "zip", "url": "https://api.github.com/repos/acme/a/zipball/abc"}"#;
+        let packagist = r#""notification-url": "https://packagist.org/downloads/""#;
+        assert_eq!(
+            source(&format!("{forge}, {packagist}")).as_deref(),
+            Some(COMPOSER_SOURCE)
+        );
+        for (fields, expected) in [
+            // The same package, from a `vcs` repository.
+            (
+                forge,
+                "registry+https://api.github.com/repos/acme/a/zipball/abc",
+            ),
+            (
+                r#""dist": {"type": "zip", "url": "https://u:p@satis.corp/dist/a.zip?t=x"}"#,
+                "registry+https://satis.corp/dist/a.zip",
+            ),
+            (
+                r#""notification-url": "https://packages.drupal.org/8/downloads""#,
+                "registry+https://packages.drupal.org/8/downloads",
+            ),
+            (
+                r#""source": {"type": "git", "url": "git@corp:a.git"}"#,
+                "git+git@corp:a.git",
+            ),
+            (r#""type": "metapackage""#, "an unknown source"),
+        ] {
+            assert_eq!(source(fields).as_deref(), Some(expected), "{fields}");
+        }
+        let path = r#""dist": {"type": "path", "url": "../a", "reference": "abc"}"#;
+        assert_eq!(source(path), None, "a path package is first-party");
     }
 
     #[test]
