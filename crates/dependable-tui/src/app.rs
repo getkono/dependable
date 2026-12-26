@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 
+use dependable_fetch::lock::unpublished;
 use dependable_fetch::{Ecosystem, NodeKind};
 
 use crate::filter::Filter;
@@ -237,14 +238,39 @@ impl App {
     /// (a shallow graph), has nothing to look up either.
     #[must_use]
     pub fn selected_key(&self) -> Option<PackageKey> {
-        let row = self.selected()?;
+        self.key_of(self.selected()?)
+    }
+
+    /// The package `row` identifies, under the rules of [`Self::selected_key`].
+    #[must_use]
+    pub fn key_of(&self, row: &Row) -> Option<PackageKey> {
         if row.kind != RowKind::Package || row.node_kind != Some(NodeKind::Registry) {
             return None;
         }
         // A row with no version is not a lookup: every answer a registry gives
         // is about a particular version, and we have none to ask about.
         let version = row.version.as_deref()?;
-        Some(key(self.ecosystem_of(row), &row.name, version))
+        let project = &self.projects[row.project];
+        let source = project.graph.nodes()[row.node?].source.as_deref();
+        Some(key(project.ecosystem, &row.name, version, source))
+    }
+
+    /// Whether the registry's public page for the selected name is this package's own.
+    ///
+    /// Not for one that was withheld, whose public namesake is someone else's. Until the
+    /// lookup says, only a package from the public registry itself is taken to have one.
+    #[must_use]
+    pub fn has_public_page(&self) -> bool {
+        let Some(key) = self.selected_key() else {
+            return false;
+        };
+        match self.packages.get(&key) {
+            Some(PackageData::Withheld(_)) => false,
+            Some(PackageData::Ready(_) | PackageData::Failed(_)) => true,
+            None | Some(PackageData::Unloaded | PackageData::Loading) => {
+                unpublished(key.source.as_deref(), key.ecosystem, None).is_none()
+            }
+        }
     }
 
     /// The ecosystem a row belongs to.
@@ -303,8 +329,9 @@ impl App {
                 Some(url) => self.open_request = Some(url),
                 // Saying so beats a key that silently does nothing.
                 None => {
-                    self.message =
-                        Some("nothing to open: this did not come from a registry".to_owned());
+                    self.message = Some(
+                        "nothing to open: this did not come from a public registry".to_owned(),
+                    );
                 }
             },
             Action::Select(index) => self.select(index),
@@ -596,11 +623,15 @@ impl App {
     /// selected and on one whose registry published no links at all.
     ///
     /// Returns `None` only for a row with no registry package behind it — a
-    /// project, a workspace member, or a git or path dependency.
+    /// project, a workspace member, or a git or path dependency — and for one whose
+    /// registry page is not its own ([`Self::has_public_page`]).
     #[must_use]
     pub fn selected_url(&self) -> Option<String> {
         let row = self.selected()?;
         let key = self.selected_key()?;
+        if !self.has_public_page() {
+            return None;
+        }
         let published = match self.packages.get(&key) {
             Some(PackageData::Ready(facts)) => facts.metadata.as_ref().and_then(|meta| {
                 // Each is taken only if it was actually published: a field a

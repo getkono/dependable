@@ -11,10 +11,17 @@ use dependable_fetch::{
     DependencyGraph, DependencyStatus, Ecosystem, GraphSource, Owner, OwnerKind, PackageMetadata,
 };
 use dependable_tui::app::{Action, App};
-use dependable_tui::model::{PackageData, PackageFacts, Project, key};
+use dependable_tui::model::{PackageData, PackageFacts, PackageKey, Project, key};
 use dependable_tui::ui;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+
+const CRATES_IO: &str = "registry+https://index.crates.io";
+
+/// The key of the one dependency these projects have.
+fn serde() -> PackageKey {
+    key(Ecosystem::Rust, "serde", "1.0.0", Some(CRATES_IO))
+}
 
 /// `PackageMetadata` is `#[non_exhaustive]`, so it is built by assignment.
 fn metadata() -> PackageMetadata {
@@ -60,7 +67,7 @@ fn project(source: GraphSource) -> Project {
         LockedPackage::new(
             "serde".into(),
             Some("1.0.0".into()),
-            Some("registry+https://example.com".into()),
+            Some(CRATES_IO.into()),
             Vec::new(),
         ),
     ];
@@ -213,7 +220,7 @@ fn metadata_is_rendered_when_it_arrives() {
     app.apply(Action::Move(1)); // select serde
 
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(metadata()),
             latest: Some("1.0.9".to_owned()),
@@ -240,7 +247,7 @@ fn app_with_serde_metadata() -> App {
     app.apply(Action::Expand);
     app.apply(Action::Move(1));
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(metadata()),
             latest: Some("2.0.0".to_owned()),
@@ -307,7 +314,7 @@ fn the_latest_release_is_not_repeated_when_it_is_the_resolved_one() {
         std::collections::BTreeMap::from([("1.0.0".to_owned(), "2021-03-04T00:00:00Z".to_owned())]);
     meta.latest_published = Some("2021-03-04T00:00:00Z".to_owned());
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(meta),
             latest: Some("1.0.0".to_owned()),
@@ -333,7 +340,7 @@ fn an_unpublished_field_says_so_rather_than_rendering_blank() {
     app.apply(Action::Expand);
     app.apply(Action::Move(1));
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(PackageMetadata::default()),
             ..PackageFacts::default()
@@ -350,7 +357,7 @@ fn a_failed_lookup_is_shown_with_a_way_to_retry() {
     app.apply(Action::Expand);
     app.apply(Action::Move(1));
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Failed("connection refused".to_owned()),
     );
     let screen = render(&mut app);
@@ -669,7 +676,7 @@ fn switching_to_a_package_with_less_to_say_leaves_nothing_behind() {
     sparse.description = Some("tiny".to_owned());
     sparse.repository = Some("https://ex.io/a".to_owned());
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(sparse),
             latest: Some("1.0.0".to_owned()),
@@ -845,7 +852,7 @@ fn a_lookup_in_flight_spins_in_both_panes() {
     app.apply(Action::Move(1));
     app.apply(Action::Expand);
     app.apply(Action::Move(1));
-    app.set_data(key(Ecosystem::Rust, "serde", "1.0.0"), PackageData::Loading);
+    app.set_data(serde(), PackageData::Loading);
     assert!(app.busy(), "a request is in flight, so the UI owes frames");
 
     // Asserted on whichever frame the render happened to land on rather than on
@@ -920,7 +927,7 @@ fn a_url_a_registry_recorded_as_blank_is_not_shown_or_opened() {
     meta.repository = Some(String::new());
     meta.homepage = Some("https://serde.rs".to_owned());
     app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
+        serde(),
         PackageData::Ready(Box::new(PackageFacts {
             metadata: Some(meta),
             ..PackageFacts::default()
@@ -947,10 +954,7 @@ fn a_registry_that_publishes_no_metadata_still_offers_the_docs_it_builds() {
     app.apply(Action::Move(1));
     app.apply(Action::Expand);
     app.apply(Action::Move(1));
-    app.set_data(
-        key(Ecosystem::Rust, "serde", "1.0.0"),
-        PackageData::Ready(Box::default()),
-    );
+    app.set_data(serde(), PackageData::Ready(Box::default()));
 
     let screen = render(&mut app);
     assert!(
@@ -971,7 +975,7 @@ fn two_members() -> App {
         LockedPackage::new(
             "serde".into(),
             Some("1.0.0".into()),
-            Some("registry+https://example.com".into()),
+            Some(CRATES_IO.into()),
             Vec::new(),
         ),
     ];
@@ -1041,12 +1045,7 @@ fn a_pointer_keeps_the_columns_aligned() {
 fn version_less_project() -> Project {
     let packages = vec![
         LockedPackage::new("app".into(), None, None, vec!["serde".into()]),
-        LockedPackage::new(
-            "serde".into(),
-            None,
-            Some("registry+https://example.com".into()),
-            Vec::new(),
-        ),
+        LockedPackage::new("serde".into(), None, Some(CRATES_IO.into()), Vec::new()),
     ];
     let resolved = ResolvedLockfile::from_packages(packages);
     let names = std::iter::once("app".to_owned()).collect();
@@ -1137,7 +1136,7 @@ fn a_freshness_verdict_never_attaches_to_a_version_we_did_not_read() {
     // cannot be driven by them, whatever put them in the store.
     let mut app = App::new(vec![version_less_project()]);
     app.set_data(
-        key(Ecosystem::Rust, "serde", ""),
+        key(Ecosystem::Rust, "serde", "", Some(CRATES_IO)),
         PackageData::Ready(Box::new(PackageFacts {
             latest: Some("2.0.0".to_owned()),
             status: Some(DependencyStatus::UpToDate),
@@ -1174,7 +1173,7 @@ fn empty_version_project() -> Project {
         LockedPackage::new(
             "serde".into(),
             Some(String::new()),
-            Some("registry+https://example.com".into()),
+            Some(CRATES_IO.into()),
             Vec::new(),
         ),
     ];

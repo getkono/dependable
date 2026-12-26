@@ -65,6 +65,9 @@ pub enum PackageData {
     Ready(Box<PackageFacts>),
     /// The lookup failed; the message is shown in place of the data.
     Failed(String),
+    /// Nothing was asked, because the package did not come from the registry that would
+    /// have answered. The reason is shown in place of the data.
+    Withheld(String),
 }
 
 /// Everything the detail pane shows about one package.
@@ -87,16 +90,34 @@ pub struct PackageFacts {
 
 /// Identifies a package across projects: the same crate in two workspaces is the
 /// same lookup, so it is fetched and cached once.
-pub type PackageKey = (Ecosystem, String, String);
+///
+/// The source is part of the identity. Two registries can each serve a `utils 1.0.0`, and
+/// what is known about one says nothing about the other.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PackageKey {
+    /// The ecosystem the package belongs to.
+    pub ecosystem: Ecosystem,
+    /// Its name.
+    pub name: String,
+    /// The version in use.
+    pub version: String,
+    /// Where it came from: [`dependable_fetch::Node::source`].
+    pub source: Option<String>,
+}
 
 /// Lazily-populated per-package lookups, keyed independently of the graph so that
 /// revisiting a package is instant and expanding a subtree costs nothing.
 pub type PackageStore = HashMap<PackageKey, PackageData>;
 
-/// The key for a package at `version` in `ecosystem`.
+/// The key for a package at `version` in `ecosystem`, from `source`.
 #[must_use]
-pub fn key(ecosystem: Ecosystem, name: &str, version: &str) -> PackageKey {
-    (ecosystem, name.to_owned(), version.to_owned())
+pub fn key(ecosystem: Ecosystem, name: &str, version: &str, source: Option<&str>) -> PackageKey {
+    PackageKey {
+        ecosystem,
+        name: name.to_owned(),
+        version: version.to_owned(),
+        source: source.map(str::to_owned),
+    }
 }
 
 /// Format an RFC 3339 timestamp as an approximate age (`3 months ago`).

@@ -65,6 +65,16 @@ pub struct Node {
     pub version: Option<String>,
     /// Relationship to the workspace.
     pub kind: NodeKind,
+    /// Where the package came from, as [`LockedPackage::source`] spells it, or `None` for
+    /// a package that is on this machine.
+    ///
+    /// [`NodeKind::Registry`] says only that it was *some* registry. The same name on
+    /// another one may be different code, so this is what says whether an answer about
+    /// that name is an answer about this package. In a graph built from manifests alone
+    /// it is the registry the manifest names, or else the ecosystem's default.
+    ///
+    /// [`LockedPackage::source`]: crate::lockfiles::LockedPackage::source
+    pub source: Option<String>,
 }
 
 /// A resolved dependency graph: nodes and directed edges (`a` depends on `b`),
@@ -386,6 +396,7 @@ impl DependencyGraph {
                 name: p.name.clone(),
                 version: p.version.clone(),
                 kind: classify(&p.name, p.source.as_deref(), workspace_names),
+                source: p.source.clone(),
             })
             .collect();
 
@@ -1297,6 +1308,7 @@ source = "registry+https://x"
                 name: format!("c{n}"),
                 version: Some("1.0.0".to_string()),
                 kind: NodeKind::Registry,
+                source: None,
             });
             edges.push(if n + 1 < depth { vec![n + 1] } else { vec![] });
         }
@@ -1327,6 +1339,7 @@ source = "registry+https://x"
                     name: format!("n{layer}_{side}"),
                     version: Some("1.0.0".to_string()),
                     kind: NodeKind::Registry,
+                    source: None,
                 });
                 let next = (layer + 1) * 2;
                 edges.push(if layer + 1 < layers {
@@ -1380,6 +1393,7 @@ source = "registry+https://x"
                 name: "a".to_string(),
                 version: Some("1.0.0".to_string()),
                 kind: NodeKind::Registry,
+                source: None,
             }],
             edges: vec![vec![0]],
             roots: vec![0],

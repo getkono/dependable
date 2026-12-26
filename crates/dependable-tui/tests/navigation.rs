@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use dependable_fetch::core::{LockedPackage, ResolvedLockfile};
 use dependable_fetch::{DependencyGraph, Ecosystem, GraphSource};
 use dependable_tui::app::{Action, App, Direction, End, Mode};
-use dependable_tui::model::Project;
+use dependable_tui::model::{Project, key};
 use dependable_tui::rows::RowKind;
 
 /// Build a project from `(name, version, deps)` triples; the first is the root.
@@ -345,7 +345,12 @@ fn only_a_registry_package_is_worth_looking_up() {
     app.apply(Action::Move(1)); // `tokio` — actually resolved from the registry
     assert_eq!(
         app.selected_key(),
-        Some((Ecosystem::Rust, "tokio".to_owned(), "1.0.0".to_owned()))
+        Some(key(
+            Ecosystem::Rust,
+            "tokio",
+            "1.0.0",
+            Some("registry+https://example.com")
+        ))
     );
 }
 

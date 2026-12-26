@@ -516,21 +516,22 @@ fn shallow_graph(
                     if external_pkgs[idx].version != pin {
                         external_pkgs[idx].version = None;
                     }
+                    prefer_named_registry(&mut external_pkgs[idx], item, Ecosystem::Rust);
                 }
                 None => {
                     // Synthesize a source so classification matches the item's kind. An
                     // inherited entry has already taken its root declaration's source above,
                     // so a centrally-declared `path` crate lands on the `Local` arm and a
                     // centrally-declared registry crate does not. Only Cargo manifests
-                    // reach here, so `Locked` cannot; `registry+` is the right answer for
+                    // reach here, so `Locked` cannot; a registry is the right answer for
                     // it anyway — a lockfile pin is a registry package — and it is written
                     // as its own arm rather than left to the wildcard so the claim is in
                     // the code, not only in this comment.
                     let source = match item.source {
                         PackageSource::Git => Some("git+".to_owned()),
                         PackageSource::Local => None,
-                        PackageSource::Locked => Some("registry+".to_owned()),
-                        _ => Some("registry+".to_owned()),
+                        PackageSource::Locked => Some(declared_registry(item, Ecosystem::Rust)),
+                        _ => Some(declared_registry(item, Ecosystem::Rust)),
                     };
                     external_seen.insert(item.name.clone(), external_pkgs.len());
                     external_pkgs.push(LockedPackage::new(
@@ -785,6 +786,26 @@ fn declared_pin(item: &Item, ecosystem: Ecosystem) -> Option<&str> {
     exact_pin(&item.version_constraint, ecosystem)
 }
 
+/// The registry `item` is declared to come from, spelled as a lockfile spells one: the one
+/// it names, by address or by alias, or else the ecosystem's default.
+fn declared_registry(item: &Item, ecosystem: Ecosystem) -> String {
+    let registry = item.registry.as_deref();
+    format!(
+        "registry+{}",
+        registry.unwrap_or_else(|| ecosystem.default_registry())
+    )
+}
+
+/// Move `package` to the registry a later declaration of the same name states, when the
+/// ones before it stated none. One node carries the name, and a name that is private in
+/// one place must not be looked up because another place did not say so.
+fn prefer_named_registry(package: &mut LockedPackage, item: &Item, ecosystem: Ecosystem) {
+    let default = format!("registry+{}", ecosystem.default_registry());
+    if item.registry.is_some() && package.source.as_deref() == Some(&default) {
+        package.source = Some(declared_registry(item, ecosystem));
+    }
+}
+
 /// A two-level graph: the project and the dependencies it declares. A version is
 /// carried only where the declaration named one ([`declared_pin`]). Used when no
 /// resolved graph is available.
@@ -817,6 +838,7 @@ fn direct_graph(
                 if packages[idx].version != pin {
                     packages[idx].version = None;
                 }
+                prefer_named_registry(&mut packages[idx], item, ecosystem);
             }
             None => {
                 seen.insert(item.name.as_str(), packages.len());
@@ -825,7 +847,7 @@ fn direct_graph(
                     // A manifest names its dependencies and usually only
                     // constrains them; `None` is how the graph says so.
                     pin,
-                    Some("registry+".to_owned()),
+                    Some(declared_registry(item, ecosystem)),
                     Vec::new(),
                 ));
             }

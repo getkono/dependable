@@ -116,10 +116,15 @@ fn label_for(root: &Path, manifest: &Path) -> String {
 /// registry never stalls the UI.
 pub fn spawn_lookup(checker: Arc<Checker>, key: PackageKey, tx: UnboundedSender<Message>) {
     tokio::spawn(async move {
-        let (ecosystem, name, version) = key.clone();
-        let data = match lookup(&checker, ecosystem, &name, &version).await {
-            Ok(facts) => PackageData::Ready(Box::new(facts)),
-            Err(error) => PackageData::Failed(error),
+        // Every request below names the package and nothing else, so this is the last
+        // place that knows where it came from.
+        let withheld = checker.withheld_source(key.ecosystem, &key.name, key.source.as_deref());
+        let data = match withheld {
+            Some(why) => PackageData::Withheld(why),
+            None => match lookup(&checker, key.ecosystem, &key.name, &key.version).await {
+                Ok(facts) => PackageData::Ready(Box::new(facts)),
+                Err(error) => PackageData::Failed(error),
+            },
         };
         let _ = tx.send(Message::Package(key, data));
     });

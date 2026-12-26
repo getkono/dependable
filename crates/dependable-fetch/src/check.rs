@@ -982,6 +982,32 @@ impl Checker {
         }))
     }
 
+    /// Why a package locked to `source` must not be looked up under `name`, or `None` when
+    /// this checker's registry for `name` is where it came from.
+    ///
+    /// [`fetch_metadata`](Self::fetch_metadata), [`fetch_versions_for`](Self::fetch_versions_for)
+    /// and [`scan_package`](Self::scan_package) take a name, so they cannot tell a crate
+    /// from a private registry from the public one it shares a name with. A caller that
+    /// knows the source ([`Node::source`](crate::Node::source)) asks this first. On a
+    /// reason, it calls none of them: the name may be private, and the answers would
+    /// describe another package.
+    #[must_use]
+    pub fn withheld_source(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        source: Option<&str>,
+    ) -> Option<String> {
+        // The root asked about this name, not the default one: a package from the registry
+        // its npm scope is routed to can be asked about there, and `scan_package` keeps
+        // that name from the advisory source itself.
+        let own = self
+            .registries
+            .get(&ecosystem)
+            .and_then(|fetcher| fetcher.registry_root_for(name));
+        unpublished(source, ecosystem, own)
+    }
+
     /// The advisory data every check so far relied on, to print its hash or save it.
     /// `None` when vulnerability scanning is disabled.
     #[must_use]
@@ -1381,7 +1407,7 @@ impl Checker {
             let version = package.version.as_deref();
             // One version installed in two places is one package, unless one of the two
             // came from somewhere else.
-            let why = unpublished(package, ecosystem, mirror).or_else(|| {
+            let why = unpublished(package.source.as_deref(), ecosystem, mirror).or_else(|| {
                 match self.route(ecosystem, &package.name) {
                     Route::Public => None,
                     Route::Private(why) => Some(why),
@@ -1670,7 +1696,9 @@ impl Checker {
                             parsed.items[i].source = PackageSource::Local;
                         }
                         Some(package) => {
-                            if let Some(why) = unpublished(package, ecosystem, mirror) {
+                            if let Some(why) =
+                                unpublished(package.source.as_deref(), ecosystem, mirror)
+                            {
                                 standing.unpublished.insert(i, why);
                             }
                         }

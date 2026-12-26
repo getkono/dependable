@@ -80,7 +80,12 @@ fn a_pinned_dependency_is_looked_up_at_the_version_the_manifest_named() {
     select_named(&mut app, "com.squareup.okhttp3:okhttp");
     assert_eq!(
         app.selected_key(),
-        Some(key(Ecosystem::Jvm, "com.squareup.okhttp3:okhttp", "4.12.0")),
+        Some(key(
+            Ecosystem::Jvm,
+            "com.squareup.okhttp3:okhttp",
+            "4.12.0",
+            Some("registry+https://repo1.maven.org/maven2")
+        )),
         "the catalog settled this version, so it is what the lookup is about"
     );
 
