@@ -168,7 +168,19 @@ fn policy_requires_licenses(cfg: &Config) -> bool {
 /// Adapts the library [`Checker`] to the CLI's per-manifest report shape.
 struct Engine {
     checker: Checker,
-    scan_lockfiles: bool,
+    lockfiles: Lockfiles,
+}
+
+/// What [`Engine::check_all`] does with the lockfiles of a selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lockfiles {
+    /// Check everything they install.
+    Scan,
+    /// The user switched them off, so each one is a gap. One that *is* a dependency list
+    /// is still checked ([`LockfileKind::is_dependency_source`]).
+    Ignore,
+    /// They are not this command's subject.
+    Leave,
 }
 
 /// What checking a set of files produced.
@@ -339,7 +351,11 @@ impl Engine {
         let checker = builder.build().context("building checker")?;
         Ok(Self {
             checker,
-            scan_lockfiles: settings.check_lockfile,
+            lockfiles: if settings.check_lockfile {
+                Lockfiles::Scan
+            } else {
+                Lockfiles::Ignore
+            },
         })
     }
 }
@@ -476,12 +492,27 @@ impl Engine {
             drop(checks);
             manifests = included;
         }
-        if self.scan_lockfiles {
+        if self.lockfiles == Lockfiles::Ignore {
+            for report in &out.reports {
+                if let Some(path) =
+                    governing_lockfile(&report.path, |path| lockfiles.contains_key(&real(path)))
+                {
+                    lockfiles.entry(real(&path)).or_insert((path, Vec::new()));
+                }
+            }
+            for (path, _) in lockfiles.values().filter(|(path, _)| !is_list(path)) {
+                out.coverage.record(ignored_lockfile(path, base));
+            }
+        }
+        if self.lockfiles != Lockfiles::Leave {
             let mut scanned = Vec::new();
-            // One that *is* its manifest's dependency list was already checked there.
             let unchecked = lockfiles.values().filter(|(path, governed)| {
-                let listed = LockfileKind::detect(path).is_some_and(|k| k.is_dependency_source());
-                !listed || governed.is_empty()
+                if is_list(path) {
+                    // Otherwise its manifest's dependencies were already checked there.
+                    governed.is_empty()
+                } else {
+                    self.lockfiles == Lockfiles::Scan
+                }
             });
             let mut checks = stream::iter(unchecked)
                 .map(|(path, governed)| async move {
@@ -541,6 +572,49 @@ impl Engine {
             out.coverage.merge(ledger);
         }
         out
+    }
+}
+
+/// Whether the lockfile at `path` is its project's dependency list, and not an annotation
+/// on one.
+fn is_list(path: &Path) -> bool {
+    LockfileKind::detect(path).is_some_and(LockfileKind::is_dependency_source)
+}
+
+/// The lockfile that would govern `manifest`, for naming one that is not read. `None` when
+/// there is none, or when `known` says the nearest one is accounted for already, which
+/// saves parsing it once for every member of a workspace.
+fn governing_lockfile(manifest: &Path, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let kind = ManifestKind::detect(manifest)?;
+    // Absolute, since the search goes up from it.
+    let dir = match manifest.parent()? {
+        dir if dir.as_os_str().is_empty() => Path::new("."),
+        dir => dir,
+    };
+    let absolute = std::fs::canonicalize(dir).ok()?.join(manifest.file_name()?);
+    let (nearest, _) = dependable_fetch::locate_lockfile(&absolute, kind)?;
+    if known(&nearest) {
+        return None;
+    }
+    let content = std::fs::read_to_string(manifest).ok()?;
+    match dependable_fetch::project_lock(manifest, kind, &content) {
+        Ok(found) => found.map(|found| found.path),
+        // It does not read, or leaves this project out, which no longer matters here.
+        Err(_) => Some(nearest),
+    }
+}
+
+/// The gap for a lockfile `--no-lock-file` or `[global] lock_file = false` leaves unread.
+fn ignored_lockfile(path: &Path, base: &Base) -> Gap {
+    let gap = Gap::new(
+        GapKind::PartialTree,
+        base.label(&path.to_string_lossy()),
+        "this lockfile was ignored (`--no-lock-file` or `lock_file = false`), so what it \
+         installs was not checked",
+    );
+    match LockfileKind::detect(path) {
+        Some(kind) => gap.in_ecosystem(kind.manifest_kind().ecosystem()),
+        None => gap,
     }
 }
 
@@ -728,6 +802,15 @@ fn read_config(named: Option<&Path>, project: &Project) -> anyhow::Result<Loaded
 
 /// `dependable check`
 pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
+    if args.no_lock_file
+        && let Some(path) = &args.manifest
+        && LockfileKind::detect(path).is_some()
+    {
+        anyhow::bail!(
+            "`--no-lock-file` cannot be used with `--manifest {}`, which is a lockfile",
+            path.display()
+        );
+    }
     let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
     let Loaded {
         path: config,
@@ -1079,11 +1162,34 @@ fn warn_policy_ignored(config: &Path) {
     }
 }
 
+/// Refuse a `--manifest` that is not one, for the commands that read nothing else. Passed
+/// on, it would be left out of the result as though it held no dependencies.
+///
+/// # Errors
+///
+/// When the file is a lockfile, or its name is not a supported manifest's.
+fn require_manifest(named: Option<&Path>) -> anyhow::Result<()> {
+    let Some(path) = named else { return Ok(()) };
+    if LockfileKind::detect(path).is_some() {
+        anyhow::bail!(
+            "{} is a lockfile; name the manifest it belongs to",
+            path.display()
+        );
+    }
+    anyhow::ensure!(
+        ManifestKind::detect(path).is_some(),
+        "{} is not a manifest this tool can read",
+        path.display()
+    );
+    Ok(())
+}
+
 /// `dependable list`
 ///
 /// Offline by default: every manifest is parsed, its declared identity read, and any
 /// sibling lockfile applied. Only `--features` touches the network.
 pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
+    require_manifest(args.manifest.as_deref())?;
     let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
     // `list` needs no configuration to do its own work, but the unread-manifest
     // warnings discovery emits are advice to *enable* something — and telling
@@ -1439,6 +1545,7 @@ pub fn run_tree(args: TreeArgs) -> anyhow::Result<ExitCode> {
 
 /// `dependable fix`
 pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
+    require_manifest(args.manifest.as_deref())?;
     let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
     let Loaded {
         config: cfg, base, ..
@@ -1483,7 +1590,8 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
 
     let mut engine = Engine::new(&settings, &cfg, &project, true)?;
     // Nothing in a lockfile is this command's to change.
-    engine.scan_lockfiles = false;
+    engine.lockfiles = Lockfiles::Leave;
+    keep_one_path_per_file(&mut found.manifests);
     let checked = engine.check_all(&found, &base).await;
     coverage.merge(checked.coverage);
 
@@ -1617,6 +1725,21 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         );
     }
     Ok(fix_outcome(&coverage))
+}
+
+/// Keep one path for each file, or the second write of a manifest reached through a symlink
+/// would find it changed by the first and stop the run. The file's own path is kept where it
+/// is among them.
+fn keep_one_path_per_file(manifests: &mut Vec<PathBuf>) {
+    let real = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let mut kept = HashSet::new();
+    let mut keep = |path: &PathBuf| kept.insert(real(path));
+    let (links, files): (Vec<_>, Vec<_>) = std::mem::take(manifests)
+        .into_iter()
+        .partition(|path| path.is_symlink());
+    manifests.extend(files.into_iter().filter(&mut keep));
+    manifests.extend(links.into_iter().filter(&mut keep));
+    manifests.sort();
 }
 
 /// Whether a gap means `fix` was working from missing answers. A package with no exact
@@ -1845,7 +1968,9 @@ fn load_template_overrides(root: &Path) -> anyhow::Result<BTreeMap<String, Strin
 ///
 /// Exit codes: `0` when a document was rendered — finding vulnerabilities is this
 /// command's job, not a failure — and `0` with a note on stderr when there is
-/// nothing to report on. `2` for a discovery, fetch, template, or IO failure.
+/// nothing to report on. `2` for a template or IO failure, and when no document could
+/// be made because nothing was read: a path that is missing, or a tree or a `--manifest`
+/// that holds only what cannot be. The gaps are then on stderr.
 /// `1` is reserved for the policy engine and is not raised here.
 ///
 /// # Errors
@@ -1877,11 +2002,20 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         &[],
         &|ecosystem| cfg.ecosystem_enabled(ecosystem),
     )?;
+    let mut coverage = Coverage::new();
+    for gap in std::mem::take(&mut found.gaps) {
+        coverage.record(gap);
+    }
+    let mut coverage = coverage.map_paths(|path| base.label(path));
     if found.manifests.is_empty() && found.lockfiles.is_empty() {
         // `report` has no `--ecosystem`, so there is never a specific line to
         // print instead.
         report_no_manifests(&[]);
-        return Ok(ExitCode::SUCCESS);
+        // An empty folder has no dependencies to report on, and was looked at.
+        if found.root_is_empty {
+            return Ok(ExitCode::SUCCESS);
+        }
+        return Ok(no_document(&Verdict::new(&[], coverage, &exceptions)));
     }
 
     let mut notes: Vec<String> = Vec::new();
@@ -1894,14 +2028,13 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
 
     let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
     let mut report = crate::report::Report::new(root.clone());
-    let mut coverage = Coverage::new();
-    for gap in std::mem::take(&mut found.gaps) {
-        coverage.record(gap);
-    }
-    let mut coverage = coverage.map_paths(|path| base.label(path));
     let checked = engine.check_all(&found, &base).await;
     coverage.merge(checked.coverage);
     let verdict = Verdict::new(&checked.reports, coverage, &exceptions);
+    // Files were found, and none of them could be read.
+    if checked.reports.is_empty() && !verdict.coverage.is_complete() {
+        return Ok(no_document(&verdict));
+    }
     report.unverified = verdict.unverified();
     for result in checked.reports {
         if result.locked_packages.is_none() {
@@ -1965,6 +2098,19 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
+/// Say why there is nothing to render, and exit 2 unless each reason was acknowledged.
+#[cfg(feature = "report")]
+fn no_document(verdict: &Verdict) -> ExitCode {
+    for line in verdict.lines() {
+        eprintln!("{line}");
+    }
+    if verdict.coverage.is_complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    }
+}
+
 /// Lockfile notices for one manifest, as document notes.
 ///
 /// The same notices `Engine::check_manifest` prints to stderr; a reader of the
@@ -1986,6 +2132,8 @@ struct Selection {
     /// The lockfiles found beside them, or on their own.
     lockfiles: Vec<PathBuf>,
     gaps: Vec<Gap>,
+    /// The scanned folder holds nothing at all, which is one of the gaps.
+    root_is_empty: bool,
 }
 
 /// The manifests a command should act on: the one named by `--manifest`, else the
@@ -2046,6 +2194,7 @@ fn collect_manifests(
     for notice in &found.notices {
         eprintln!("warning: {notice}");
     }
+    let root_is_empty = found.root_is_empty;
     let mut gaps = found.gaps;
     let mut lockfiles = found.lockfiles;
     lockfiles.retain(|path| {
@@ -2073,6 +2222,7 @@ fn collect_manifests(
             manifests: found,
             lockfiles,
             gaps,
+            root_is_empty,
         });
     }
     let set = manifest_globs(globs)?;
@@ -2107,6 +2257,7 @@ fn collect_manifests(
         manifests: kept,
         lockfiles: Vec::new(),
         gaps,
+        root_is_empty,
     })
 }
 

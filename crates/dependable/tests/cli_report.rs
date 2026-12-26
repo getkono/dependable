@@ -315,3 +315,61 @@ fn report_renders_a_real_tree_end_to_end() {
     assert!(stdout.starts_with("<!doctype html>"), "{stdout}");
     assert!(stdout.contains("5. Ecosystem breakdown"), "{stdout}");
 }
+
+/// Nothing was read in any of these, so there is no document, and success would say there
+/// was nothing to read.
+#[test]
+fn report_on_what_could_not_be_read_fails_and_names_it() {
+    let (_tmp, dir) = workdir("report_unread");
+    fs::create_dir(dir.join(".git")).expect("mark the repository root");
+    fs::create_dir(dir.join("web")).expect("create the project");
+    fs::write(dir.join("web/yarn.lock"), "").expect("write yarn.lock");
+    fs::write(dir.join("README.md"), "").expect("write the README");
+    fs::create_dir(dir.join("broken")).expect("create the broken project");
+    fs::write(dir.join("broken/Cargo.toml"), "[dependencies\n").expect("write Cargo.toml");
+    let at = |name: &str| dir.join(name).to_str().expect("a UTF-8 path").to_owned();
+
+    for (args, named) in [
+        (vec![at("nonexistent")], "nonexistent: this path does not"),
+        (vec![at("web")], "web/yarn.lock: "),
+        (vec![at("broken")], "broken/Cargo.toml: "),
+        (
+            vec!["--manifest".to_owned(), at("broken/Cargo.toml")],
+            "broken/Cargo.toml: ",
+        ),
+        (
+            vec!["--manifest".to_owned(), at("web/Cargo.toml")],
+            "web/Cargo.toml: this file does not exist",
+        ),
+        (
+            vec!["--manifest".to_owned(), at("README.md")],
+            "README.md: this is not a manifest",
+        ),
+    ] {
+        let args: Vec<&str> = std::iter::once("report")
+            .chain(args.iter().map(String::as_str))
+            .collect();
+        let out = run(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        assert!(stderr.contains(named), "{args:?}: {stderr}");
+    }
+
+    fs::write(
+        dir.join(".dependable.toml"),
+        "[[acknowledge]]\npath = \"web/yarn.lock\"\nreason = \"moving\"\n",
+    )
+    .expect("write the config");
+    let out = run(&["report", &at("web")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "{stderr}");
+}
+
+#[test]
+fn report_on_a_folder_that_declares_nothing_exits_zero() {
+    let (_tmp, dir) = workdir("report_nothing_declared");
+    fs::write(dir.join("README.md"), "").expect("write the README");
+    let out = run(&["report", dir.to_str().expect("a UTF-8 path")]);
+    assert_eq!(out.status.code(), Some(0));
+}

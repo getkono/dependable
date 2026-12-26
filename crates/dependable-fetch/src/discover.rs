@@ -17,6 +17,7 @@
 //! ecosystem-neutral. Reading it is IO; what to *do* with the result is
 //! [`dependable_core::resolve_workspace_inheritance`], which stays pure.
 
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use dependable_core::{
@@ -84,9 +85,12 @@ pub struct Discovered {
     pub notices: Vec<LockfileNotice>,
     /// Everything the walk could not look at, plus the [`notices`](Self::notices):
     /// a root that does not exist, a directory that cannot be listed, a manifest
-    /// deeper than the limit, a symlink out of the tree. A caller that drops these
-    /// cannot tell "no manifests" from "did not look".
+    /// deeper than the limit, a symlink to a manifest or lockfile the walk does not
+    /// reach. A caller that drops these cannot tell "no manifests" from "did not look".
     pub gaps: Vec<Gap>,
+    /// Whether the root is a folder with nothing in it but a `.git`. That is one of the
+    /// [`gaps`](Self::gaps) too. This tells it from a root that could not be opened.
+    pub root_is_empty: bool,
 }
 
 /// Walk `root` once for both the manifests to read and the manifests that cannot be
@@ -105,9 +109,9 @@ pub fn discover(root: &Path, max_depth: usize, enabled: impl Fn(Ecosystem) -> bo
     // supersession walk stops at, and it is the same answer every time.
     let scan_root = std::fs::canonicalize(root).ok();
     // What a CI job without a checkout step sees, which must not read as a clean project.
-    let is_empty = std::fs::read_dir(root)
+    found.root_is_empty = std::fs::read_dir(root)
         .is_ok_and(|mut entries| entries.all(|e| e.is_ok_and(|e| e.file_name() == ".git")));
-    if is_empty {
+    if found.root_is_empty {
         found.gaps.push(Gap::new(
             GapKind::PathMissing,
             label(root),
@@ -180,25 +184,15 @@ fn walk(
             }
         };
         let path = entry.path();
+        let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
         if path.is_dir() {
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| is_generated(&path, name))
-            {
+            if is_generated_dir(&path) {
                 continue;
             }
             // Not followed. A link into the scanned tree leads somewhere the walk
             // visits anyway, and following it could loop forever.
-            if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
-                if let Some(manifest) = manifest_outside(&path, scan_root) {
-                    found.gaps.push(Gap::new(
-                        GapKind::OutsideRoot,
-                        label(&manifest),
-                        "this is reached through a symlink out of the scanned directory, \
-                         which is not followed; scan its target separately",
-                    ));
-                }
+            if is_link {
+                found.gaps.extend(unread_behind(&path, scan_root, enabled));
                 continue;
             }
             if depth >= HARD_DEPTH {
@@ -251,8 +245,40 @@ fn walk(
                     .gaps
                     .push(too_deep(&path, unreadable.ecosystem, max_depth));
             }
+        } else if let Some(gap) = unopened(&entry) {
+            found.gaps.push(gap);
         }
     }
+}
+
+/// The gap for an entry that may be a directory and could not be opened: a symlink's target,
+/// or anything in a directory that can be listed and not entered. A symlink that leads
+/// nowhere has nothing to read.
+fn unopened(entry: &std::fs::DirEntry) -> Option<Gap> {
+    let path = entry.path();
+    let error = std::fs::metadata(&path).err()?;
+    let what = match entry.file_type() {
+        Ok(kind) if kind.is_symlink() => "the target of this symlink",
+        Ok(kind) if kind.is_dir() => "this directory",
+        // A plain file, whose name was already looked at.
+        Ok(_) => return None,
+        // Not every file system says what an entry is without opening it.
+        Err(_) => "this path, which may be a directory,",
+    };
+    (error.kind() == std::io::ErrorKind::PermissionDenied && !is_generated_dir(&path)).then(|| {
+        Gap::new(
+            GapKind::Unreadable,
+            label(&path),
+            format!("{what} could not be opened: {error}"),
+        )
+    })
+}
+
+/// [`is_generated`] for a path, by its own name.
+fn is_generated_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| is_generated(path, name))
 }
 
 /// The gap for a manifest past the caller's limit. The walk still looks past it, so the
@@ -266,21 +292,127 @@ fn too_deep(path: &Path, ecosystem: Ecosystem, max_depth: usize) -> Gap {
     .in_ecosystem(ecosystem)
 }
 
-/// The first manifest directly inside `link`, when `link` resolves to a directory
-/// outside `scan_root`.
-fn manifest_outside(link: &Path, scan_root: Option<&Path>) -> Option<PathBuf> {
-    let target = std::fs::canonicalize(link).ok()?;
-    if scan_root.is_some_and(|root| target.starts_with(root)) {
+/// How many directories are listed behind one symlink. A link can lead to a whole file
+/// system, and past this the answer is that it was not searched.
+const LINK_DIRS: usize = 4096;
+
+/// What is not read because `link`, a symlink to a directory, is not followed: at most one
+/// gap, naming the nearest file the walk would have read, else a directory that could not
+/// be listed.
+///
+/// A directory the walk visits by its own path is passed over, so a link back into the
+/// tree is silent. Links behind the link are followed, each directory once.
+fn unread_behind(
+    link: &Path,
+    scan_root: Option<&Path>,
+    enabled: &dyn Fn(Ecosystem) -> bool,
+) -> Option<Gap> {
+    let unlisted = |path: &Path, error: &std::io::Error| {
+        Gap::new(
+            GapKind::Unreadable,
+            label(path),
+            format!("this directory, behind a symlink, could not be listed: {error}"),
+        )
+    };
+    let target = match std::fs::canonicalize(link) {
+        Ok(target) => target,
+        Err(error) => return Some(unlisted(link, &error)),
+    };
+    let visited = |real: &Path| scan_root.is_some_and(|root| is_visited(real, root));
+    if visited(&target) {
         return None;
     }
-    let mut manifests: Vec<PathBuf> = std::fs::read_dir(link)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| ManifestKind::detect(path).is_some())
-        .collect();
-    manifests.sort();
-    manifests.into_iter().next()
+    let inside = scan_root.is_some_and(|root| target.starts_with(root));
+    let mut unreadable = None;
+    let mut seen = HashSet::from([target]);
+    let mut queue = VecDeque::from([link.to_path_buf()]);
+    let mut listed = 0;
+    while let Some(dir) = queue.pop_front() {
+        if listed == LINK_DIRS {
+            return Some(Gap::new(
+                GapKind::OutsideRoot,
+                label(link),
+                format!(
+                    "this symlink is not followed, and its target has more than {LINK_DIRS} \
+                     directories, so whether it holds a manifest is not known; scan its \
+                     target separately"
+                ),
+            ));
+        }
+        listed += 1;
+        let entries = std::fs::read_dir(&dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        let mut entries = match entries {
+            Ok(entries) => entries,
+            Err(error) => {
+                unreadable.get_or_insert_with(|| unlisted(&dir, &error));
+                continue;
+            }
+        };
+        // The nearest one, and the same one on every machine.
+        entries.sort_by_key(std::fs::DirEntry::path);
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                if is_generated_dir(&path) {
+                    continue;
+                }
+                match std::fs::canonicalize(&path) {
+                    Ok(real) if visited(&real) => {}
+                    Ok(real) => {
+                        if seen.insert(real) {
+                            queue.push_back(path);
+                        }
+                    }
+                    Err(error) => {
+                        unreadable.get_or_insert_with(|| unlisted(&path, &error));
+                    }
+                }
+            } else if is_unread_file(&path, enabled)
+                // A link to a file the walk reads, which it knows by the file's own name.
+                && !std::fs::canonicalize(&path).is_ok_and(|real| {
+                    real.parent().is_some_and(visited) && is_known_name(&real, enabled)
+                })
+            {
+                let why = if inside {
+                    "this is reached through a symlink into a directory that is not scanned"
+                } else {
+                    "this is reached through a symlink out of the scanned directory"
+                };
+                return Some(Gap::new(
+                    GapKind::OutsideRoot,
+                    label(&path),
+                    format!("{why}, which is not followed; scan its target separately"),
+                ));
+            } else if unreadable.is_none() {
+                unreadable = unopened(&entry);
+            }
+        }
+    }
+    unreadable
+}
+
+/// Whether the walk from `root` lists `dir`. Both are canonical.
+fn is_visited(dir: &Path, root: &Path) -> bool {
+    dir.starts_with(root)
+        && dir
+            .ancestors()
+            .take_while(|dir| *dir != root)
+            .all(|dir| !is_generated_dir(dir))
+}
+
+/// Whether the walk would read `path`, or report it as unreadable.
+fn is_unread_file(path: &Path, enabled: &dyn Fn(Ecosystem) -> bool) -> bool {
+    is_known_name(path, enabled) && !is_inert_setup(path)
+}
+
+/// Whether `path` is named like a file of an enabled ecosystem, readable or not.
+fn is_known_name(path: &Path, enabled: &dyn Fn(Ecosystem) -> bool) -> bool {
+    let ecosystem = ManifestKind::detect(path)
+        .map(ManifestKind::ecosystem)
+        .or_else(|| LockfileKind::detect(path).map(|kind| kind.manifest_kind().ecosystem()))
+        .or_else(|| unreadable_lockfile(path).map(|(ecosystem, _)| ecosystem))
+        .or_else(|| unreadable_manifest(path).map(|unreadable| unreadable.ecosystem));
+    ecosystem.is_some_and(enabled)
 }
 
 /// A path as the coverage ledger spells it: `/` separators on every platform.
@@ -984,6 +1116,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let found = discover(&dir.path().join("nope"), 3, |_| true);
         assert_eq!(found.gaps[0].kind, GapKind::PathMissing);
+        assert!(!found.root_is_empty);
     }
 
     #[test]
@@ -992,6 +1125,7 @@ mod tests {
         std::fs::create_dir(dir.path().join(".git")).unwrap();
         let found = discover(dir.path(), 3, |_| true);
         assert_eq!(found.gaps[0].kind, GapKind::PathMissing);
+        assert!(found.root_is_empty);
         std::fs::write(dir.path().join("README.md"), "").unwrap();
         assert!(discover(dir.path(), 3, |_| true).gaps.is_empty());
     }
@@ -1028,6 +1162,189 @@ mod tests {
         assert_eq!(found.gaps.len(), 1, "{:?}", found.gaps);
         assert_eq!(found.gaps[0].kind, GapKind::OutsideRoot);
         assert!(found.gaps[0].path.ends_with("web/package.json"));
+    }
+
+    #[cfg(unix)]
+    fn link(target: impl AsRef<Path>, link: PathBuf) {
+        std::os::unix::fs::symlink(target, link).expect("link");
+    }
+
+    /// The gaps of a scan with one link, `libs`, to `target`.
+    #[cfg(unix)]
+    fn gaps_behind(target: &Path) -> Vec<Gap> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        link(target, dir.path().join("libs"));
+        discover(dir.path(), 64, |_| true).gaps
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whatever_the_walk_would_have_read_behind_a_link_is_a_gap() {
+        for file in [
+            "a/Cargo.toml",
+            "a/b/c/package.json",
+            "Cargo.lock",
+            "yarn.lock",
+            "build.gradle.kts",
+        ] {
+            let outside = tempfile::tempdir().expect("tempdir");
+            write(&outside.path().join(file), "");
+            let gaps = gaps_behind(outside.path());
+            assert_eq!(gaps.len(), 1, "{file}: {gaps:?}");
+            assert_eq!(gaps[0].kind, GapKind::OutsideRoot);
+            assert!(gaps[0].path.ends_with(&format!("libs/{file}")), "{gaps:?}");
+        }
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(&outside.path().join("docs/README.md"), "");
+        write(&outside.path().join("node_modules/a/package.json"), "{}");
+        assert_eq!(gaps_behind(outside.path()), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_ecosystem_that_is_off_is_not_reported_behind_a_link() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(&outside.path().join("package.json"), "{}");
+        let dir = tempfile::tempdir().expect("tempdir");
+        link(outside.path(), dir.path().join("libs"));
+        let found = discover(dir.path(), 64, |ecosystem| ecosystem != Ecosystem::Npm);
+        assert_eq!(found.gaps, []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_skipped_directory_is_a_gap_and_one_to_a_visited_directory_is_not() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("a/b/Cargo.toml"), "[package]\n");
+        write(&dir.path().join(".cache/web/package.json"), "{}");
+        link("a", dir.path().join("visited"));
+        link("a/b", dir.path().join("deeper"));
+        assert_eq!(discover(dir.path(), 64, |_| true).gaps, []);
+        link(".cache", dir.path().join("cached"));
+        let gaps = discover(dir.path(), 64, |_| true).gaps;
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].path.ends_with("cached/web/package.json"));
+        assert!(gaps[0].detail.contains("not scanned"), "{gaps:?}");
+    }
+
+    /// The target holds a loop, a link to its own parent and links back into the scanned
+    /// tree, by directory and by file.
+    #[cfg(unix)]
+    #[test]
+    fn loops_behind_a_link_terminate_and_lead_back_in_silence() {
+        let both = tempfile::tempdir().expect("tempdir");
+        let (root, outside) = (both.path().join("root"), both.path().join("outside"));
+        write(&root.join("a/Cargo.toml"), "[package]\n");
+        write(&outside.join("x/y/notes.txt"), "");
+        link(&outside, root.join("libs"));
+        link(&outside, outside.join("x/one"));
+        link(both.path(), outside.join("x/two"));
+        link(root.join("a"), outside.join("x/back"));
+        link(root.join("a/Cargo.toml"), outside.join("x/Cargo.toml"));
+        let found = discover(&root, 64, |_| true);
+        assert_eq!(found.gaps, []);
+        assert_eq!(found.manifests, [root.join("a/Cargo.toml")]);
+
+        write(&both.path().join("sibling/go.mod"), "");
+        let gaps = discover(&root, 64, |_| true).gaps;
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].path.ends_with("libs/x/two/sibling/go.mod"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_that_cannot_be_listed_or_reached_is_a_gap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = tempfile::tempdir().expect("tempdir");
+        let locked = outside.path().join("locked");
+        write(&locked.join("in/Cargo.toml"), "[package]\n");
+        let mode = |bits| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(bits));
+        mode(0o000).expect("chmod");
+        // Root ignores the mode bits, so there is nothing to observe under it.
+        let root = std::fs::read_dir(&locked).is_ok();
+        let nested = tempfile::tempdir().expect("tempdir");
+        link(locked.join("in"), nested.path().join("more"));
+        let gaps = [&locked, outside.path(), &locked.join("in"), nested.path()].map(gaps_behind);
+        mode(0o755).expect("chmod");
+        if !root {
+            for (gaps, path) in gaps
+                .iter()
+                .zip(["libs", "libs/locked", "libs", "libs/more"])
+            {
+                assert_eq!(gaps.len(), 1, "{path}: {gaps:?}");
+                assert_eq!(gaps[0].kind, GapKind::Unreadable);
+                assert!(gaps[0].path.ends_with(path), "{gaps:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_behind_a_link_is_silent_only_when_the_walk_reads_its_target() {
+        let both = tempfile::tempdir().expect("tempdir");
+        let (root, outside) = (both.path().join("root"), both.path().join("outside"));
+        write(&root.join("templates/base.json"), "{}");
+        write(&root.join("web/package.json"), "{}");
+        write(&outside.join("notes.txt"), "");
+        link(&outside, root.join("libs"));
+        link(root.join("web/package.json"), outside.join("package.json"));
+        assert_eq!(discover(&root, 64, |_| true).gaps, []);
+
+        std::fs::remove_file(outside.join("package.json")).expect("unlink");
+        link(
+            root.join("templates/base.json"),
+            outside.join("package.json"),
+        );
+        let gaps = discover(&root, 64, |_| true).gaps;
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].kind, GapKind::OutsideRoot);
+        assert!(gaps[0].path.ends_with("libs/package.json"), "{gaps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_can_be_listed_and_not_entered_is_a_gap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = tempfile::tempdir().expect("tempdir");
+        let shut = outside.path().join("shut");
+        write(&shut.join("in/Cargo.toml"), "[package]\n");
+        write(&shut.join("node_modules/x/package.json"), "{}");
+        write(&shut.join("notes.txt"), "");
+        let mode = |bits| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(bits));
+        mode(0o444).expect("chmod");
+        // Root ignores the mode bits, so there is nothing to observe under it.
+        let root = std::fs::metadata(shut.join("in")).is_ok();
+        let behind = gaps_behind(outside.path());
+        let walked = discover(outside.path(), 64, |_| true).gaps;
+        mode(0o755).expect("chmod");
+        if !root {
+            for gaps in [behind, walked] {
+                assert_eq!(gaps.len(), 1, "{gaps:?}");
+                assert_eq!(gaps[0].kind, GapKind::Unreadable);
+                assert!(gaps[0].path.ends_with("shut/in"), "{gaps:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_leads_nowhere_is_not_a_gap() {
+        assert_eq!(gaps_behind(Path::new("/nonexistent/nope")), []);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_target_too_large_to_search_is_a_gap() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        for i in 0..LINK_DIRS {
+            std::fs::create_dir(outside.path().join(i.to_string())).expect("mkdir");
+        }
+        let gaps = gaps_behind(outside.path());
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].path.ends_with("libs"));
+        assert!(gaps[0].detail.contains("not known"), "{gaps:?}");
+        std::fs::remove_dir(outside.path().join("0")).expect("rmdir");
+        assert_eq!(gaps_behind(outside.path()), []);
     }
 
     #[test]

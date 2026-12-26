@@ -1029,3 +1029,57 @@ fn a_requested_override_rewrite_honours_dry_run() {
     );
     assert_eq!(fs::metadata(&manifest).unwrap().modified().unwrap(), before);
 }
+
+/// Two paths to one file were two plans, and the second write found the file changed by the
+/// first: the run stopped there and left `z` alone.
+#[cfg(unix)]
+#[test]
+fn a_manifest_reached_by_two_paths_is_written_once_and_the_rest_still_are() {
+    let (_tmp, dir) = workdir("fix_same_file");
+    let base = registry(vec![(
+        "/lodash".to_string(),
+        packument(&["1.0.0", "2.0.0"], "2.0.0"),
+    )]);
+    let config = write_config(&dir, &base);
+    let manifest = |name: &str| dir.join(name).join("package.json");
+    for name in ["a", "m", "z"] {
+        fs::create_dir(dir.join(name)).unwrap();
+    }
+    for name in ["m", "z"] {
+        fs::write(
+            manifest(name),
+            "{\n  \"dependencies\": {\n    \"lodash\": \"^1.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+    }
+    // Before its target in the order they are found.
+    std::os::unix::fs::symlink("../m/package.json", manifest("a")).unwrap();
+
+    let output = run_with_config(&dir, &config, &["--all"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    for name in ["m", "z"] {
+        let text = fs::read_to_string(manifest(name)).unwrap();
+        assert!(text.contains("^2.0.0"), "{name}: {text}");
+    }
+    assert!(manifest("a").is_symlink());
+    assert!(stdout.contains("Updated 2 dependencies"), "{stdout}");
+    assert!(!stdout.contains("a/package.json"), "{stdout}");
+}
+
+#[test]
+fn a_named_file_that_is_not_a_manifest_is_an_error_naming_it() {
+    let (_tmp, dir) = workdir("fix_not_a_manifest");
+    for (name, why) in [
+        ("Cargo.lock", "is a lockfile"),
+        ("README.md", "is not a manifest this tool can read"),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, "").unwrap();
+        let output = run(&dir, &["--manifest", path.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert!(stderr.contains(name) && stderr.contains(why), "{stderr}");
+    }
+}

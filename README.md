@@ -60,6 +60,10 @@ finding shows which dependency brought it in.
 | `1` | A known vulnerability or malicious package, or a broken `[policy]` rule |
 | `2` | Something could not be verified, or the tool could not run |
 
+These are `check`'s. `report` exits 0 once it has written its page, whatever is on it, and 2
+when it read nothing to write about. `list`, `tree` and `fix` exit 2 when what you named could
+not be read or is not there.
+
 Being out of date does not fail a run, and neither do unmaintained or withdrawn packages,
 which are printed. `--fail-on` changes that:
 
@@ -97,7 +101,11 @@ In a Gradle catalog, each plugin and each library whose version comes from a pla
 is reported as not verified. Acknowledge them by the name printed.
 
 A project without a lockfile has no exact versions, so its ranges are reported as not
-verified. Commit a lockfile, or acknowledge it.
+verified. Commit a lockfile, or acknowledge it. A lockfile you switch off, with
+`--no-lock-file` or `lock_file = false`, is reported as not verified too.
+
+Symlinks to folders are not followed. One that leads to a manifest or lockfile outside what is
+scanned is reported as not verified: scan its target separately, or acknowledge it.
 
 ## Configure
 
