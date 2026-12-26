@@ -245,24 +245,31 @@ fn walk(
                     .gaps
                     .push(too_deep(&path, unreadable.ecosystem, max_depth));
             }
-        } else if let Some(gap) = unopened_link(&path) {
+        } else if let Some(gap) = unopened(&entry) {
             found.gaps.push(gap);
         }
     }
 }
 
-/// The gap for a symlink whose target may be a directory and could not be opened. One that
-/// leads nowhere has nothing to read.
-fn unopened_link(path: &Path) -> Option<Gap> {
-    let error = std::fs::metadata(path).err()?;
-    (error.kind() == std::io::ErrorKind::PermissionDenied
-        && path.is_symlink()
-        && !is_generated_dir(path))
-    .then(|| {
+/// The gap for an entry that may be a directory and could not be opened: a symlink's target,
+/// or anything in a directory that can be listed and not entered. A symlink that leads
+/// nowhere has nothing to read.
+fn unopened(entry: &std::fs::DirEntry) -> Option<Gap> {
+    let path = entry.path();
+    let error = std::fs::metadata(&path).err()?;
+    let what = match entry.file_type() {
+        Ok(kind) if kind.is_symlink() => "the target of this symlink",
+        Ok(kind) if kind.is_dir() => "this directory",
+        // A plain file, whose name was already looked at.
+        Ok(_) => return None,
+        // Not every file system says what an entry is without opening it.
+        Err(_) => "this path, which may be a directory,",
+    };
+    (error.kind() == std::io::ErrorKind::PermissionDenied && !is_generated_dir(&path)).then(|| {
         Gap::new(
             GapKind::Unreadable,
-            label(path),
-            format!("the target of this symlink could not be opened: {error}"),
+            label(&path),
+            format!("{what} could not be opened: {error}"),
         )
     })
 }
@@ -334,16 +341,17 @@ fn unread_behind(
         }
         listed += 1;
         let entries = std::fs::read_dir(&dir).and_then(Iterator::collect::<Result<Vec<_>, _>>);
-        let mut paths: Vec<PathBuf> = match entries {
-            Ok(entries) => entries.iter().map(std::fs::DirEntry::path).collect(),
+        let mut entries = match entries {
+            Ok(entries) => entries,
             Err(error) => {
                 unreadable.get_or_insert_with(|| unlisted(&dir, &error));
                 continue;
             }
         };
         // The nearest one, and the same one on every machine.
-        paths.sort();
-        for path in paths {
+        entries.sort_by_key(std::fs::DirEntry::path);
+        for entry in entries {
+            let path = entry.path();
             if path.is_dir() {
                 if is_generated_dir(&path) {
                     continue;
@@ -360,9 +368,10 @@ fn unread_behind(
                     }
                 }
             } else if is_unread_file(&path, enabled)
-                // A link to a file the walk reads.
-                && !std::fs::canonicalize(&path)
-                    .is_ok_and(|real| real.parent().is_some_and(visited))
+                // A link to a file the walk reads, which it knows by the file's own name.
+                && !std::fs::canonicalize(&path).is_ok_and(|real| {
+                    real.parent().is_some_and(visited) && is_known_name(&real, enabled)
+                })
             {
                 let why = if inside {
                     "this is reached through a symlink into a directory that is not scanned"
@@ -375,7 +384,7 @@ fn unread_behind(
                     format!("{why}, which is not followed; scan its target separately"),
                 ));
             } else if unreadable.is_none() {
-                unreadable = unopened_link(&path);
+                unreadable = unopened(&entry);
             }
         }
     }
@@ -393,12 +402,17 @@ fn is_visited(dir: &Path, root: &Path) -> bool {
 
 /// Whether the walk would read `path`, or report it as unreadable.
 fn is_unread_file(path: &Path, enabled: &dyn Fn(Ecosystem) -> bool) -> bool {
+    is_known_name(path, enabled) && !is_inert_setup(path)
+}
+
+/// Whether `path` is named like a file of an enabled ecosystem, readable or not.
+fn is_known_name(path: &Path, enabled: &dyn Fn(Ecosystem) -> bool) -> bool {
     let ecosystem = ManifestKind::detect(path)
         .map(ManifestKind::ecosystem)
         .or_else(|| LockfileKind::detect(path).map(|kind| kind.manifest_kind().ecosystem()))
         .or_else(|| unreadable_lockfile(path).map(|(ecosystem, _)| ecosystem))
         .or_else(|| unreadable_manifest(path).map(|unreadable| unreadable.ecosystem));
-    ecosystem.is_some_and(enabled) && !is_inert_setup(path)
+    ecosystem.is_some_and(enabled)
 }
 
 /// A path as the coverage ledger spells it: `/` separators on every platform.
@@ -1260,6 +1274,54 @@ mod tests {
                 assert_eq!(gaps.len(), 1, "{path}: {gaps:?}");
                 assert_eq!(gaps[0].kind, GapKind::Unreadable);
                 assert!(gaps[0].path.ends_with(path), "{gaps:?}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_manifest_behind_a_link_is_silent_only_when_the_walk_reads_its_target() {
+        let both = tempfile::tempdir().expect("tempdir");
+        let (root, outside) = (both.path().join("root"), both.path().join("outside"));
+        write(&root.join("templates/base.json"), "{}");
+        write(&root.join("web/package.json"), "{}");
+        write(&outside.join("notes.txt"), "");
+        link(&outside, root.join("libs"));
+        link(root.join("web/package.json"), outside.join("package.json"));
+        assert_eq!(discover(&root, 64, |_| true).gaps, []);
+
+        std::fs::remove_file(outside.join("package.json")).expect("unlink");
+        link(
+            root.join("templates/base.json"),
+            outside.join("package.json"),
+        );
+        let gaps = discover(&root, 64, |_| true).gaps;
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert_eq!(gaps[0].kind, GapKind::OutsideRoot);
+        assert!(gaps[0].path.ends_with("libs/package.json"), "{gaps:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_can_be_listed_and_not_entered_is_a_gap() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let outside = tempfile::tempdir().expect("tempdir");
+        let shut = outside.path().join("shut");
+        write(&shut.join("in/Cargo.toml"), "[package]\n");
+        write(&shut.join("node_modules/x/package.json"), "{}");
+        write(&shut.join("notes.txt"), "");
+        let mode = |bits| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(bits));
+        mode(0o444).expect("chmod");
+        // Root ignores the mode bits, so there is nothing to observe under it.
+        let root = std::fs::metadata(shut.join("in")).is_ok();
+        let behind = gaps_behind(outside.path());
+        let walked = discover(outside.path(), 64, |_| true).gaps;
+        mode(0o755).expect("chmod");
+        if !root {
+            for gaps in [behind, walked] {
+                assert_eq!(gaps.len(), 1, "{gaps:?}");
+                assert_eq!(gaps[0].kind, GapKind::Unreadable);
+                assert!(gaps[0].path.ends_with("shut/in"), "{gaps:?}");
             }
         }
     }
