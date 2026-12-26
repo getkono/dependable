@@ -22,6 +22,9 @@
 //! `Package.resolved` never lists a binary target that is downloaded either, so
 //! [`package_swift_remote_binary_targets`] looks for those by name.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use crate::error::ParseError;
 use crate::manifest::ManifestKind;
 use crate::manifest::ParsedManifest;
@@ -144,6 +147,11 @@ pub fn package_swift_remote_binary_targets(content: &str) -> Option<Vec<String>>
         .split_inclusive(['\n', '\r'])
         .map(|line| if is_only_comment(line) { "\n" } else { line })
         .collect();
+    // Found once for the whole file: calls can hold each other, and reading the arguments
+    // of each would take time quadratic in the size of the file.
+    let ends = closing_parentheses(&code);
+    let paths = labels(&code, &["path"]);
+    let downloads = labels(&code, &["url", "checksum"]);
     let mut found = false;
     let mut names = Vec::new();
     for (start, word) in words(&code) {
@@ -151,15 +159,21 @@ pub fn package_swift_remote_binary_targets(content: &str) -> Option<Vec<String>>
         match word {
             "binaryTarget" => {
                 let after = after.strip_prefix('`').unwrap_or(after);
+                let after = after.trim_start_matches([' ', '\t']);
+                let open = code.len() - after.len();
+                // Up to the end of the file when nothing closes the call.
                 let arguments = after
-                    .trim_start_matches([' ', '\t'])
-                    .strip_prefix('(')
-                    .map(arguments);
-                if arguments.is_some_and(is_local_binary_target) {
+                    .starts_with('(')
+                    .then(|| open + 1..ends.get(&open).copied().unwrap_or(code.len()));
+                if arguments
+                    .as_ref()
+                    .is_some_and(|within| has_any(&paths, within) && !has_any(&downloads, within))
+                {
                     continue;
                 }
                 found = true;
-                names.extend(arguments.and_then(literal_name).map(str::to_owned));
+                let name = arguments.and_then(|within| literal_name(&code[within]));
+                names.extend(name.map(str::to_owned));
             }
             "checksum" => {
                 let before = &code[..start];
@@ -172,28 +186,33 @@ pub fn package_swift_remote_binary_targets(content: &str) -> Option<Vec<String>>
     found.then_some(names)
 }
 
-/// Whether `arguments` are those of the `binaryTarget` that takes a path.
-fn is_local_binary_target(arguments: &str) -> bool {
-    let has = |label: &str| {
-        words(arguments)
-            .any(|(start, word)| word == label && is_label(&arguments[start + word.len()..]))
-    };
-    has("path") && !has("url") && !has("checksum")
-}
-
-/// The arguments `text` starts with, up to the parenthesis that closes them. One inside a
-/// string or a comment counts as well.
-fn arguments(text: &str) -> &str {
-    let mut depth = 0_usize;
+/// Where each parenthesis in `text` that is closed opens, with where it closes. One inside
+/// a string or a comment counts as well.
+fn closing_parentheses(text: &str) -> HashMap<usize, usize> {
+    let mut open = Vec::new();
+    let mut ends = HashMap::new();
     for (at, c) in text.char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return &text[..at],
-            ')' => depth -= 1,
+            '(' => open.push(at),
+            ')' => ends.extend(open.pop().map(|start| (start, at))),
             _ => {}
         }
     }
-    text
+    ends
+}
+
+/// Where `text` has one of `names` as an argument label, in ascending order.
+fn labels(text: &str, names: &[&str]) -> Vec<usize> {
+    words(text)
+        .filter(|(start, word)| names.contains(word) && is_label(&text[start + word.len()..]))
+        .map(|(start, _)| start)
+        .collect()
+}
+
+/// Whether one of the ascending `positions` lies `within` the range.
+fn has_any(positions: &[usize], within: &Range<usize>) -> bool {
+    let first = positions.partition_point(|at| *at < within.start);
+    positions.get(first).is_some_and(|at| *at < within.end)
 }
 
 /// The name `arguments` start with, when it is a literal and nothing is added to it.
@@ -609,6 +628,53 @@ for target in package.targets {
                 "{manifest}"
             );
         }
+    }
+
+    /// Calls that hold each other are each judged by all of their own arguments.
+    #[test]
+    fn a_nested_binary_target_is_judged_by_its_own_arguments() {
+        let remote = "binaryTarget(name: \"R\", url: address)";
+        let local = "binaryTarget(name: \"L\", path: \"L\")";
+        for (text, names) in [
+            (format!("f({local}, {remote})"), Some(vec!["R"])),
+            (format!("f({remote}, {local})"), Some(vec!["R"])),
+            (
+                format!("binaryTarget(name: \"O\", path: f({remote}))"),
+                Some(vec!["O", "R"]),
+            ),
+            (
+                format!("binaryTarget(name: \"O\", url: f({local}))"),
+                Some(vec!["O"]),
+            ),
+            (format!("binaryTarget(name: \"O\", at: f({local}))"), None),
+            // Never closed, so everything after it counts as its arguments.
+            (
+                format!("binaryTarget(name: \"O\", path: \"O\"\n{remote}"),
+                Some(vec!["O", "R"]),
+            ),
+            (format!("binaryTarget(name: \"O\"\n{local}"), None),
+            (format!(") {local})"), None),
+        ] {
+            let names = names.map(|names| names.into_iter().map(str::to_owned).collect());
+            assert_eq!(package_swift_remote_binary_targets(&text), names, "{text}");
+        }
+    }
+
+    /// A search of the rest of the file for every call takes minutes on these.
+    #[test]
+    fn many_calls_that_hold_each_other_are_searched_in_linear_time() {
+        let count = 20_000;
+        let local = ".binaryTarget(name: \"B\", path: \"B\", ";
+        let started = std::time::Instant::now();
+        for (text, found) in [
+            (".binaryTarget(".repeat(count), Some(Vec::new())),
+            (local.repeat(count), None),
+            (local.repeat(count) + &")".repeat(count), None),
+        ] {
+            assert_eq!(package_swift_remote_binary_targets(&text), found);
+        }
+        let taken = started.elapsed();
+        assert!(taken.as_secs() < 20, "took {taken:?}");
     }
 
     /// Text that is not a manifest at all proves nothing about the package.
