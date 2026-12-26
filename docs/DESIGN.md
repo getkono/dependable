@@ -27,6 +27,15 @@ A gap is a file or package that was not verified, with a reason. It is data
 record a gap. A gap that describes the project can be acknowledged. One that describes a
 failed run cannot, or the next outage would pass.
 
+Symlinks to directories are not followed, by discovery or by `tree`, so a loop ends and a scan
+stays in the repository. Discovery does look behind each one: if it finds a file the walk would
+have read, and does not reach by another path, the link is a gap naming the nearest such file. A
+directory there that cannot be listed is a gap, and so is a target of more than 4096
+directories, where the search stops. A link that leads nowhere is not.
+
+A lockfile that was switched off is a gap for each file, since what it installs was not
+checked.
+
 In a Gradle catalog, a library without a version of its own is listed and is a gap. So is each
 `[plugins]` entry: plugins run in the build, but the Plugin Portal they come from is not
 queried. Each is its own gap, so accepting one does not accept the next.

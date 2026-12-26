@@ -97,10 +97,12 @@ pub struct CheckArgs {
     /// `include-if-current`. Overrides `[global] unstable`.
     #[arg(long, value_enum)]
     pub unstable: Option<UnstableFilter>,
-    /// Ignore the lockfile, checking declared constraints only. A lockfile that
-    /// *is* the dependency list rather than an annotation on one — SwiftPM's
+    /// Ignore lockfiles, checking declared constraints only. What an ignored one
+    /// installs is not checked, so each is reported as not verified. A lockfile
+    /// that *is* the dependency list rather than an annotation on one — SwiftPM's
     /// `Package.resolved` — is still read, or the project would be checked as
-    /// though it had no dependencies at all.
+    /// though it had no dependencies at all. Cannot be used with a lockfile named
+    /// by `--manifest`.
     #[arg(long)]
     pub no_lock_file: bool,
 
@@ -203,7 +205,8 @@ pub struct ListArgs {
 pub struct TreeArgs {
     /// Project directory to analyze (default: current directory).
     pub path: Option<PathBuf>,
-    /// Root the tree at a single crate instead of all workspace members.
+    /// Root the tree at a single crate instead of all workspace members. A crate
+    /// that is not in the graph is an error.
     #[arg(short = 'p', long)]
     pub package: Option<String>,
     /// Invert the tree: show what depends on each root (downstream impact).
@@ -303,7 +306,7 @@ impl Default for TuiArgs {
 ///
 /// Deliberately narrower than [`CheckArgs`]: there is no `--format` (HTML *is*
 /// the format; SARIF is `check --format sarif`) and no `--fail-on` (a report
-/// describes what is there, and exiting non-zero is `check`'s job).
+/// describes what is there, and failing on what it finds is `check`'s job).
 #[cfg(feature = "report")]
 #[derive(Args)]
 pub struct ReportArgs {
