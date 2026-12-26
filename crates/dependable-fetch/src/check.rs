@@ -2893,6 +2893,11 @@ fn evaluate_item(
                 ),
             );
             result.withdrawn = exact_version(item, ecosystem)
+                .or_else(|| {
+                    // A NuGet range has a withdrawn best match only where it has no other.
+                    let best = result.latest_compatible.clone();
+                    best.filter(|_| ecosystem == Ecosystem::CSharp)
+                })
                 .and_then(|version| versions.withdrawal(ecosystem, &version))
                 .map(str::to_owned);
             // Go publishes a new major under a new path, which its own list never shows.
@@ -2963,7 +2968,33 @@ pub fn evaluate_versions(
     // apart from a manifest that declared no constraint at all. The first is
     // `Undetermined`; only the second is `*`.
     let eval = check_version_for(constraint, ecosystem, &candidates, locked.as_deref());
-    in_native_versions(eval, &translated, ecosystem)
+    let eval = in_native_versions(eval, &translated, ecosystem);
+    if ecosystem == Ecosystem::CSharp && locked.is_none() && eval.latest_compatible.is_none() {
+        return in_use_though_withdrawn(constraint, fetched, unstable).unwrap_or(eval);
+    }
+    eval
+}
+
+/// Evaluate a NuGet `constraint` that only withdrawn releases satisfy, by the newest of
+/// those. `None` where not even they do.
+///
+/// NuGet still restores such a release, and a project file has no locked version to say so.
+/// Without this, one newer than everything on offer reads as behind it.
+fn in_use_though_withdrawn(
+    constraint: &str,
+    fetched: &FetchedVersions,
+    unstable: UnstableFilter,
+) -> Option<Evaluation> {
+    if fetched.withdrawn.is_empty() {
+        return None;
+    }
+    let nuget = Ecosystem::CSharp;
+    let withdrawn = FetchedVersions::new(fetched.withdrawn.keys().cloned().collect());
+    let in_use =
+        evaluate_versions(nuget, constraint, &withdrawn, None, unstable).latest_compatible?;
+    let mut eval = evaluate_versions(nuget, constraint, fetched, Some(&in_use), unstable);
+    eval.latest_compatible = Some(in_use);
+    Some(eval)
 }
 
 /// One registry-native version in semver, or `None` when the ecosystem's

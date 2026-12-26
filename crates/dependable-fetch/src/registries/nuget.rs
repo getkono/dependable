@@ -6,6 +6,11 @@
 //! fetched concurrently via a [`JoinSet`]. Versions are returned as raw NuGet
 //! strings, sorted newest-first by their semver interpretation; the evaluation
 //! layer converts them to semver for comparison.
+//!
+//! Each leaf also says whether its publisher unlisted or deprecated the release, so
+//! reporting that takes no further request.
+
+use std::collections::BTreeMap;
 
 use ::semver::Version;
 use dependable_core::semver::nuget::nuget_to_semver;
@@ -56,6 +61,69 @@ struct RegistrationLeaf {
 #[derive(Deserialize)]
 struct CatalogEntry {
     version: String,
+    /// Whether searches offer the release. One that does not say is listed.
+    listed: Option<bool>,
+    deprecation: Option<Deprecation>,
+}
+
+impl CatalogEntry {
+    fn is_unlisted(&self) -> bool {
+        self.listed == Some(false)
+    }
+
+    /// Why nothing should newly install this release, if its publisher said so.
+    fn withdrawal(&self) -> Option<String> {
+        let deprecated = self.deprecation.as_ref().map(Deprecation::describe);
+        match (self.is_unlisted(), deprecated) {
+            (false, deprecated) => deprecated,
+            (true, None) => Some("unlisted".to_owned()),
+            (true, Some(deprecated)) => Some(format!("unlisted; {deprecated}")),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Deprecation {
+    /// `Legacy`, `CriticalBugs` or `Other`.
+    reasons: Option<Vec<String>>,
+    message: Option<String>,
+    #[serde(rename = "alternatePackage")]
+    alternate_package: Option<AlternatePackage>,
+}
+
+#[derive(Deserialize)]
+struct AlternatePackage {
+    id: String,
+    /// The versions of it to use; `*` is any.
+    range: Option<String>,
+}
+
+impl Deprecation {
+    /// `deprecated: Legacy; use Other.Package; the publisher's message`, without the
+    /// parts the publisher left out.
+    fn describe(&self) -> String {
+        let reasons = self.reasons.as_deref().unwrap_or_default().join(", ");
+        let replacement = self.alternate_package.as_ref().map(|package| {
+            let range = package.range.as_deref().map(str::trim);
+            match range.filter(|range| !range.is_empty() && *range != "*") {
+                Some(range) => format!("use {} {range}", package.id),
+                None => format!("use {}", package.id),
+            }
+        });
+        // Publishers write the message in a multi-line box, and this is shown on one line.
+        let message = self.message.as_deref().unwrap_or_default();
+        let message = message.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said: Vec<String> = [Some(reasons), replacement, Some(message)]
+            .into_iter()
+            .flatten()
+            .filter(|part| !part.is_empty())
+            .collect();
+        if said.is_empty() {
+            "deprecated".to_owned()
+        } else {
+            format!("deprecated: {}", said.join("; "))
+        }
+    }
 }
 
 impl NuGetFetcher {
@@ -109,11 +177,11 @@ impl RegistryFetcher for NuGetFetcher {
                 detail: e.to_string(),
             })?;
 
-            let mut versions: Vec<String> = Vec::new();
-            let mut set: JoinSet<Result<Vec<String>, FetchError>> = JoinSet::new();
+            let mut entries: Vec<CatalogEntry> = Vec::new();
+            let mut set: JoinSet<Result<Vec<CatalogEntry>, FetchError>> = JoinSet::new();
             for page in index.items {
                 if let Some(leaves) = page.items {
-                    versions.extend(leaves.into_iter().map(|l| l.catalog_entry.version));
+                    entries.extend(leaves.into_iter().map(|l| l.catalog_entry));
                 } else if let Some(page_url) = page.id {
                     let client = self.client.clone();
                     let pkg = name.to_string();
@@ -122,7 +190,7 @@ impl RegistryFetcher for NuGetFetcher {
             }
             while let Some(joined) = set.join_next().await {
                 match joined {
-                    Ok(Ok(page_versions)) => versions.extend(page_versions),
+                    Ok(Ok(page_entries)) => entries.extend(page_entries),
                     Ok(Err(e)) => return Err(e),
                     Err(join_err) => {
                         return Err(FetchError::Decode {
@@ -133,19 +201,37 @@ impl RegistryFetcher for NuGetFetcher {
                 }
             }
 
-            sort_desc(&mut versions);
-            Ok(FetchedVersions::new(versions))
+            Ok(offer(entries))
         }
         .boxed()
     }
 }
 
-/// Fetch one referenced registration page and collect its version strings.
+/// What a new install may choose among `entries`, and what was withdrawn from it.
+///
+/// A deprecated release is still offered to searches and an unlisted one is not, so where
+/// nothing is free of both, only the deprecated ones that are listed are choosable.
+fn offer(entries: Vec<CatalogEntry>) -> FetchedVersions {
+    let withdrawn: BTreeMap<String, String> = entries
+        .iter()
+        .filter_map(|entry| Some((entry.version.clone(), entry.withdrawal()?)))
+        .collect();
+    let any_listed = entries.iter().any(|entry| !entry.is_unlisted());
+    let mut versions: Vec<String> = entries
+        .into_iter()
+        .filter(|entry| !any_listed || !entry.is_unlisted())
+        .map(|entry| entry.version)
+        .collect();
+    sort_desc(&mut versions);
+    FetchedVersions::new(versions).withdrawing(withdrawn)
+}
+
+/// Fetch one referenced registration page and collect its catalog entries.
 async fn fetch_page(
     client: &reqwest::Client,
     url: &str,
     package: &str,
-) -> Result<Vec<String>, FetchError> {
+) -> Result<Vec<CatalogEntry>, FetchError> {
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         return Err(FetchError::Status {
@@ -157,11 +243,7 @@ async fn fetch_page(
         package: package.to_string(),
         detail: e.to_string(),
     })?;
-    Ok(page
-        .items
-        .into_iter()
-        .map(|l| l.catalog_entry.version)
-        .collect())
+    Ok(page.items.into_iter().map(|l| l.catalog_entry).collect())
 }
 
 /// Sort versions newest-first, those that cannot be read last. Equal versions are
