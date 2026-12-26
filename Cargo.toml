@@ -58,6 +58,7 @@ anyhow = "1"
 ratatui = "0.30"
 globset = "0.4"
 jiff = "0.2"
+url = "2"
 # --- dependable: the `report` feature (HTML, SARIF, policy) ---
 time = { version = "0.3", features = ["formatting"] }
 # Default features only. `loader` is deliberately NOT enabled: it is the feature
