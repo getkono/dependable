@@ -44,7 +44,9 @@ pub use go_mod::{GoMod, GoModParser};
 pub use gradle_catalog::GradleCatalogParser;
 pub use mix_exs::MixExsParser;
 pub use package_json::PackageJsonParser;
-pub use package_swift::{PackageSwiftParser, package_swift_declares_nothing};
+pub use package_swift::{
+    PackageSwiftParser, package_swift_declares_nothing, package_swift_remote_binary_targets,
+};
 pub use pnpm_workspace::PnpmWorkspaceParser;
 pub use pom_xml::PomXmlParser;
 pub use project::{ProjectMeta, ProjectRole, parse_project};

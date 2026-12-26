@@ -18,6 +18,9 @@
 //! SwiftPM writes no `Package.resolved` when there is nothing to pin, so a missing one
 //! may mean a package without dependencies. [`package_swift_declares_nothing`] tells
 //! that case apart without extracting anything.
+//!
+//! `Package.resolved` never lists a binary target that is downloaded either, so
+//! [`package_swift_remote_binary_targets`] looks for those by name.
 
 use crate::error::ParseError;
 use crate::manifest::ManifestKind;
@@ -119,6 +122,104 @@ pub fn package_swift_declares_nothing(content: &str) -> bool {
         }
     }
     is_manifest
+}
+
+/// The remote binary targets a `Package.swift` with this `content` seems to declare, which
+/// no `Package.resolved` lists. `None` when there is no sign of one, and otherwise the
+/// names of those that are named by a plain literal, which may be none of them.
+///
+/// Unlike [`package_swift_declares_nothing`] this is a search, because it has to pass a
+/// manifest with ordinary dependencies. It finds:
+///
+/// - `binaryTarget` used in any way but a call with a `path` and neither `url` nor
+///   `checksum`, which is the local form;
+/// - `checksum` as a label or a member, which every other way to build one needs.
+///
+/// A manifest that hides both names, for example behind another module, is not found.
+/// Lines that are plainly nothing but a `//` comment are ignored. Other comments and
+/// strings count as code, so that misreading one can only find too much.
+#[must_use]
+pub fn package_swift_remote_binary_targets(content: &str) -> Option<Vec<String>> {
+    let code: String = content
+        .split_inclusive(['\n', '\r'])
+        .map(|line| if is_only_comment(line) { "\n" } else { line })
+        .collect();
+    let mut found = false;
+    let mut names = Vec::new();
+    for (start, word) in words(&code) {
+        let after = &code[start + word.len()..];
+        match word {
+            "binaryTarget" => {
+                let after = after.strip_prefix('`').unwrap_or(after);
+                let arguments = after
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix('(')
+                    .map(arguments);
+                if arguments.is_some_and(is_local_binary_target) {
+                    continue;
+                }
+                found = true;
+                names.extend(arguments.and_then(literal_name).map(str::to_owned));
+            }
+            "checksum" => {
+                let before = &code[..start];
+                let before = before.strip_suffix('`').unwrap_or(before);
+                found |= before.ends_with('.') || is_label(after);
+            }
+            _ => {}
+        }
+    }
+    found.then_some(names)
+}
+
+/// Whether `arguments` are those of the `binaryTarget` that takes a path.
+fn is_local_binary_target(arguments: &str) -> bool {
+    let has = |label: &str| {
+        words(arguments)
+            .any(|(start, word)| word == label && is_label(&arguments[start + word.len()..]))
+    };
+    has("path") && !has("url") && !has("checksum")
+}
+
+/// The arguments `text` starts with, up to the parenthesis that closes them. One inside a
+/// string or a comment counts as well.
+fn arguments(text: &str) -> &str {
+    let mut depth = 0_usize;
+    for (at, c) in text.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 0 => return &text[..at],
+            ')' => depth -= 1,
+            _ => {}
+        }
+    }
+    text
+}
+
+/// The name `arguments` start with, when it is a literal and nothing is added to it.
+fn literal_name(arguments: &str) -> Option<&str> {
+    let value = arguments.trim_start().strip_prefix("name")?.trim_start();
+    let value = value.strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let (name, rest) = value.split_once('"')?;
+    let is_whole = rest.trim_start().starts_with(',');
+    (is_whole && !name.is_empty() && !name.contains(['\\', '\n', '\r'])).then_some(name)
+}
+
+/// Whether the word before `after` is an argument label.
+fn is_label(after: &str) -> bool {
+    let after = after.strip_prefix('`').unwrap_or(after);
+    after.trim_start().starts_with(':')
+}
+
+/// Every word in `text`, with where it starts.
+fn words(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut end = 0;
+    std::iter::from_fn(move || {
+        let start = end + text[end..].find(is_word)?;
+        let word = leading_word(&text[start..]);
+        end = start + word.len();
+        Some((start, word))
+    })
 }
 
 /// Whether `package`, between `before` and `after` on its line, is the variable every
@@ -405,6 +506,109 @@ for target in package.targets {
 }
 "#;
         assert!(package_swift_declares_nothing(manifest));
+    }
+
+    #[test]
+    fn a_remote_binary_target_is_found_and_named_where_the_text_allows() {
+        let call =
+            ".binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")";
+        for (text, names) in [
+            (call, vec!["B"]),
+            (
+                ".binaryTarget(\n    name: \"B\",\n    url: \"https://example.com/b.zip\",\n    checksum: \"00\"\n)",
+                vec!["B"],
+            ),
+            (
+                ".binaryTarget(name: \"L\", path: \"L.xcframework\"),\n.binaryTarget(name: \"B\", url: u(\"b\"), checksum: c)",
+                vec!["B"],
+            ),
+            // Commented out in part, and an address that looks like a comment.
+            (
+                ".binaryTarget(\n    name: \"B\",\n    // path: \"B.xcframework\"\n    url: \"https://example.com/b.zip\", checksum: \"00\")",
+                vec!["B"],
+            ),
+            // A parenthesis in a string ends the arguments early or late.
+            (
+                ".binaryTarget(name: \"B)\", url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: \"B(\", url: address, checksum: sum)",
+                vec!["B("],
+            ),
+            // A name that is not only a literal is not given as one.
+            (
+                ".binaryTarget(name: \"B\\(n)\", url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: \"B\" + n, url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                ".binaryTarget(name: n, url: address, checksum: sum)",
+                vec![],
+            ),
+            (
+                "Target.`binaryTarget`(name: \"B\", `url`: address, `checksum`: sum)",
+                vec!["B"],
+            ),
+            (
+                ".binaryTarget /* c */ (name: \"B\", url: address, checksum: sum)",
+                vec![],
+            ),
+            // References, and what does not go through `binaryTarget`.
+            (
+                "let remote: (String, String, String) -> Target = Target.binaryTarget",
+                vec![],
+            ),
+            (
+                "let remote = Target.binaryTarget(name:url:checksum:)",
+                vec![],
+            ),
+            (
+                "Target(name: \"B\", url: address, type: .binary, checksum: sum)",
+                vec![],
+            ),
+            ("target.checksum = sum", vec![]),
+            ("target.`checksum` = sum", vec![]),
+            ("target[keyPath: \\Target.checksum] = sum", vec![]),
+        ] {
+            let names = names.into_iter().map(str::to_owned).collect();
+            assert_eq!(
+                package_swift_remote_binary_targets(&bare(text)),
+                Some(names),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_manifest_without_a_remote_binary_target_shows_none() {
+        for manifest in [
+            String::new(),
+            "{{{ not swift".to_owned(),
+            MANIFEST.to_owned(),
+            bare(""),
+            bare(".binaryTarget(name: \"B\", path: \"B.xcframework\")"),
+            bare(".binaryTarget(\n    name: \"B\",\n    path: \"vendor/url/B.xcframework\"\n)"),
+            bare(
+                ".binaryTarget(\n    name: \"B\",\n    // url: \"https://example.com/b.zip\", checksum: \"00\"\n    path: \"B\")",
+            ),
+            bare(
+                "// .binaryTarget(name: \"B\", url: \"https://example.com/b.zip\", checksum: \"00\")",
+            ),
+            bare(".package(url: \"https://example.com/swift-checksum.git\", from: \"1.0.0\")"),
+            bare(
+                ".target(name: \"C\", dependencies: [.product(name: \"checksum\", package: \"checksum\")])",
+            ),
+        ] {
+            assert_eq!(
+                package_swift_remote_binary_targets(&manifest),
+                None,
+                "{manifest}"
+            );
+        }
     }
 
     /// Text that is not a manifest at all proves nothing about the package.
