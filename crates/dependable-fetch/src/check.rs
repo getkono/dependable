@@ -2119,7 +2119,7 @@ impl Checker {
     }
 
     /// Whether no registry here may be asked about `item`: it names a registry this run
-    /// has no address for, or its name is private. Asking the default registry instead
+    /// has no address for, JSR among them, or its name is private. Asking the default registry instead
     /// would answer for some other package, and publish the name.
     fn is_unasked(
         &self,
@@ -2129,7 +2129,10 @@ impl Checker {
     ) -> bool {
         item.registry.as_ref().is_some_and(|alias| {
             ecosystem != Ecosystem::Rust || !self.rust_registries.contains_key(alias)
-        }) || (item.source != PackageSource::Jsr && default.withheld(&item.name).is_some())
+        }) || match item.source {
+            PackageSource::Jsr => self.jsr.is_none(),
+            _ => default.withheld(&item.name).is_some(),
+        }
     }
 
     /// Whether the ecosystem's default registry is the one asked about `item`, and not JSR,

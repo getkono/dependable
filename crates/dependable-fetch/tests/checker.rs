@@ -1701,15 +1701,21 @@ async fn a_jsr_package_is_not_compared_with_npm_advisories() {
         .mount(&jsr)
         .await;
     let client = build_client().unwrap();
-    let checker = Checker::builder()
-        .http_client(client.clone())
-        .registry(
-            Ecosystem::Npm,
-            Arc::new(NpmFetcher::with_registry(client.clone(), npm.uri())),
-        )
-        .jsr_registry(Arc::new(JsrFetcher::with_registry(client, jsr.uri())))
-        .osv_url(format!("{}/v1/querybatch", osv.uri()))
-        .disk_cache(false)
+    let builder = || {
+        Checker::builder()
+            .http_client(client.clone())
+            .registry(
+                Ecosystem::Npm,
+                Arc::new(NpmFetcher::with_registry(client.clone(), npm.uri())),
+            )
+            .osv_url(format!("{}/v1/querybatch", osv.uri()))
+            .disk_cache(false)
+    };
+    let checker = builder()
+        .jsr_registry(Arc::new(JsrFetcher::with_registry(
+            client.clone(),
+            jsr.uri(),
+        )))
         .build()
         .unwrap();
     let manifest = r#"{"imports": {"x": "jsr:@acme/pkg@1.0.0", "chalk": "npm:chalk@5.0.0"}}"#;
@@ -1726,6 +1732,14 @@ async fn a_jsr_package_is_not_compared_with_npm_advisories() {
         found("@acme/pkg").latest_available.as_deref(),
         Some("1.1.0")
     );
+    // With no address for JSR, npm is not asked in its place.
+    let check = builder()
+        .build()
+        .unwrap()
+        .check_manifest(ManifestKind::DenoJson, manifest, None)
+        .await
+        .unwrap();
+    assert_eq!(unidentified(&check), ["@acme/pkg"]);
     assert!(!sent(&osv).await.contains("acme"));
     assert!(!sent(&npm).await.contains("acme"));
 }
