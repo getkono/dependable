@@ -96,6 +96,9 @@ so it is never mistaken for a clean result.
 In a Gradle catalog, each plugin and each library whose version comes from a platform (BOM)
 is reported as not verified. Acknowledge them by the name printed.
 
+A `jsr:` dependency is always reported as not verified, as no advisories are published for
+JSR, so a run that has one exits 2 until you acknowledge it. Its updates are still shown.
+
 A project without a lockfile has no exact versions, so its ranges are reported as not
 verified. Commit a lockfile, or acknowledge it.
 
