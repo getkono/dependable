@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use dependable_fetch::core::GapKind;
 use dependable_fetch::{
-    CheckResult, Checker, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher, PyPiFetcher,
-    RegistryFetcher, build_client,
+    CheckResult, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher,
+    NuGetFetcher, PyPiFetcher, RegistryFetcher, build_client,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -40,7 +40,11 @@ fn checker(server: &MockServer, private: &str) -> Checker {
         )
         .registry(
             Ecosystem::Python,
-            Arc::new(PyPiFetcher::with_registry(client, &uri)),
+            Arc::new(PyPiFetcher::with_registry(client.clone(), &uri)),
+        )
+        .registry(
+            Ecosystem::CSharp,
+            Arc::new(NuGetFetcher::with_registry(client, &uri)),
         )
         .registry(Ecosystem::Go, Arc::new(go))
         .osv_url(format!("{uri}/v1/querybatch"))
@@ -126,6 +130,120 @@ async fn a_yanked_python_release_gives_its_reason() {
     let check = check(&server, &[("requirements.txt", "tool==1.0\n")]).await;
     let why = find(&check, "tool").withdrawn.as_deref();
     assert_eq!(why, Some("yanked: broken wheel"));
+}
+
+/// Check a project that pins `Tool` to each of `pins` in turn, against a registry whose
+/// first page is inlined and whose second has to be fetched.
+async fn check_nuget(
+    inlined: serde_json::Value,
+    fetched: serde_json::Value,
+    pins: &[&str],
+) -> Vec<ManifestCheck> {
+    let page = |entries: &serde_json::Value| -> serde_json::Value {
+        let entries = entries.as_array().unwrap().iter();
+        entries.map(|e| json!({"catalogEntry": e})).collect()
+    };
+    let server = server(&[("/page2.json", json!({"items": page(&fetched)}).to_string())]).await;
+    let index = json!({"items": [
+        {"items": page(&inlined)},
+        {"@id": format!("{}/page2.json", server.uri())},
+    ]});
+    Mock::given(method("GET"))
+        .and(path("/v3/registration5-gz-semver2/tool/index.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
+        .mount(&server)
+        .await;
+    let mut checks = Vec::new();
+    for pin in pins {
+        let manifest = format!(
+            r#"<Project><ItemGroup><PackageReference Include="Tool" Version="{pin}" /></ItemGroup></Project>"#
+        );
+        checks.push(check(&server, &[("a.csproj", &manifest)]).await);
+    }
+    checks
+}
+
+#[tokio::test]
+async fn a_deprecated_or_unlisted_nuget_release_is_named_and_never_offered() {
+    let inlined = json!([
+        {"version": "4.7.0", "listed": false},
+        {"version": "4.8.0", "listed": true, "deprecation": {
+            "reasons": ["Legacy", "CriticalBugs"],
+            "message": "No longer\r\nmaintained.",
+            "alternatePackage": {"id": "Better.Tool", "range": "*"},
+        }},
+        {"version": "4.9.0"},
+    ]);
+    let fetched = json!([
+        {"version": "5.0.0", "listed": true},
+        {"version": "5.1.0", "listed": true, "deprecation": {
+            "reasons": ["Other"],
+            "alternatePackage": {"id": "Better.Tool", "range": "[2.0.0, )"},
+        }},
+        {"version": "5.2.0", "listed": false, "deprecation": {"reasons": ["Legacy"]}},
+        {"version": "5.3.0", "listed": false},
+        {"version": "5.4.0", "listed": true, "deprecation": {}},
+    ]);
+    let legacy = "deprecated: Legacy, CriticalBugs; use Better.Tool; No longer maintained.";
+    let other = "deprecated: Other; use Better.Tool [2.0.0, )";
+    let (current, behind) = (
+        DependencyStatus::UpToDate,
+        DependencyStatus::UpdateAvailable,
+    );
+    // A withdrawn release newer than every one on offer is not behind them.
+    let expected = [
+        ("[4.7.0]", Some("unlisted"), &behind),
+        ("[4.8.0]", Some(legacy), &behind),
+        ("[4.8]", Some(legacy), &behind),
+        ("4.8", Some(legacy), &behind),
+        ("[4.9.0]", None, &behind),
+        ("[5.0.0]", None, &current),
+        ("[5.1.0]", Some(other), &current),
+        ("[5.2.0]", Some("unlisted; deprecated: Legacy"), &current),
+        ("[5.3]", Some("unlisted"), &current),
+        ("[5.4.0]", Some("deprecated"), &current),
+        ("5.4.0", Some("deprecated"), &current),
+        // Ranges only withdrawn releases satisfy, and one that has another.
+        ("[4.7.0,4.9.0)", Some(legacy), &behind),
+        ("[5.4.0,6.0.0)", Some("deprecated"), &current),
+        ("[4.8.0,6.0.0)", None, &current),
+        // No release at all satisfies this one.
+        ("[4.0.0,4.5.0)", None, &behind),
+    ];
+    let pins = expected.map(|(pin, ..)| pin);
+    let checks = check_nuget(inlined, fetched, &pins).await;
+    for ((pin, why, status), check) in expected.iter().zip(&checks) {
+        let tool = find(check, "Tool");
+        assert_eq!(tool.withdrawn.as_deref(), *why, "{pin}");
+        assert_eq!(&tool.status, *status, "{pin}");
+        assert_eq!(tool.latest_available.as_deref(), Some("5.0.0"), "{pin}");
+        // A range names no exact version, which is a gap of its own.
+        let expected_gaps: &[_] = if pin.contains(',') {
+            &[(GapKind::NoExactVersion, "Tool")]
+        } else {
+            &[]
+        };
+        assert_eq!(gaps(check), expected_gaps, "{pin}");
+    }
+}
+
+/// A package deprecated as a whole still has releases to choose from, and an unlisted one
+/// is not among them.
+#[tokio::test]
+async fn an_unlisted_nuget_release_is_offered_only_where_nothing_is_listed() {
+    let deprecated = |version: &str, listed: bool| json!({"version": version, "listed": listed, "deprecation": {"reasons": ["Legacy"]}});
+    for (listed, latest) in [(true, "1.1.0"), (false, "1.2.0")] {
+        let inlined = json!([deprecated("1.0.0", listed), deprecated("1.1.0", listed)]);
+        let fetched = json!([deprecated("1.2.0", false)]);
+        let checks = check_nuget(inlined, fetched, &["[1.0.0]", "[1.2.0]"]).await;
+        let old = find(&checks[0], "Tool");
+        assert_eq!(old.latest_available.as_deref(), Some(latest));
+        let newest = find(&checks[1], "Tool");
+        assert_eq!(newest.status, DependencyStatus::UpToDate);
+        let newest = newest.withdrawn.as_deref();
+        assert_eq!(newest, Some("unlisted; deprecated: Legacy"));
+        assert_eq!(gaps(&checks[1]), []);
+    }
 }
 
 #[tokio::test]
