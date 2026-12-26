@@ -11,6 +11,10 @@ fn check(cwd: &Path, args: &[&str]) -> (String, String, i32) {
         .arg("--no-cache")
         .env_remove("DEPENDABLE_FAIL_ON")
         .env_remove("DEPENDABLE_NO_VULN")
+        // On a runner these add an annotation that repeats each gap on stderr.
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("GITHUB_WORKSPACE")
+        .env_remove("GITHUB_STEP_SUMMARY")
         .env("HOME", cwd)
         .current_dir(cwd)
         .output()
