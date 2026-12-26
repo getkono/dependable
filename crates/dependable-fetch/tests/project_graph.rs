@@ -8,7 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use dependable_fetch::{
-    DependencyGraph, GraphSource, NodeKind, TreeOptions, WorkspaceGraphOptions, build_project_graph,
+    Checker, DependencyGraph, Ecosystem, GraphSource, NodeKind, TreeOptions, WorkspaceGraphOptions,
+    build_project_graph,
 };
 use tempfile::TempDir;
 
@@ -630,4 +631,71 @@ fn an_unrecognized_file_is_not_a_manifest() {
         )
         .is_err()
     );
+}
+
+/// npm can publish a package under the same name, and a lookup goes by this source.
+#[test]
+fn a_jsr_dependency_is_not_a_package_from_npm() {
+    let dir = TempDir::new().expect("tempdir");
+    let manifest = dir.path().join("deno.json");
+    write(
+        &manifest,
+        r#"{ "imports": { "a": "jsr:@acme/pkg@1.0.0", "b": "npm:chalk@5.0.0" } }"#,
+    );
+    let built = build_project_graph(&manifest, &WorkspaceGraphOptions::default()).expect("graph");
+    let source = |name| {
+        let node = built.graph.nodes().iter().find(|n| n.name == name);
+        node.and_then(|n| n.source.clone())
+    };
+    assert_eq!(
+        source("@acme/pkg").as_deref(),
+        Some("registry+https://jsr.io")
+    );
+    assert_eq!(
+        source("chalk").as_deref(),
+        Some("registry+https://registry.npmjs.org")
+    );
+}
+
+/// One node carries the name, so it is not looked up on npm whichever is declared first.
+#[test]
+fn a_name_declared_from_npm_and_then_jsr_is_from_jsr() {
+    let dir = TempDir::new().expect("tempdir");
+    let manifest = dir.path().join("deno.json");
+    for imports in [
+        r#"{ "a": "npm:@acme/pkg@1.0.0", "b": "jsr:@acme/pkg@1.0.0" }"#,
+        r#"{ "a": "jsr:@acme/pkg@1.0.0", "b": "npm:@acme/pkg@1.0.0" }"#,
+    ] {
+        write(&manifest, &format!(r#"{{ "imports": {imports} }}"#));
+        let built =
+            build_project_graph(&manifest, &WorkspaceGraphOptions::default()).expect("graph");
+        let nodes = built.graph.nodes().iter();
+        let sources: Vec<_> = nodes
+            .filter(|n| n.name == "@acme/pkg")
+            .map(|n| n.source.as_deref())
+            .collect();
+        assert_eq!(sources, [Some("registry+https://jsr.io")], "{imports}");
+    }
+}
+
+/// A lookup under the app's name could publish a private one.
+#[test]
+fn a_dependency_the_manifest_does_not_identify_is_withheld_from_lookups() {
+    let dir = TempDir::new().expect("tempdir");
+    let manifest = dir.path().join("mix.exs");
+    write(
+        &manifest,
+        r#"[{:secret, "1.0.0", organization: @org}, {:open, "1.0.0"}]"#,
+    );
+    let built = build_project_graph(&manifest, &WorkspaceGraphOptions::default()).expect("graph");
+    let checker = Checker::new().expect("checker");
+    let withheld = |name| {
+        let node = built.graph.nodes().iter().find(|n| n.name == name);
+        let source = node.expect("a node").source.as_deref();
+        checker
+            .withheld_source(Ecosystem::Elixir, name, source)
+            .is_some()
+    };
+    assert!(withheld("secret"));
+    assert!(!withheld("open"));
 }
