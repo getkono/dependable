@@ -708,3 +708,23 @@ async fn a_snapshot_is_compared_as_with_one_repository() {
         }
     }
 }
+
+/// Before anyone has answered, a name may be a private one.
+#[tokio::test]
+async fn a_public_page_goes_with_the_repository_that_answered() {
+    let net = internet().await;
+    let corp = MockServer::start().await;
+    serve(&corp, &corp.uri(), "ours", metadata(&["1.0.0"])).await;
+    serve(&net, CENTRAL, "theirs", metadata(&["1.0.0"])).await;
+    let checker = checker(&net, &[&corp.uri(), CENTRAL], None);
+
+    for (name, public) in [("g:ours", false), ("g:theirs", true)] {
+        let page = |versions| checker.has_public_page(Ecosystem::Jvm, name, None, versions);
+        assert!(!page(None), "{name}");
+        let versions = checker
+            .fetch_versions_for(Ecosystem::Jvm, name, "1.0.0")
+            .await
+            .unwrap();
+        assert_eq!(page(Some(versions.as_ref())), public, "{name}");
+    }
+}

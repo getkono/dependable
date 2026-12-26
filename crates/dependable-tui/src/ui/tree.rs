@@ -92,7 +92,7 @@ fn version_cell(row: &Row) -> String {
 /// The age column, bounded by [`crate::model::compact_age`].
 const AGE_WIDTH: u16 = 6;
 /// The status column, wide enough for the longest badge.
-const STATUS_WIDTH: u16 = 9;
+const STATUS_WIDTH: u16 = 10;
 
 /// The column headings.
 fn header() -> TableRow<'static> {
@@ -109,22 +109,18 @@ fn header() -> TableRow<'static> {
 /// Empty until the package has been looked up, and for anything that did not
 /// come from a registry — a workspace member has no publish date to report.
 fn age(app: &App, row: &Row) -> String {
-    if row.kind != RowKind::Package || row.node_kind != Some(NodeKind::Registry) {
-        return String::new();
-    }
     // The age shown is the resolved version's publish date, so a row with no
     // resolved version has no age to report.
-    let Some(version) = row.version.as_deref() else {
+    let Some(key) = app.key_of(row) else {
         return String::new();
     };
-    let key = crate::model::key(app.ecosystem_of(row), &row.name, version);
     let Some(PackageData::Ready(facts)) = app.packages.get(&key) else {
         return String::new();
     };
     facts
         .metadata
         .as_ref()
-        .and_then(|meta| meta.published_at(version))
+        .and_then(|meta| meta.published_at(&key.version))
         .map(crate::model::compact_age)
         .unwrap_or_default()
 }
@@ -242,13 +238,13 @@ fn status_badge<'a>(app: &App, row: &Row) -> Option<Line<'a>> {
     if row.kind != RowKind::Package || row.node_kind != Some(NodeKind::Registry) {
         return None;
     }
-    let Some(version) = row.version.as_deref() else {
+    if row.version.is_none() {
         return Some(Line::styled("unknown", theme::fg(Token::Muted)));
-    };
-    let key = crate::model::key(app.ecosystem_of(row), &row.name, version);
-    Some(match app.packages.get(&key)? {
+    }
+    Some(match app.packages.get(&app.key_of(row)?)? {
         PackageData::Loading => Line::styled(app.spinner(), theme::fg(Token::Muted)),
         PackageData::Failed(_) => Line::styled("failed", theme::fg(Token::Critical)),
+        PackageData::Withheld(_) => Line::styled("unverified", theme::fg(Token::Critical)),
         PackageData::Unloaded => return None,
         PackageData::Ready(facts) => {
             if !facts.vulnerabilities.is_empty() {

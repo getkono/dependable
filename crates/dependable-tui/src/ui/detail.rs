@@ -119,6 +119,8 @@ fn package_lines(app: &App, row: &crate::rows::Row, width: u16) -> Content {
     // Only a package that came from the registry has pages there. The same name
     // on a workspace member or a git dependency belongs to someone else.
     let published = row.node_kind == Some(NodeKind::Registry);
+    // Nor are they this package's when it came from a different registry.
+    let linked = app.has_public_page();
 
     content.push(heading(&row.name));
     let Some(version) = row.version.as_deref() else {
@@ -130,7 +132,7 @@ fn package_lines(app: &App, row: &crate::rows::Row, width: u16) -> Content {
         ));
         return content;
     };
-    if published {
+    if linked {
         // The version the project uses, not the newest one: the package page
         // describes a release this project may be years behind.
         let url = ecosystem.version_url(&row.name, version);
@@ -149,8 +151,10 @@ fn package_lines(app: &App, row: &crate::rows::Row, width: u16) -> Content {
 
     // Derived from the name rather than fetched, so it is on screen while
     // everything below it is still being looked up.
-    link_field(&mut content, "registry", &ecosystem.package_url(&row.name));
-    content.push(Line::raw(""));
+    if linked {
+        link_field(&mut content, "registry", &ecosystem.package_url(&row.name));
+        content.push(Line::raw(""));
+    }
 
     // `Unloaded` and `None` are a request that has not been sent yet rather than
     // one in flight, but the distinction is a fraction of a second the reader
@@ -169,6 +173,14 @@ fn package_lines(app: &App, row: &crate::rows::Row, width: u16) -> Content {
                 theme::fg(Token::Critical),
             ));
             content.push(dim("press r to try again"));
+        }
+        Some(PackageData::Withheld(why)) => {
+            content.push(not_verified());
+            content.push(Line::raw(""));
+            // The one thing this pane has to say, so it is wrapped rather than cut off.
+            for line in wrap(&format!("not looked up: {why}"), width) {
+                content.push(Line::styled(line, theme::fg(Token::Warn)));
+            }
         }
         Some(PackageData::Ready(facts)) => {
             facts_lines(&mut content, facts, row, version, ecosystem, width);
@@ -206,10 +218,7 @@ fn facts_lines(
         content.push(if facts.verified {
             field("advisories", "none known")
         } else {
-            Line::from(vec![
-                label("advisories"),
-                Span::styled("NOT VERIFIED", theme::bold(Token::Critical)),
-            ])
+            not_verified()
         });
     } else {
         // Each advisory is linked to its OSV page: the ID alone is a lookup the
@@ -245,6 +254,14 @@ fn facts_lines(
     for warning in &facts.warnings {
         content.push(Line::styled(warning.clone(), theme::fg(Token::Warn)));
     }
+}
+
+/// The advisories field when nothing established that there are none.
+fn not_verified() -> Line<'static> {
+    Line::from(vec![
+        label("advisories"),
+        Span::styled("NOT VERIFIED", theme::bold(Token::Critical)),
+    ])
 }
 
 /// The advisory's page on OSV, which is where every ID we report resolves.

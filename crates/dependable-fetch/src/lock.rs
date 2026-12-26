@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dependable_core::{
-    Ecosystem, Gap, GapKind, Importer, Item, LockedPackage, LockfileKind, ManifestKind,
-    ResolvedLockfile, parse_lockfile, parse_project, parse_workspace, workspace_pointer,
+    Ecosystem, Gap, GapKind, Importer, Item, LockfileKind, ManifestKind, ResolvedLockfile,
+    parse_lockfile, parse_project, parse_workspace, workspace_pointer,
 };
 
 use crate::discover::{label, locate_lockfile, simplified};
@@ -295,18 +295,22 @@ pub(crate) fn unsupported_lock(
     None
 }
 
-/// Why nothing published about `package` can be looked up under its name, or `None` when
-/// it is what the public registry serves.
+/// Why nothing published about a package from `source` can be looked up under its name, or
+/// `None` when it is what the public registry serves.
+///
+/// `source` is as [`LockedPackage::source`](dependable_core::LockedPackage::source) spells
+/// it. A package without one is first-party code, which this has nothing to say about.
 ///
 /// `mirror` is the registry this run was configured with, which is taken to serve the
 /// public registry's packages. Anything else served under a public name may be different
 /// code, and its name may be private, so it is neither matched nor sent anywhere.
-pub(crate) fn unpublished(
-    package: &LockedPackage,
+#[must_use]
+pub fn unpublished(
+    source: Option<&str>,
     ecosystem: Ecosystem,
     mirror: Option<&str>,
 ) -> Option<String> {
-    let source = package.source.as_deref()?;
+    let source = source?;
     if source.starts_with("git") {
         return Some(
             "comes from a git repository, which advisories are not published against".to_owned(),
@@ -443,14 +447,7 @@ mod tests {
 
     #[test]
     fn only_what_the_public_registry_serves_counts_as_published() {
-        let why = |eco, source: &str, mirror| {
-            let source = Some(source.to_owned());
-            unpublished(
-                &LockedPackage::new("x".into(), None, source, vec![]),
-                eco,
-                mirror,
-            )
-        };
+        let why = |eco, source: &str, mirror| unpublished(Some(source), eco, mirror);
         use Ecosystem::{Npm, Python, Rust};
         for (eco, source) in [
             (

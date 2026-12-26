@@ -982,6 +982,66 @@ impl Checker {
         }))
     }
 
+    /// Why a package locked to `source` must not be looked up under `name`, or `None` when
+    /// this checker's registry for `name` is where it came from.
+    ///
+    /// [`fetch_metadata`](Self::fetch_metadata), [`fetch_versions_for`](Self::fetch_versions_for)
+    /// and [`scan_package`](Self::scan_package) take a name, so they cannot tell a crate
+    /// from a private registry from the public one it shares a name with. A caller that
+    /// knows the source ([`Node::source`](crate::Node::source)) asks this first. On a
+    /// reason, it calls none of them: the name may be private, and the answers would
+    /// describe another package.
+    ///
+    /// A source on the host of the configured registry is not withheld, because that
+    /// registry is taken to serve the public packages. `check_*` is stricter about a
+    /// dependency whose manifest names its registry: it reports that one as not verified
+    /// even on this host.
+    #[must_use]
+    pub fn withheld_source(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        source: Option<&str>,
+    ) -> Option<String> {
+        // The root asked about this name, not the default one: a package from the registry
+        // its npm scope is routed to can be asked about there, and `scan_package` keeps
+        // that name from the advisory source itself.
+        let own = self
+            .registries
+            .get(&ecosystem)
+            .and_then(|fetcher| fetcher.registry_root_for(name));
+        unpublished(source, ecosystem, own)
+    }
+
+    /// Whether the public registry's page for `name` is about the package from `source`, so
+    /// that opening it shows the right package and tells nobody a private name.
+    ///
+    /// Goes by the source and by where this checker's configuration sends the name. It asks
+    /// nothing. Where several repositories are configured, only the one that answered tells,
+    /// so `versions` is what [`fetch_versions_for`](Self::fetch_versions_for) gave, or `None`
+    /// before that, when the answer is `false`.
+    #[must_use]
+    pub fn has_public_page(
+        &self,
+        ecosystem: Ecosystem,
+        name: &str,
+        source: Option<&str>,
+        versions: Option<&FetchedVersions>,
+    ) -> bool {
+        if self.withheld_source(ecosystem, name, source).is_some() {
+            return false;
+        }
+        match self.route(ecosystem, name) {
+            Route::Public => true,
+            Route::Private(_) => false,
+            Route::ByAnswer => {
+                let fetcher = self.registries.get(&ecosystem);
+                let repositories = fetcher.map_or(&[][..], |fetcher| fetcher.repositories());
+                versions.is_some_and(|v| matches!(place(repositories, Ok(v)), Place::Public))
+            }
+        }
+    }
+
     /// The advisory data every check so far relied on, to print its hash or save it.
     /// `None` when vulnerability scanning is disabled.
     #[must_use]
@@ -1381,7 +1441,7 @@ impl Checker {
             let version = package.version.as_deref();
             // One version installed in two places is one package, unless one of the two
             // came from somewhere else.
-            let why = unpublished(package, ecosystem, mirror).or_else(|| {
+            let why = unpublished(package.source.as_deref(), ecosystem, mirror).or_else(|| {
                 match self.route(ecosystem, &package.name) {
                     Route::Public => None,
                     Route::Private(why) => Some(why),
@@ -1670,7 +1730,9 @@ impl Checker {
                             parsed.items[i].source = PackageSource::Local;
                         }
                         Some(package) => {
-                            if let Some(why) = unpublished(package, ecosystem, mirror) {
+                            if let Some(why) =
+                                unpublished(package.source.as_deref(), ecosystem, mirror)
+                            {
                                 standing.unpublished.insert(i, why);
                             }
                         }

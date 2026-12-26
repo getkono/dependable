@@ -5,8 +5,10 @@
 //! terminal or a network. The event loop feeds it actions; the renderer reads it.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
-use dependable_fetch::{Ecosystem, NodeKind};
+use dependable_fetch::lock::unpublished;
+use dependable_fetch::{Checker, Ecosystem, NodeKind};
 
 use crate::filter::Filter;
 use crate::model::{PackageData, PackageKey, PackageStore, Project, key};
@@ -118,6 +120,9 @@ pub struct App {
     pub mode: Mode,
     /// Per-package lookups.
     pub packages: PackageStore,
+    /// The checker lookups go through, asked here only where its configuration sends a
+    /// name, which takes no IO. Without one, a package's source alone decides.
+    pub checker: Option<Arc<Checker>>,
     /// Whether the user asked to quit.
     pub quit: bool,
     /// A transient message shown in the status bar.
@@ -194,6 +199,7 @@ impl App {
             filter: None,
             mode: Mode::Browse,
             packages: PackageStore::new(),
+            checker: None,
             quit: false,
             message: None,
             root: None,
@@ -237,14 +243,43 @@ impl App {
     /// (a shallow graph), has nothing to look up either.
     #[must_use]
     pub fn selected_key(&self) -> Option<PackageKey> {
-        let row = self.selected()?;
+        self.key_of(self.selected()?)
+    }
+
+    /// The package `row` identifies, under the rules of [`Self::selected_key`].
+    #[must_use]
+    pub fn key_of(&self, row: &Row) -> Option<PackageKey> {
         if row.kind != RowKind::Package || row.node_kind != Some(NodeKind::Registry) {
             return None;
         }
         // A row with no version is not a lookup: every answer a registry gives
         // is about a particular version, and we have none to ask about.
         let version = row.version.as_deref()?;
-        Some(key(self.ecosystem_of(row), &row.name, version))
+        let project = &self.projects[row.project];
+        let source = project.graph.nodes()[row.node?].source.as_deref();
+        Some(key(project.ecosystem, &row.name, version, source))
+    }
+
+    /// Whether the registry's public page for the selected name is this package's own.
+    ///
+    /// Decided by where the package came from and where this run sends its name, and not by
+    /// whether a lookup succeeded: a private registry can answer too, and the public page of
+    /// that name is still someone else's. See [`Checker::has_public_page`].
+    #[must_use]
+    pub fn has_public_page(&self) -> bool {
+        let Some(key) = self.selected_key() else {
+            return false;
+        };
+        if let Some(PackageData::Ready(facts)) = self.packages.get(&key)
+            && facts.public_page
+        {
+            return true;
+        }
+        let source = key.source.as_deref();
+        match &self.checker {
+            Some(checker) => checker.has_public_page(key.ecosystem, &key.name, source, None),
+            None => unpublished(source, key.ecosystem, None).is_none(),
+        }
     }
 
     /// The ecosystem a row belongs to.
@@ -303,8 +338,9 @@ impl App {
                 Some(url) => self.open_request = Some(url),
                 // Saying so beats a key that silently does nothing.
                 None => {
-                    self.message =
-                        Some("nothing to open: this did not come from a registry".to_owned());
+                    self.message = Some(
+                        "nothing to open: this did not come from a public registry".to_owned(),
+                    );
                 }
             },
             Action::Select(index) => self.select(index),
@@ -596,7 +632,9 @@ impl App {
     /// selected and on one whose registry published no links at all.
     ///
     /// Returns `None` only for a row with no registry package behind it — a
-    /// project, a workspace member, or a git or path dependency.
+    /// project, a workspace member, or a git or path dependency — and for one that
+    /// published no link and whose registry page is not its own
+    /// ([`Self::has_public_page`]).
     #[must_use]
     pub fn selected_url(&self) -> Option<String> {
         let row = self.selected()?;
@@ -615,7 +653,10 @@ impl App {
             }),
             _ => None,
         };
-        Some(published.unwrap_or_else(|| self.ecosystem_of(row).package_url(&row.name)))
+        published.or_else(|| {
+            self.has_public_page()
+                .then(|| self.ecosystem_of(row).package_url(&row.name))
+        })
     }
 
     /// Take the URL the user asked to open, if any.
