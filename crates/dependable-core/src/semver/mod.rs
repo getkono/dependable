@@ -19,4 +19,4 @@ pub use normalize::{
     normalize_range_constraint, normalize_version, to_semver_constraint, try_to_semver_constraint,
 };
 pub use order::{compare_versions, has_version_order};
-pub use pin::{exact_declared_version, exact_pin};
+pub use pin::{declared_snapshot, exact_declared_version, exact_pin};

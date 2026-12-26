@@ -816,6 +816,25 @@ async fn a_snapshot_with_only_public_repositories_is_looked_up() {
     assert_eq!(asked(&net, "/dl").await, 0);
 }
 
+/// A range that ends at a snapshot is not one: what the public repository has in it is
+/// looked up, though a private repository is listed later.
+#[tokio::test]
+async fn a_range_that_ends_at_a_snapshot_is_still_looked_up() {
+    let advisory = support::ranged("GHSA-f", "Maven", "g:fork", "9.0", &["1.5.0"]);
+    let net = MockServer::start().await;
+    support::mount(&net, &[advisory]).await;
+    serve(&net, CENTRAL, "fork", metadata(&["1.5.0", "2.1.0"])).await;
+    let corp = format!("{}/corp", net.uri());
+    let checker = checker(&net, &[CENTRAL, &corp], None);
+    let check = check(&checker, &[("fork", "[1.0,2.0-SNAPSHOT]")]).await;
+    let fork = &check.results[0];
+    assert_eq!(fork.latest_compatible.as_deref(), Some("1.5.0"));
+    assert_eq!(fork.current_vulnerabilities, ["GHSA-f"]);
+    let vetted = fork.upgrade_vulnerabilities.as_ref().unwrap();
+    assert!(vetted.contains_key("2.1.0"));
+    assert_eq!(gaps(&check)[0].0, GapKind::NoExactVersion);
+}
+
 /// Before anyone has answered, a name may be a private one.
 #[tokio::test]
 async fn a_public_page_goes_with_the_repository_that_answered() {

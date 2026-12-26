@@ -22,8 +22,8 @@ use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
-    UnstableFilter, WorkspaceRoots, check_version_for, exact_declared_version, exact_pin,
-    lockfile_items, parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
+    UnstableFilter, WorkspaceRoots, check_version_for, declared_snapshot, exact_declared_version,
+    exact_pin, lockfile_items, parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
     swift_package_name_variants,
 };
 use futures::future::BoxFuture;
@@ -567,21 +567,6 @@ fn serves(
     let newest = found.latest_available.as_deref().and_then(semver);
     listed.lists(ecosystem, constraint)
         || semver(constraint).is_some_and(|wanted| newest.is_some_and(|newest| newest >= wanted))
-}
-
-/// The Maven snapshot `item` asks for, unless a lockfile says which build that is.
-fn declared_snapshot(item: &Item, ecosystem: Ecosystem) -> Option<&str> {
-    if ecosystem != Ecosystem::Jvm || item.locked_version.is_some() {
-        return None;
-    }
-    let stated = item.version_constraint.trim();
-    // `[1.0-SNAPSHOT]` names one version. With a comma it is a range.
-    let version = stated
-        .strip_prefix('[')
-        .and_then(|rest| rest.strip_suffix(']'))
-        .map_or(stated, str::trim);
-    (version.to_ascii_lowercase().ends_with("snapshot") && !version.contains(','))
-        .then_some(version)
 }
 
 /// Where the configuration sends a name. See [`Checker::route`].
@@ -2406,7 +2391,11 @@ impl Checker {
         at: usize,
         listed: &FetchedVersions,
     ) -> bool {
-        let Some(version) = declared_snapshot(item, ecosystem) else {
+        // A lockfile says which build it is.
+        if item.locked_version.is_some() {
+            return false;
+        }
+        let Some(version) = declared_snapshot(&item.version_constraint, ecosystem) else {
             return false;
         };
         let later = fetcher.repositories().iter().enumerate().skip(at + 1);

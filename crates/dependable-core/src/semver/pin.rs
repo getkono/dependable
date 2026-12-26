@@ -85,6 +85,30 @@ pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<
     exact.then_some(literal)
 }
 
+/// The Maven snapshot a constraint names (`1.0-SNAPSHOT`, `[1.0-SNAPSHOT]`), as declared,
+/// or `None` when it names anything else. No other ecosystem has them.
+///
+/// This is what [`exact_declared_version`] leaves out for naming whichever build was
+/// published last. `None` for a range that ends at a snapshot. The text is not checked to
+/// be a version, so that a caller keeping a snapshot private also keeps a misspelled one.
+///
+/// Pure: consults no registry, filesystem, or network.
+///
+/// # Examples
+/// ```
+/// use dependable_core::{Ecosystem, declared_snapshot};
+///
+/// assert_eq!(declared_snapshot("[1.0-SNAPSHOT]", Ecosystem::Jvm), Some("1.0-SNAPSHOT"));
+/// assert_eq!(declared_snapshot("[1.0,2.0-SNAPSHOT]", Ecosystem::Jvm), None);
+/// assert_eq!(declared_snapshot("1.0", Ecosystem::Jvm), None);
+/// ```
+#[must_use]
+pub fn declared_snapshot(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
+    let version = without_brackets(constraint);
+    (ecosystem == Ecosystem::Jvm && maven::is_snapshot(version) && !version.contains(','))
+        .then_some(version)
+}
+
 /// The text of the one version `constraint` translates to, before asking whether that text
 /// is a version anything can use.
 fn single_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
@@ -185,17 +209,23 @@ pub fn exact_pin(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
 /// Strip a constraint down to the version literal it is built around, without
 /// interpreting it. Returns `None` when what is left could not be a version.
 fn pin_literal(constraint: &str) -> Option<&str> {
-    let mut c = constraint.trim();
-    // An interval naming one version rather than a range: `[1.2.3]`.
-    if let Some(inner) = c.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
-        c = inner.trim();
-    }
     // Cargo's `=`, PEP 440's `==` and `===`, Hex's `==`.
-    c = c.trim_start_matches('=').trim_start();
+    let c = without_brackets(constraint)
+        .trim_start_matches('=')
+        .trim_start();
     if c.is_empty() || c.contains(NOT_IN_A_VERSION) || c.contains(char::is_whitespace) {
         return None;
     }
     Some(c)
+}
+
+/// What is inside an interval naming one version rather than a range, `[1.2.3]`, or else
+/// the whole constraint. A range written `[1.0,2.0]` loses its brackets too.
+fn without_brackets(constraint: &str) -> &str {
+    let c = constraint.trim();
+    c.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map_or(c, str::trim)
 }
 
 #[cfg(test)]
@@ -377,6 +407,29 @@ mod tests {
                 exact_declared_version(constraint, ecosystem),
                 expected,
                 "{about}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_declared_snapshot_is_one_maven_version() {
+        for (constraint, ecosystem, want) in [
+            ("2.2-SNAPSHOT", Ecosystem::Jvm, Some("2.2-SNAPSHOT")),
+            (" 2.2.0-snapshot ", Ecosystem::Jvm, Some("2.2.0-snapshot")),
+            ("[ 2.2-SNAPSHOT ]", Ecosystem::Jvm, Some("2.2-SNAPSHOT")),
+            // Not a version, and still not something to treat as published.
+            ("2.2 SNAPSHOT", Ecosystem::Jvm, Some("2.2 SNAPSHOT")),
+            ("2.2.0", Ecosystem::Jvm, None),
+            ("2.2.0-20240101.120000-1", Ecosystem::Jvm, None),
+            ("[1.0,2.0-SNAPSHOT]", Ecosystem::Jvm, None),
+            ("[1.0,2.0-SNAPSHOT)", Ecosystem::Jvm, None),
+            ("[1.0-SNAPSHOT],[2.0-SNAPSHOT]", Ecosystem::Jvm, None),
+            ("2.2.0-SNAPSHOT", Ecosystem::CSharp, None),
+        ] {
+            assert_eq!(
+                declared_snapshot(constraint, ecosystem),
+                want,
+                "{constraint:?} ({ecosystem:?})"
             );
         }
     }
