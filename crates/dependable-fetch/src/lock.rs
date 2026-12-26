@@ -295,6 +295,9 @@ pub(crate) fn unsupported_lock(
     None
 }
 
+/// The source of a graph node whose manifest does not say which published package it is.
+pub(crate) const UNIDENTIFIED: &str = "unidentified";
+
 /// Why nothing published about a package from `source` can be looked up under its name, or
 /// `None` when it is what the public registry serves.
 ///
@@ -316,6 +319,9 @@ pub fn unpublished(
         return Some(
             "comes from a git repository, which advisories are not published against".to_owned(),
         );
+    }
+    if source == UNIDENTIFIED {
+        return Some("is declared without saying which published package it is".to_owned());
     }
     let url = source
         .strip_prefix("registry+")

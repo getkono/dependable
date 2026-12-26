@@ -24,6 +24,8 @@ use dependable_core::{
 };
 use thiserror::Error;
 
+use crate::lock::UNIDENTIFIED;
+
 /// Directories never descended into while collecting member manifests.
 ///
 /// Deliberately **not** [`crate::discover::SKIP_DIRS`], despite listing the same
@@ -788,7 +790,11 @@ fn declared_pin(item: &Item, ecosystem: Ecosystem) -> Option<&str> {
 
 /// The registry `item` is declared to come from, spelled as a lockfile spells one: the one
 /// it names, by address or by alias, JSR for a `jsr:` one, or else the ecosystem's default.
+/// One that does not say which package it is has [`UNIDENTIFIED`] instead.
 fn declared_registry(item: &Item, ecosystem: Ecosystem) -> String {
+    if item.source == PackageSource::Unidentified {
+        return UNIDENTIFIED.to_owned();
+    }
     let registry = match (&item.registry, item.source) {
         (Some(registry), _) => registry,
         (None, PackageSource::Jsr) => crate::registries::jsr::DEFAULT_REGISTRY,

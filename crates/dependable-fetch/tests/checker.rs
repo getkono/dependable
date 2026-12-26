@@ -1669,12 +1669,20 @@ async fn a_dependency_locked_to_a_private_source_is_sent_neither_to_osv_nor_the_
         assert_eq!(check.coverage.verified(), 1, "{kind:?}");
     }
     // Nothing locks this one: the manifest itself says whose it is.
-    let own = r#"[{:secret, "1.0.0", organization: "acme"}]"#;
-    let check = checker
-        .check_manifest(ManifestKind::MixExs, own, None)
-        .await
-        .unwrap();
-    assert_eq!(unidentified(&check), ["secret"]);
+    for option in [
+        r#"organization: "acme""#,
+        "organization: @org",
+        "repo: @repo",
+        "hex: @name",
+    ] {
+        let own = format!(r#"[{{:secret, "1.0.0", {option}}}]"#);
+        let check = checker
+            .check_manifest(ManifestKind::MixExs, &own, None)
+            .await
+            .unwrap();
+        assert_eq!(unidentified(&check), ["secret"], "{option}");
+        assert_eq!(check.coverage.verified(), 0, "{option}");
+    }
     let sent = sent(&server).await;
     assert!(sent.contains("open"), "{sent}");
     assert!(!sent.contains("secret"), "{sent}");

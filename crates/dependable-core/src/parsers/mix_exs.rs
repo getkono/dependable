@@ -8,7 +8,9 @@
 //! string's byte range (quotes excluded) is recorded for `fix`.
 //!
 //! Of the options after the version, `hex:` gives the published name where it differs from
-//! the app's, and `organization:` or `repo:` a repository other than the public one.
+//! the app's, and `organization:` or `repo:` a repository other than the public one. Where
+//! the value of one is not a literal (`organization: @org`), which package it is cannot be
+//! read, so the dependency is [`PackageSource::Unidentified`] and its name is not looked up.
 
 use std::sync::OnceLock;
 
@@ -33,32 +35,46 @@ fn dep_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r#"\{\s*:(\w+)\s*,\s*"([^"]+)""#).expect("valid dep regex"))
 }
 
-/// Matches an option that says which package a dependency is, with its value.
+/// Matches an option that says which package a dependency is, with its value where that is
+/// one whole literal: not `@org`, `"a" <> b` or an interpolated string.
 fn option_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"\b(hex|organization|repo):\s*(?::(\w+)|:?"([^"]+)")"#)
-            .expect("valid option regex")
+        Regex::new(
+            r##"\b(hex|organization|repo):\s+(?:(?::(\w+)|:?"([^"#\\]+)")\s*(?:[,\]}#]|$))?"##,
+        )
+        .expect("valid option regex")
     })
 }
 
-/// The published name and the repository that the options of one dependency state.
-fn identity(options: &str) -> (Option<String>, Option<String>) {
-    let (mut name, mut repository) = (None, None);
+/// What the options of one dependency say about which package it is.
+#[derive(Default)]
+struct Identity {
+    /// The name it is published under, where that is not the app's.
+    name: Option<String>,
+    /// The repository it comes from, where that is not the public one.
+    repository: Option<String>,
+    /// One of them has a value that cannot be read, so the package is not known.
+    unread: bool,
+}
+
+fn identity(options: &str) -> Identity {
+    let mut identity = Identity::default();
     for caps in option_re().captures_iter(options) {
         let Some(value) = caps.get(2).or_else(|| caps.get(3)) else {
+            identity.unread = true;
             continue;
         };
         let value = value.as_str();
         match &caps[1] {
-            "hex" => name = Some(value.to_owned()),
+            "hex" => identity.name = Some(value.to_owned()),
             // As `mix.lock` spells an organization's repository.
-            "organization" => repository = Some(format!("hexpm:{value}")),
+            "organization" => identity.repository = Some(format!("hexpm:{value}")),
             _ if value == "hexpm" => {}
-            _ => repository = Some(value.to_owned()),
+            _ => identity.repository = Some(value.to_owned()),
         }
     }
-    (name, repository)
+    identity
 }
 
 impl Parser for MixExsParser {
@@ -79,7 +95,11 @@ impl Parser for MixExsParser {
             let end = tuple.map_or(version.end(), |tuple| {
                 caps.get(0).expect("group 0").start() + 1 + tuple.len()
             });
-            let (published, registry) = identity(content.get(version.end()..end).unwrap_or(""));
+            let Identity {
+                name: published,
+                repository: registry,
+                unread,
+            } = identity(content.get(version.end()..end).unwrap_or(""));
             let alias = published
                 .as_ref()
                 .filter(|name| **name != app)
@@ -87,7 +107,11 @@ impl Parser for MixExsParser {
             items.push(Item {
                 name: published.unwrap_or(app),
                 version_constraint: text.to_string(),
-                source: PackageSource::Registry,
+                source: if unread {
+                    PackageSource::Unidentified
+                } else {
+                    PackageSource::Registry
+                },
                 version_line,
                 version_col_start,
                 version_col_end: version_col_start + text.len(),
@@ -159,6 +183,36 @@ mod tests {
                 ("last", None, None),
             ]
         );
+    }
+
+    #[test]
+    fn an_option_that_cannot_be_read_leaves_the_package_unidentified() {
+        for option in [
+            "organization: @org",
+            "repo: repo()",
+            "hex: @name",
+            "[only: :dev, organization: @org]",
+            r##"hex: "#{@prefix}_secret""##,
+            r#"hex: "acme_" <> @name"#,
+            "organization:\n      @org",
+        ] {
+            let m = parse(&format!(
+                r#"[{{:secret, "1.0.0", {option}}}, {{:open, "1.0.0"}}]"#
+            ));
+            let read: Vec<_> = m
+                .items
+                .iter()
+                .map(|i| (i.name.as_str(), i.source, i.is_checkable()))
+                .collect();
+            assert_eq!(
+                read,
+                [
+                    ("secret", PackageSource::Unidentified, false),
+                    ("open", PackageSource::Registry, true),
+                ],
+                "{option}"
+            );
+        }
     }
 
     #[test]

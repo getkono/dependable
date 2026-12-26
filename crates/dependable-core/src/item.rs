@@ -357,7 +357,8 @@ pub enum PackageSource {
     /// `<groupId>` altogether and inherit it from a `<parent>`. A Swift
     /// `Package.resolved` registry pin (SE-0292) is the second: its identity
     /// (`mona.linkedlist`) is stated plainly, but the `SwiftURL` ecosystem is keyed
-    /// by repository URL, and a scoped identity is not one. Either way the
+    /// by repository URL, and a scoped identity is not one. A `mix.exs` dependency
+    /// whose `hex:`, `organization:` or `repo:` is not a literal is the third. In each the
     /// coordinate is not a name any registry or advisory query here could answer
     /// for, so the entry is never fetched or scanned — and a check reports it
     /// [`Undetermined`](crate::result::DependencyStatus::Undetermined), because what
