@@ -473,7 +473,8 @@ struct Standing {
     missing: HashMap<usize, String>,
     /// Asked of several repositories, and why it is not known which one has it.
     unplaced: HashMap<usize, (GapKind, String)>,
-    /// May come from a private repository, though a public one has the name.
+    /// May come from a private repository, though a public one has the name. A snapshot
+    /// here is still compared with the public one's versions.
     maybe_private: HashSet<usize>,
     /// The lockfile's own path, for messages.
     lockfile: String,
@@ -501,8 +502,14 @@ fn not_published(version: &str) -> String {
 
 /// What several repositories have of a package at the version a project uses.
 enum Served {
-    /// The versions of the first that has it.
-    By(Arc<FetchedVersions>),
+    /// The first that has it.
+    By {
+        /// Its versions.
+        listed: Arc<FetchedVersions>,
+        /// It is a snapshot no public repository is known to list as such, only something as
+        /// new, and a private one may have it.
+        maybe_private: bool,
+    },
     /// None that may be asked has it. Which one the package comes from is then not known, so
     /// none of their versions is an upgrade.
     Nowhere {
@@ -560,6 +567,21 @@ fn serves(
     let newest = found.latest_available.as_deref().and_then(semver);
     listed.lists(ecosystem, constraint)
         || semver(constraint).is_some_and(|wanted| newest.is_some_and(|newest| newest >= wanted))
+}
+
+/// The Maven snapshot `item` asks for, unless a lockfile says which build that is.
+fn declared_snapshot(item: &Item, ecosystem: Ecosystem) -> Option<&str> {
+    if ecosystem != Ecosystem::Jvm || item.locked_version.is_some() {
+        return None;
+    }
+    let stated = item.version_constraint.trim();
+    // `[1.0-SNAPSHOT]` names one version. With a comma it is a range.
+    let version = stated
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map_or(stated, str::trim);
+    (version.to_ascii_lowercase().ends_with("snapshot") && !version.contains(','))
+        .then_some(version)
 }
 
 /// Where the configuration sends a name. See [`Checker::route`].
@@ -952,7 +974,8 @@ impl Checker {
                     Err(error) => Err(error),
                 };
                 let placed = match served {
-                    Ok(Served::By(_)) => None,
+                    // `version` was looked for exactly, so it is not in doubt.
+                    Ok(Served::By { .. }) => None,
                     Ok(Served::Nowhere {
                         why,
                         maybe_private: true,
@@ -1810,7 +1833,15 @@ impl Checker {
                     .await
                 {
                     let outcome = match served {
-                        Ok(Served::By(listed)) => Ok(listed),
+                        Ok(Served::By {
+                            listed,
+                            maybe_private,
+                        }) => {
+                            if maybe_private {
+                                standing.maybe_private.insert(i);
+                            }
+                            Ok(listed)
+                        }
                         Ok(Served::Nowhere { why, maybe_private }) => {
                             nowhere.insert(i);
                             if maybe_private {
@@ -1923,7 +1954,14 @@ impl Checker {
             HashMap::new()
         });
         if let Some(osv) = self.osv.as_ref().filter(|_| self.vet_upgrades)
-            && let Err(e) = vet_upgrades(osv, ecosystem, &mut results, &withheld).await
+            && let Err(e) = vet_upgrades(
+                osv,
+                ecosystem,
+                &mut results,
+                &withheld,
+                &standing.maybe_private,
+            )
+            .await
             && !vulnerability_scan_failed
         {
             coverage.record(
@@ -2276,10 +2314,21 @@ impl Checker {
             .repository
             .and_then(|at| Some((at, repositories.get(at)?)))
         else {
-            return Ok(Served::By(first));
+            return Ok(Served::By {
+                listed: first,
+                maybe_private: false,
+            });
         };
         if serves(&first, ecosystem, item, self.unstable) {
-            return Ok(Served::By(first));
+            // One from a private repository is withheld for that alone.
+            let maybe_private = has.is_public()
+                && self
+                    .maybe_private(fetcher, cache_key, ecosystem, item, at, &first)
+                    .await;
+            return Ok(Served::By {
+                listed: first,
+                maybe_private,
+            });
         }
         let version = exact_version(item, ecosystem)
             .unwrap_or_else(|| format!("in `{}`", item.version_constraint));
@@ -2294,22 +2343,18 @@ impl Checker {
                     ),
                 });
             }
-            let task = FetchTask {
-                name: item.name.clone(),
-                fetcher: Arc::new(OneRepository {
-                    fetcher: fetcher.clone(),
-                    position,
-                }),
-                cache_key: format!("{cache_key}-{position}"),
-            };
-            let key = (task.cache_key.clone(), task.name.clone());
-            let listed = match self.cached(&key).await {
-                Some(listed) => Ok(listed),
-                None => self.fetch_one(&task).await,
-            };
+            let listed = self
+                .listed_in(fetcher, cache_key, &item.name, position)
+                .await;
             match listed {
                 Ok(listed) if serves(&listed, ecosystem, item, self.unstable) => {
-                    return Ok(Served::By(listed));
+                    let maybe_private = self
+                        .maybe_private(fetcher, cache_key, ecosystem, item, position, &listed)
+                        .await;
+                    return Ok(Served::By {
+                        listed,
+                        maybe_private,
+                    });
                 }
                 Err(error) if !error.is_permanent_absence() => return Err(error),
                 _ => {}
@@ -2322,6 +2367,64 @@ impl Checker {
                 has.host()
             ),
         })
+    }
+
+    /// The versions of `name` in the repository at `position` in `fetcher`'s list.
+    async fn listed_in(
+        &self,
+        fetcher: &Arc<dyn RegistryFetcher>,
+        cache_key: &str,
+        name: &str,
+        position: usize,
+    ) -> Result<Arc<FetchedVersions>, FetchError> {
+        let task = FetchTask {
+            name: name.to_owned(),
+            fetcher: Arc::new(OneRepository {
+                fetcher: fetcher.clone(),
+                position,
+            }),
+            cache_key: format!("{cache_key}-{position}"),
+        };
+        let key = (task.cache_key.clone(), task.name.clone());
+        match self.cached(&key).await {
+            Some(listed) => Ok(listed),
+            None => self.fetch_one(&task).await,
+        }
+    }
+
+    /// Whether `item` is a snapshot that may come from a private repository, though the
+    /// public one at `at` has something as new, in `listed`.
+    ///
+    /// It may where a private one is listed later, and no public one before that is known to
+    /// have the snapshot itself. One that does not answer is not known to.
+    async fn maybe_private(
+        &self,
+        fetcher: &Arc<dyn RegistryFetcher>,
+        cache_key: &str,
+        ecosystem: Ecosystem,
+        item: &Item,
+        at: usize,
+        listed: &FetchedVersions,
+    ) -> bool {
+        let Some(version) = declared_snapshot(item, ecosystem) else {
+            return false;
+        };
+        let later = fetcher.repositories().iter().enumerate().skip(at + 1);
+        let Some((private, _)) = later.into_iter().find(|(_, next)| !next.is_public()) else {
+            return false;
+        };
+        if listed.lists(ecosystem, version) {
+            return false;
+        }
+        for position in at + 1..private {
+            let listed = self
+                .listed_in(fetcher, cache_key, &item.name, position)
+                .await;
+            if listed.is_ok_and(|listed| listed.lists(ecosystem, version)) {
+                return false;
+            }
+        }
+        true
     }
 
     /// The versions of the package a project uses at `version`: where several repositories
@@ -2342,7 +2445,7 @@ impl Checker {
         let first = self.fetch_versions(ecosystem, name).await?;
         let repository = first.repository;
         match self.served_at(ecosystem, name, version, first).await? {
-            Served::By(listed) => Ok(listed),
+            Served::By { listed, .. } => Ok(listed),
             Served::Nowhere { .. } => Ok(Arc::new(FetchedVersions {
                 repository,
                 ..FetchedVersions::default()
@@ -2359,7 +2462,10 @@ impl Checker {
         first: Arc<FetchedVersions>,
     ) -> Result<Served, CheckError> {
         let Some(fetcher) = self.registries.get(&ecosystem) else {
-            return Ok(Served::By(first));
+            return Ok(Served::By {
+                listed: first,
+                maybe_private: false,
+            });
         };
         let item = Item::locked(name, Some(version.to_owned()));
         let key = default_cache_key(fetcher, name, ecosystem);
@@ -3111,7 +3217,8 @@ async fn scan_vulnerabilities(
 }
 
 /// Look up the versions each result could be upgraded to, filling in
-/// [`CheckResult::upgrade_vulnerabilities`].
+/// [`CheckResult::upgrade_vulnerabilities`]. The upgrades of what is `maybe_private` are
+/// public versions that are not asked about, so they are left out of the map: not known.
 ///
 /// # Errors
 /// A [`FetchError`] when the lookup did not complete, which leaves every map empty.
@@ -3120,6 +3227,7 @@ async fn vet_upgrades(
     ecosystem: Ecosystem,
     results: &mut [CheckResult],
     withheld: &HashSet<usize>,
+    maybe_private: &HashSet<usize>,
 ) -> Result<(), FetchError> {
     let mut queries = Vec::new();
     let mut index_for = Vec::new();
@@ -3127,6 +3235,9 @@ async fn vet_upgrades(
         let mut known = HashMap::new();
         let offered = [&result.latest_compatible, &result.latest_available];
         for version in offered.into_iter().flatten() {
+            if maybe_private.contains(&i) {
+                continue;
+            }
             if withheld.contains(&i) || result.item.source == PackageSource::Jsr {
                 // No advisory describes it, and its name may be private.
                 known.insert(version.clone(), Vec::new());
