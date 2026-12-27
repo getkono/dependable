@@ -98,6 +98,9 @@ pub enum DeclineReason {
     /// A partial version, which is an X-range wherever a bare version is exact:
     /// npm's `"react": "16"`.
     PartialVersion,
+    /// A partial version in `composer.json`, bare or behind `=`. Composer fills in the
+    /// missing numbers with zeros, so `3.0` is `3.0.0` alone.
+    PartialPin,
     /// A partial version behind a lone `=`, which is a range rather than a pin:
     /// Cargo's `=1.2` is `>=1.2.0, <1.3.0`, node-semver's `=16` is `16.x`.
     EqualsPartial,
@@ -208,6 +211,10 @@ impl DeclineReason {
             }
             Self::PartialVersion => {
                 "a partial version is an X-range that already tracks new releases"
+            }
+            Self::PartialPin => {
+                "Composer reads a partial version as a pin, with zeros for the missing numbers, \
+                 and `fix` does not move one"
             }
             Self::EqualsPartial => {
                 "an `=` in front of a partial version is a range that already tracks new \
@@ -831,7 +838,8 @@ fn rewrite_constraint(
             // rewriting it to `"16.14.0"` pins a dependency that was tracking a
             // line of releases, with no `*` anywhere for `is_wildcard` to see.
             // Guarded for every ecosystem that reads a bare version exactly, not
-            // just npm: Composer normalizes a partial to a full version and Hex
+            // just npm: Composer normalizes a partial to a full version, which is why
+            // its note calls it a pin ([`DeclineReason::PartialPin`]), and Hex
             // and pub reject one outright, so there the rewrite would have been
             // harmless — but "harmless" is the whole claim being made, and
             // declining costs a fix on a constraint that already pins while a
@@ -855,6 +863,9 @@ fn rewrite_constraint(
             // The exactness question is asked through the predicate the enum
             // exports for it rather than by comparing the enum here, so an
             // unrecognized manifest (`None`) answers it the declining way.
+            if ecosystem == Some(Ecosystem::Php) {
+                return Err(DeclineReason::PartialPin);
+            }
             if ecosystem.is_none_or(Ecosystem::bare_version_is_exact) {
                 return Err(DeclineReason::PartialVersion);
             }
@@ -883,6 +894,10 @@ fn rewrite_constraint(
             // Its own reason, for the reason the tilde below has one: the operator
             // is what makes the partial a range here, and a note about a bare
             // X-range would describe a constraint the author did not write.
+            // Composer's `=1.2` is its bare `1.2`, a pin.
+            if ecosystem == Some(Ecosystem::Php) {
+                return Err(DeclineReason::PartialPin);
+            }
             return Err(DeclineReason::EqualsPartial);
         } else if operator.contains('~') {
             // A tilde operator reads its upper bound off the *number of
@@ -2116,6 +2131,14 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
         );
         // An unrecognized manifest declines, like every exact reading.
         assert!(rewrite_constraint("16", "16.14.0", None).is_err());
+        // Composer's partial is declined as the pin it is, not as an X-range.
+        for pin in ["3.0", "v3", "=3.0"] {
+            assert_eq!(
+                rewrite_constraint(pin, "3.28.0", Some(Ecosystem::Php)),
+                Err(DeclineReason::PartialPin),
+                "{pin}"
+            );
+        }
     }
 
     /// A leading `v` is spelling, not an operator: node-semver reads `"v16"` as
@@ -2201,19 +2224,24 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
     fn rewrite_declines_a_partial_version_behind_a_lone_equals() {
         for ecosystem in EVERY_ECOSYSTEM {
             let it = Some(ecosystem);
+            // Composer reads `=1.2` as `1.2.0` alone, so its note says a pin.
+            let declined = Err(match ecosystem {
+                Ecosystem::Php => DeclineReason::PartialPin,
+                _ => DeclineReason::EqualsPartial,
+            });
             assert_eq!(
                 rewrite_constraint("=1.2", "1.2.5", it),
-                Err(DeclineReason::EqualsPartial),
+                declined,
                 "{ecosystem:?}"
             );
             assert_eq!(
                 rewrite_constraint("=16", "16.14.0", it),
-                Err(DeclineReason::EqualsPartial),
+                declined,
                 "{ecosystem:?}"
             );
             assert_eq!(
                 rewrite_constraint("=v16", "16.14.0", it),
-                Err(DeclineReason::EqualsPartial),
+                declined,
                 "{ecosystem:?}"
             );
             // A full version behind `=` is a pin and moves forward as before.
