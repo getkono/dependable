@@ -205,11 +205,11 @@ fn pad_to_semver(nums: &[u64]) -> String {
 }
 
 /// Bump the last given segment by one and zero the rest (`[1]` → `2.0.0`;
-/// `[1,0]` → `1.1.0`).
+/// `[1,0]` → `1.1.0`). `None` when there is no next number.
 fn bump_last(nums: &[u64]) -> Option<String> {
     let (last, head) = nums.split_last()?;
     let mut out: Vec<u64> = head.to_vec();
-    out.push(last + 1);
+    out.push(last.checked_add(1)?);
     Some(pad_to_semver(&out))
 }
 
@@ -248,6 +248,13 @@ mod tests {
             discarded_precision("1.0.0.4-beta1"),
             discarded_precision("1.0.0.4")
         );
+    }
+
+    #[test]
+    fn a_wildcard_after_the_largest_number_is_not_translated() {
+        for constraint in ["18446744073709551615.*", "1.18446744073709551615.*"] {
+            assert_eq!(nuget_constraint_to_semver(constraint), "", "{constraint}");
+        }
     }
 
     #[test]

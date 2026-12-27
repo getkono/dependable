@@ -1,6 +1,6 @@
 //! Parsers for `uv.lock` and `poetry.lock`.
 
-use toml_edit::{ImDocument, Item, TableLike};
+use toml_edit::{ImDocument, Item, Table, TableLike};
 
 use crate::error::ParseError;
 use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile, python_name};
@@ -12,18 +12,35 @@ fn text<'a>(table: &'a dyn TableLike, key: &str) -> Option<&'a str> {
     table.get(key)?.as_str()
 }
 
-/// Every `[[package]]` table.
-fn packages(root: &toml_edit::Table) -> impl Iterator<Item = &toml_edit::Table> {
-    root.get("package")
-        .and_then(Item::as_array_of_tables)
-        .into_iter()
-        .flatten()
+/// Every `[[package]]` table of a TOML lockfile. Poetry writes `package = []` for none.
+///
+/// # Errors
+/// When `package` is anything else.
+pub(super) fn packages(root: &Table) -> Result<Vec<&Table>, ParseError> {
+    match root.get("package") {
+        None => Ok(Vec::new()),
+        Some(Item::ArrayOfTables(list)) => Ok(list.iter().collect()),
+        Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => Ok(Vec::new()),
+        Some(_) => Err(not("package", "a list of packages")),
+    }
+}
+
+fn not(key: &str, what: &str) -> ParseError {
+    ParseError::Structural(format!("`{key}` is not {what}"))
+}
+
+/// The table at `key`, if there is one.
+fn table<'a>(package: &'a Table, key: &str) -> Result<Option<&'a dyn TableLike>, ParseError> {
+    package
+        .get(key)
+        .map(|item| item.as_table_like().ok_or_else(|| not(key, "a table")))
+        .transpose()
 }
 
 /// Parse `uv.lock`. Every editable or virtual package is a project.
 ///
 /// # Errors
-/// When it is not TOML, is a newer format, or an edge leads nowhere.
+/// When it is not TOML, is a newer format, a list in it is not one, or an edge leads nowhere.
 pub fn parse_uv_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let doc = ImDocument::parse(content.to_owned())?;
     let root = doc.as_table();
@@ -35,11 +52,12 @@ pub fn parse_uv_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     }
     let mut locked = Vec::new();
     let mut dirs: Vec<Option<String>> = Vec::new();
-    for package in packages(root) {
+    let listed = packages(root)?;
+    for &package in &listed {
         let name = text(package, "name").ok_or_else(|| {
             ParseError::Structural("uv.lock: a [[package]] entry has no name".to_owned())
         })?;
-        let (source, dir) = match package.get("source").and_then(Item::as_table_like) {
+        let (source, dir) = match table(package, "source")? {
             None => (Some(PYPI_SOURCE.to_owned()), None),
             Some(source) => read_source(source),
         };
@@ -52,9 +70,9 @@ pub fn parse_uv_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
         dirs.push(dir);
     }
     let mut edges: Vec<Vec<usize>> = Vec::new();
-    for (i, package) in packages(root).enumerate() {
+    for (i, package) in listed.iter().enumerate() {
         let mut targets = Vec::new();
-        for dep in dependency_lists(package) {
+        for dep in dependency_lists(package)? {
             let name = python_name(text(dep, "name").unwrap_or_default());
             let version = text(dep, "version");
             let source = dep
@@ -98,19 +116,24 @@ pub fn parse_uv_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
 }
 
 /// The runtime, extra and group dependencies of a uv package.
-fn dependency_lists(package: &toml_edit::Table) -> Vec<&dyn TableLike> {
-    let nested = ["optional-dependencies", "dev-dependencies"]
-        .iter()
-        .filter_map(|key| package.get(key)?.as_table_like())
-        .flat_map(|table| table.iter().map(|(_, list)| list));
-    package
-        .get("dependencies")
-        .into_iter()
-        .chain(nested)
-        .filter_map(Item::as_array)
-        .flatten()
-        .filter_map(|dep| dep.as_inline_table().map(|t| t as &dyn TableLike))
-        .collect()
+fn dependency_lists(package: &Table) -> Result<Vec<&dyn TableLike>, ParseError> {
+    let mut lists: Vec<&Item> = package.get("dependencies").into_iter().collect();
+    for key in ["optional-dependencies", "dev-dependencies"] {
+        lists.extend(
+            table(package, key)?
+                .into_iter()
+                .flat_map(|table| table.iter().map(|(_, list)| list)),
+        );
+    }
+    let mut dependencies = Vec::new();
+    for list in lists {
+        let malformed = || not("dependencies", "a list of dependencies");
+        for dep in list.as_array().ok_or_else(malformed)? {
+            let dep = dep.as_inline_table().ok_or_else(malformed)?;
+            dependencies.push(dep as &dyn TableLike);
+        }
+    }
+    Ok(dependencies)
 }
 
 /// A uv source as [`LockedPackage::source`] spells it, and the project directory when
@@ -145,7 +168,7 @@ fn index_source(url: &str) -> String {
 /// taken to ask for whatever nothing else does.
 ///
 /// # Errors
-/// When it is not TOML, or is a format this does not read.
+/// When it is not TOML, is a format this does not read, or a list in it is not one.
 pub fn parse_poetry_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let doc = ImDocument::parse(content.to_owned())?;
     let root = doc.as_table();
@@ -160,13 +183,14 @@ pub fn parse_poetry_lock(content: &str) -> Result<ResolvedLockfile, ParseError> 
         )));
     }
     let mut locked = Vec::new();
-    for package in packages(root) {
+    let listed = packages(root)?;
+    for &package in &listed {
         let (Some(name), Some(version)) = (text(package, "name"), text(package, "version")) else {
             return Err(ParseError::Structural(
                 "poetry.lock: a [[package]] entry has no name or no version".to_owned(),
             ));
         };
-        let source = match package.get("source").and_then(Item::as_table_like) {
+        let source = match table(package, "source")? {
             None => PYPI_SOURCE.to_owned(),
             Some(source) => {
                 let url = text(source, "url").unwrap_or("an unknown source");
@@ -184,20 +208,19 @@ pub fn parse_poetry_lock(content: &str) -> Result<ResolvedLockfile, ParseError> 
             Vec::new(),
         ));
     }
-    let mut edges: Vec<Vec<usize>> = packages(root)
+    let mut edges: Vec<Vec<usize>> = listed
+        .iter()
         .map(|package| {
-            let names: Vec<String> = package
-                .get("dependencies")
-                .and_then(Item::as_table_like)
+            let names: Vec<String> = table(package, "dependencies")?
                 .into_iter()
                 .flat_map(|deps| deps.iter().map(|(name, _)| python_name(name)))
                 .collect();
             // An extra nobody asked for is listed here and locked nowhere.
-            (0..locked.len())
+            Ok((0..locked.len())
                 .filter(|&to| names.contains(&locked[to].name))
-                .collect()
+                .collect())
         })
-        .collect();
+        .collect::<Result<_, ParseError>>()?;
     let asked_for: Vec<usize> = (0..locked.len())
         .filter(|to| !edges.iter().any(|targets| targets.contains(to)))
         .collect();
@@ -305,6 +328,26 @@ lock-version = "2.1"
             lock.packages[2].source.as_deref(),
             Some("registry+https://pypi.corp.example/simple")
         );
+    }
+
+    #[test]
+    fn a_list_that_is_not_one_is_an_error() {
+        let named = "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n";
+        for body in [
+            "package = \"a\"\n".to_owned(),
+            "package = [\"a\"]\n".to_owned(),
+            "[package]\nname = \"a\"\n".to_owned(),
+            format!("{named}source = \"https://pypi.corp.example/simple\"\n"),
+            format!("{named}dependencies = \"b\"\n"),
+        ] {
+            let uv = format!("version = 1\n{body}");
+            assert!(parse_uv_lock(&uv).is_err(), "{uv}");
+            let poetry = format!("{body}[metadata]\nlock-version = \"2.1\"\n");
+            assert!(parse_poetry_lock(&poetry).is_err(), "{poetry}");
+        }
+        assert!(parse_uv_lock(&format!("version = 1\n{named}dependencies = [\"b\"]\n")).is_err());
+        assert!(parse_uv_lock("version = 1\n").is_ok());
+        assert!(parse_poetry_lock("package = []\n[metadata]\nlock-version = \"2.1\"\n").is_ok());
     }
 
     #[test]

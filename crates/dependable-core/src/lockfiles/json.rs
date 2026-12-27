@@ -19,16 +19,34 @@ pub(crate) fn text<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
     value.get(key)?.as_str()
 }
 
-/// The keys of the object at `value[key]`, or none.
+/// The entries of the object at `value[key]`, or none where there is no such key.
+///
+/// # Errors
+/// When `value` or what is at `key` is not an object: whatever it lists was not read.
 pub(crate) fn entries<'a>(
     value: &'a Value,
     key: &str,
-) -> impl Iterator<Item = (&'a String, &'a Value)> + use<'a> {
-    value
-        .get(key)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
+) -> Result<impl Iterator<Item = (&'a String, &'a Value)> + use<'a>, ParseError> {
+    let found = match value.as_object().map(|map| map.get(key)) {
+        Some(None) => None,
+        Some(Some(Value::Object(found))) => Some(found),
+        _ => {
+            return Err(ParseError::Structural(format!("`{key}` is not a map")));
+        }
+    };
+    Ok(found.into_iter().flatten())
+}
+
+/// The names in each of `tables`, which are objects in `value`.
+///
+/// # Errors
+/// As [`entries`].
+pub(crate) fn names<'a>(value: &'a Value, tables: &[&str]) -> Result<Vec<&'a String>, ParseError> {
+    let mut names = Vec::new();
+    for table in tables {
+        names.extend(entries(value, table)?.map(|(name, _)| name));
+    }
+    Ok(names)
 }
 
 /// JSON with comments and trailing commas, as Bun writes it, turned into plain JSON.

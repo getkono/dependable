@@ -25,12 +25,21 @@ pub struct NpmrcConfig {
 
 impl NpmrcConfig {
     /// The bearer token configured for `registry_url`, matched by nerf-dart — the
-    /// scheme-less `//host/path/` form npm keys `_authToken` on.
+    /// scheme-less `//host/path/` form npm keys `_authToken` on. As in npm, a token for a
+    /// path also serves what is below it, the longest path first, and never another host.
     #[must_use]
     pub fn token_for(&self, registry_url: &str) -> Option<&str> {
-        self.tokens
-            .get(&nerf_dart(registry_url))
-            .map(String::as_str)
+        let whole = nerf_dart(registry_url);
+        let mut dart = whole.as_str();
+        // `//` alone names no host.
+        while dart.len() > 2 {
+            if let Some(token) = self.tokens.get(dart) {
+                return Some(token);
+            }
+            let parent = dart.trim_end_matches('/').rfind('/')?;
+            dart = &dart[..=parent];
+        }
+        None
     }
 
     /// Merge a `higher`-precedence config over `self` (e.g. project over user):
@@ -126,6 +135,28 @@ mod tests {
             c.token_for("https://registry.npmjs.org"),
             Some("public-secret")
         );
+    }
+
+    #[test]
+    fn a_token_for_a_parent_path_serves_the_paths_below_it() {
+        let c = parse_npmrc(concat!(
+            "//npm.corp.example/:_authToken=host\n",
+            "//npm.corp.example/api/private/:_authToken=private\n",
+            "//other.example/api/:_authToken=other\n",
+        ));
+        for (url, token) in [
+            ("https://npm.corp.example/api/npm/", Some("host")),
+            ("https://npm.corp.example/api/private/npm", Some("private")),
+            ("https://npm.corp.example/api/private2/", Some("host")),
+            ("https://npm.corp.example:8443/api/npm/", None),
+            ("https://evil.npm.corp.example/api/", None),
+            ("https://example/npm.corp.example/", None),
+            ("https://other.example/", None),
+            ("https://other.example/apis/", None),
+            ("", None),
+        ] {
+            assert_eq!(c.token_for(url), token, "{url}");
+        }
     }
 
     #[test]

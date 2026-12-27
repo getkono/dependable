@@ -40,6 +40,11 @@ impl PackagistFetcher {
         }
     }
 
+    /// Where the versions of `name` are. Composer names have no case, and are lowercase here.
+    fn url(&self, name: &str) -> String {
+        format!("{}/p2/{}.json", self.base_url, name.to_ascii_lowercase())
+    }
+
     /// A fetcher against an alternate Composer repository.
     #[must_use]
     pub fn with_registry(client: reqwest::Client, registry_url: impl Into<String>) -> Self {
@@ -114,7 +119,7 @@ impl RegistryFetcher for PackagistFetcher {
         name: &'a str,
     ) -> BoxFuture<'a, Result<FetchedVersions, FetchError>> {
         async move {
-            let url = format!("{}/p2/{name}.json", self.base_url);
+            let url = self.url(name);
             let resp = self.client.get(&url).send().await?;
             let status = resp.status();
             if status == reqwest::StatusCode::NOT_FOUND {
@@ -133,9 +138,9 @@ impl RegistryFetcher for PackagistFetcher {
 
             let mut versions: Vec<String> = metadata
                 .packages
-                .get(name)
-                .into_iter()
-                .flatten()
+                .iter()
+                .filter(|(listed, _)| listed.eq_ignore_ascii_case(name))
+                .flat_map(|(_, releases)| releases)
                 .map(|r| strip_v(&r.version))
                 .filter(|v| Version::parse(v).is_ok())
                 .collect();
@@ -150,7 +155,7 @@ impl RegistryFetcher for PackagistFetcher {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<PackageMetadata>, FetchError>> {
         async move {
-            let url = format!("{}/p2/{name}.json", self.base_url);
+            let url = self.url(name);
             let resp = self.client.get(&url).send().await?;
             let status = resp.status();
             if status == reqwest::StatusCode::NOT_FOUND {
@@ -211,4 +216,27 @@ fn strip_v(version: &str) -> String {
 /// ordered by their text, so the order they arrived in never shows.
 fn sort_desc(versions: &mut [String]) {
     versions.sort_by_cached_key(|v| std::cmp::Reverse((Version::parse(v).ok(), v.clone())));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::path;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn a_name_is_looked_up_in_lowercase() {
+        let server = MockServer::start().await;
+        let body =
+            r#"{"packages": {"guzzlehttp/psr7": [{"version": "2.0.0", "license": ["MIT"]}]}}"#;
+        Mock::given(path("/p2/guzzlehttp/psr7.json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+        let fetcher = PackagistFetcher::with_registry(reqwest::Client::new(), server.uri());
+        let found = fetcher.fetch_versions("GuzzleHttp/psr7").await.unwrap();
+        assert_eq!(found.versions, ["2.0.0"]);
+        let found = fetcher.fetch_metadata("GuzzleHttp/psr7").await.unwrap();
+        assert_eq!(found.unwrap().license.as_deref(), Some("MIT"));
+    }
 }

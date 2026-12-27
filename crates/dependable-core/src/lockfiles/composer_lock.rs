@@ -4,12 +4,11 @@
 //! edge reference. Platform requirements (`php`, `ext-*`, …) are constraints on the
 //! runtime rather than packages, and are not part of the graph.
 
-use std::collections::HashMap;
+use serde_json::Value;
 
 use crate::error::ParseError;
-use crate::lockfiles::json::web_address;
+use crate::lockfiles::json::{names, object, text, web_address};
 use crate::lockfiles::resolved::{LockedPackage, ResolvedLockfile};
-use crate::parsers::json_scan::scan_strings;
 
 /// The lockfile arrays holding resolved packages.
 const SECTIONS: &[&str] = &["packages", "packages-dev"];
@@ -17,128 +16,88 @@ const SECTIONS: &[&str] = &["packages", "packages-dev"];
 /// The registry source recorded for packages from Packagist.
 const COMPOSER_SOURCE: &str = "registry+https://repo.packagist.org";
 
-/// One array element, accumulated across the scan.
-#[derive(Default)]
-struct Entry {
-    name: Option<String>,
-    version: Option<String>,
-    requires: Vec<String>,
-    /// Where Composer reports an install, which the repository that listed it sets.
-    notification_url: Option<String>,
-    dist: Origin,
-    source: Origin,
-}
-
-/// A `dist` or `source` table.
-#[derive(Default)]
-struct Origin {
-    kind: Option<String>,
-    url: Option<String>,
-}
-
-impl Origin {
-    fn set(&mut self, field: &str, value: String) {
-        match field {
-            "type" => self.kind = Some(value),
-            "url" => self.url = Some(value),
-            _ => {}
-        }
+/// Where a package came from, as [`LockedPackage::source`] spells it.
+///
+/// The files of a Packagist package are on a git forge, where those of a private one can
+/// be too. What tells them apart is the notification address, which Composer writes for
+/// every package Packagist lists and for none from a bare repository.
+fn origin(entry: &Value) -> Option<String> {
+    let of = |table: &str, field| entry.get(table).and_then(|table| text(table, field));
+    if of("dist", "type") == Some("path") {
+        return None;
     }
-}
-
-impl Entry {
-    /// Where the package came from, as [`LockedPackage::source`] spells it.
-    ///
-    /// The files of a Packagist package are on a git forge, where those of a private one can
-    /// be too. What tells them apart is the notification address, which Composer writes for
-    /// every package Packagist lists and for none from a bare repository.
-    fn origin(&self) -> Option<String> {
-        if self.dist.kind.as_deref() == Some("path") {
-            return None;
-        }
-        let listed_by = self.notification_url.as_deref().and_then(web_address);
-        if let Some((_, "packagist.org" | "repo.packagist.org", _)) = listed_by {
-            return Some(COMPOSER_SOURCE.to_owned());
-        }
-        let served_by = self.dist.url.as_deref().and_then(web_address);
-        if let Some((scheme, host, path)) = listed_by.or(served_by) {
-            return Some(format!("registry+{scheme}://{host}{path}"));
-        }
-        Some(match &self.source.url {
-            Some(url) => format!("{}+{url}", self.source.kind.as_deref().unwrap_or("git")),
-            None => "an unknown source".to_owned(),
-        })
+    let listed_by = text(entry, "notification-url").and_then(web_address);
+    if let Some((_, "packagist.org" | "repo.packagist.org", _)) = listed_by {
+        return Some(COMPOSER_SOURCE.to_owned());
     }
+    let served_by = of("dist", "url").and_then(web_address);
+    if let Some((scheme, host, path)) = listed_by.or(served_by) {
+        return Some(format!("registry+{scheme}://{host}{path}"));
+    }
+    Some(match of("source", "url") {
+        Some(url) => format!("{}+{url}", of("source", "type").unwrap_or("git")),
+        None => "an unknown source".to_owned(),
+    })
 }
 
 /// Parse `composer.lock` into a [`ResolvedLockfile`], preserving edges.
 ///
-/// Reads the `packages` and `packages-dev` arrays. The leading `v` of a version tag
-/// is stripped so it parses as semver.
+/// Reads the `packages` and `packages-dev` arrays. Names are given in lowercase, since
+/// Composer does not tell case apart, and the leading `v` of a version tag is stripped so it
+/// parses as semver.
 ///
 /// # Errors
-/// When it is not JSON.
+/// When it is not JSON, has no `packages`, a list in it is not one, or a package has no name.
 pub fn parse_composer_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
-    super::json::object(content, "composer.lock")?;
-    let mut entries: HashMap<(String, String), Entry> = HashMap::new();
-    let mut order: Vec<(String, String)> = Vec::new();
-
-    for entry in scan_strings(content) {
-        let [section, index, rest @ ..] = entry.path.as_slice() else {
-            continue;
+    let malformed = |why: String| ParseError::Structural(format!("composer.lock: {why}"));
+    let root = object(content, "composer.lock")?;
+    let mut packages = Vec::new();
+    for section in SECTIONS {
+        let list = match root.get(*section) {
+            Some(Value::Array(list)) => list,
+            // Written before the first development dependency is.
+            None | Some(Value::Null) if *section == "packages-dev" => continue,
+            _ => return Err(malformed(format!("`{section}` is not a list"))),
         };
-        if !SECTIONS.contains(&section.as_str()) || rest.is_empty() {
-            continue;
-        }
-        let key = (section.clone(), index.clone());
-        let slot = entries.entry(key.clone()).or_insert_with(|| {
-            order.push(key);
-            Entry::default()
-        });
-        match rest {
-            [field] if field == "name" => slot.name = Some(entry.value),
-            [field] if field == "version" => slot.version = Some(entry.value),
-            [field] if field == "notification-url" => slot.notification_url = Some(entry.value),
-            [table, field] if table == "dist" => slot.dist.set(field, entry.value),
-            [table, field] if table == "source" => slot.source.set(field, entry.value),
-            [table, dep] if table == "require" && !is_platform_requirement(dep) => {
-                slot.requires.push(dep.clone());
-            }
-            _ => {}
+        for (at, entry) in list.iter().enumerate() {
+            let name = text(entry, "name")
+                .filter(|name| !name.is_empty())
+                .ok_or_else(|| malformed(format!("entry {at} of `{section}` has no name")))?;
+            let requires = match entry.get("require") {
+                // PHP writes a map with nothing in it as a list.
+                Some(Value::Array(none)) if none.is_empty() => Vec::new(),
+                _ => names(entry, &["require"])?,
+            };
+            packages.push(LockedPackage::new(
+                name.to_ascii_lowercase(),
+                text(entry, "version").map(strip_v),
+                origin(entry),
+                requires
+                    .into_iter()
+                    .filter(|name| !is_platform_requirement(name))
+                    .map(|name| name.to_ascii_lowercase())
+                    .collect(),
+            ));
         }
     }
-
-    let packages: Vec<LockedPackage> = order
-        .iter()
-        .filter_map(|key| {
-            let entry = &entries[key];
-            let name = entry.name.clone()?;
-            let version = entry.version.as_deref().map(strip_v);
-            Some(LockedPackage::new(
-                name,
-                version,
-                entry.origin(),
-                entry.requires.clone(),
-            ))
-        })
-        .collect();
-
     Ok(ResolvedLockfile::from_packages(packages))
 }
 
 /// Whether a `require` key names the runtime rather than a package.
 ///
-/// Composer treats `php`, `hhvm`, `composer*`, and the `ext-`/`lib-` families as
-/// **platform** requirements: they are satisfied by the environment and never
-/// appear as resolved packages, so they are not graph nodes.
+/// Composer treats `php`, `hhvm`, itself with its two APIs, and the `ext-`/`lib-` families
+/// as **platform** requirements: they are satisfied by the environment and never appear as
+/// resolved packages, so they are not graph nodes. Every package has a vendor in its name,
+/// as `php-http/client` and `composer/semver` do, and none of these does.
 fn is_platform_requirement(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "php"
-        || lower == "hhvm"
-        || lower.starts_with("php-")
-        || lower.starts_with("ext-")
-        || lower.starts_with("lib-")
-        || lower.starts_with("composer")
+    !lower.contains('/')
+        && (matches!(
+            lower.as_str(),
+            "php" | "hhvm" | "composer" | "composer-plugin-api" | "composer-runtime-api"
+        ) || lower.starts_with("php-")
+            || lower.starts_with("ext-")
+            || lower.starts_with("lib-"))
 }
 
 /// Strip a single leading `v` from a composer version tag (`v2.1.0` → `2.1.0`).
@@ -149,6 +108,8 @@ fn strip_v(version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ecosystem::Ecosystem;
+    use crate::item::Item;
 
     const LOCK: &str = r#"{
   "packages": [
@@ -222,13 +183,22 @@ mod tests {
             "php-64bit",
             "ext-mbstring",
             "lib-curl",
+            "composer",
             "composer-plugin-api",
             "composer-runtime-api",
             "hhvm",
         ] {
             assert!(is_platform_requirement(name), "{name} should be platform");
         }
-        for name in ["psr/log", "phpunit/phpunit", "league/flysystem"] {
+        for name in [
+            "psr/log",
+            "phpunit/phpunit",
+            "league/flysystem",
+            "composer/semver",
+            "composer/composer",
+            "php-http/client",
+            "lib-corp/thing",
+        ] {
             assert!(!is_platform_requirement(name), "{name} is a real package");
         }
     }
@@ -277,7 +247,48 @@ mod tests {
 
     #[test]
     fn survives_a_lockfile_with_no_packages() {
-        let resolved = parse_composer_lock(r#"{"packages": []}"#).unwrap();
-        assert!(resolved.packages.is_empty());
+        for lock in [
+            r#"{"packages": []}"#,
+            r#"{"packages": [], "packages-dev": null}"#,
+            r#"{"packages": [], "packages-dev": []}"#,
+        ] {
+            assert!(parse_composer_lock(lock).unwrap().packages.is_empty());
+        }
+    }
+
+    #[test]
+    fn what_was_not_read_in_full_is_an_error() {
+        for lock in [
+            "{}",
+            r#"{"packages": {}}"#,
+            r#"{"packages": [], "packages-dev": "none"}"#,
+            r#"{"packages": [{"version": "1.0.0"}]}"#,
+            r#"{"packages": [{}]}"#,
+            r#"{"packages": ["psr/log"]}"#,
+            r#"{"packages": [{"name": "a/b", "require": "psr/log"}]}"#,
+        ] {
+            assert!(parse_composer_lock(lock).is_err(), "{lock}");
+        }
+        let none = r#"{"packages": [{"name": "a/b", "require": []}]}"#;
+        assert!(parse_composer_lock(none).is_ok());
+    }
+
+    #[test]
+    fn names_that_differ_in_case_are_one_package() {
+        let resolved = parse_composer_lock(
+            r#"{"packages": [
+                {"name": "acme/app", "version": "1.0.0",
+                 "require": {"GuzzleHttp/PSR7": "^2", "composer/semver": "^3"}},
+                {"name": "GuzzleHttp/psr7", "version": "2.0.0"},
+                {"name": "composer/semver", "version": "3.0.0"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            deps_of(&resolved, "acme/app"),
+            ["guzzlehttp/psr7", "composer/semver"]
+        );
+        let item = Item::locked("GuzzleHttp/psr7", None);
+        assert_eq!(resolved.locate(None, &item, Ecosystem::Php), Some(1));
     }
 }

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::error::ParseError;
-use crate::lockfiles::json::{NPM_SOURCE, entries, object, tarball_source, text};
+use crate::lockfiles::json::{NPM_SOURCE, entries, names, object, tarball_source, text};
 use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile};
 
 /// The tables whose union forms the graph's edges. npm installs peers too, so a peer is
@@ -36,7 +36,8 @@ struct Entry {
 /// Parse an npm lockfile.
 ///
 /// # Errors
-/// When it is not JSON, or is a version this does not read.
+/// When it is not JSON, is a version this does not read, or a list in it is missing or is not
+/// one.
 pub fn parse_package_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let root = object(content, "package-lock.json")?;
     let version = root.get("lockfileVersion").and_then(Value::as_i64);
@@ -44,8 +45,13 @@ pub fn parse_package_lock(content: &str) -> Result<ResolvedLockfile, ParseError>
     let mut installed = Vec::new();
     match version {
         Some(2 | 3) => {
-            for (path, entry) in entries(&root, "packages") {
-                installed.push(read_entry(path, entry));
+            if root.get("packages").is_none() {
+                return Err(ParseError::Structural(
+                    "package-lock.json has no `packages`".to_owned(),
+                ));
+            }
+            for (path, entry) in entries(&root, "packages")? {
+                installed.push(read_entry(path, entry)?);
             }
         }
         // Only npm 6 and older omit the number, along with everything else about v2.
@@ -58,7 +64,7 @@ pub fn parse_package_lock(content: &str) -> Result<ResolvedLockfile, ParseError>
                 link: None,
                 wants: Vec::new(),
             });
-            read_v1(&root, "", &mut installed);
+            read_v1(&root, "", &mut installed)?;
             // v1 does not record what the project itself asks for, so it is taken to ask
             // for whatever nothing else does.
             let required: Vec<String> = installed.iter().flat_map(|e| e.wants.clone()).collect();
@@ -140,7 +146,7 @@ pub fn parse_package_lock(content: &str) -> Result<ResolvedLockfile, ParseError>
 }
 
 /// Read one entry of the v2/v3 `packages` map.
-fn read_entry(path: &str, entry: &Value) -> Entry {
+fn read_entry(path: &str, entry: &Value) -> Result<Entry, ParseError> {
     let installed = path.contains("node_modules/");
     let resolved = text(entry, "resolved");
     let version = text(entry, "version");
@@ -156,7 +162,7 @@ fn read_entry(path: &str, entry: &Value) -> Entry {
         // `omit-lockfile-registry-resolved`.
         None => Some(NPM_SOURCE.to_owned()),
     };
-    Entry {
+    Ok(Entry {
         path: path.to_owned(),
         // An alias is installed under one name and records the published one here.
         name: text(entry, "name")
@@ -171,16 +177,13 @@ fn read_entry(path: &str, entry: &Value) -> Entry {
                 .trim_start_matches("./")
                 .to_owned()
         }),
-        wants: DEP_TABLES
-            .iter()
-            .flat_map(|table| entries(entry, table).map(|(name, _)| name.clone()))
-            .collect(),
-    }
+        wants: names(entry, DEP_TABLES)?.into_iter().cloned().collect(),
+    })
 }
 
 /// Read the nested v1 `dependencies` tree under `parent`.
-fn read_v1(node: &Value, parent: &str, installed: &mut Vec<Entry>) {
-    for (name, entry) in entries(node, "dependencies") {
+fn read_v1(node: &Value, parent: &str, installed: &mut Vec<Entry>) -> Result<(), ParseError> {
+    for (name, entry) in entries(node, "dependencies")? {
         let path = match parent {
             "" => format!("node_modules/{name}"),
             parent => format!("{parent}/node_modules/{name}"),
@@ -206,10 +209,11 @@ fn read_v1(node: &Value, parent: &str, installed: &mut Vec<Entry>) {
             version: version.map(str::to_owned),
             source: Some(source),
             link: None,
-            wants: entries(entry, "requires").map(|(n, _)| n.clone()).collect(),
+            wants: names(entry, &["requires"])?.into_iter().cloned().collect(),
         });
-        read_v1(entry, &path, installed);
+        read_v1(entry, &path, installed)?;
     }
+    Ok(())
 }
 
 /// The package name implied by a `packages` key, for entries that declare none.
@@ -289,6 +293,26 @@ mod tests {
             vec!["react", "typescript"],
             "dev deps included"
         );
+    }
+
+    #[test]
+    fn a_list_that_is_not_one_is_an_error() {
+        for lock in [
+            r#"{"lockfileVersion": 3}"#,
+            r#"{"lockfileVersion": 3, "packages": []}"#,
+            r#"{"lockfileVersion": 3, "packages": {"node_modules/a": "1.0.0"}}"#,
+            r#"{"lockfileVersion": 3, "packages": {"": {"dependencies": ["a"]}}}"#,
+            r#"{"lockfileVersion": 1, "dependencies": ["a"]}"#,
+            r#"{"lockfileVersion": 1, "dependencies": {"a": {"version": "1.0.0", "requires": "b"}}}"#,
+        ] {
+            assert!(parse_package_lock(lock).is_err(), "{lock}");
+        }
+        for lock in [
+            r#"{"lockfileVersion": 3, "packages": {}}"#,
+            r#"{"lockfileVersion": 1, "requires": true}"#,
+        ] {
+            assert!(parse_package_lock(lock).is_ok(), "{lock}");
+        }
     }
 
     #[test]

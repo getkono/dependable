@@ -3,6 +3,7 @@
 use toml_edit::{ImDocument, Item as TomlItem};
 
 use crate::error::ParseError;
+use crate::lockfiles::python_lock::packages as listed;
 use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile};
 
 /// The newest `Cargo.lock` format this reads.
@@ -11,7 +12,8 @@ const NEWEST: i64 = 4;
 /// Parse `Cargo.lock`. Every package without a source is a project.
 ///
 /// # Errors
-/// When it is not TOML, is a newer format, or has an entry with no name or version.
+/// When it is not TOML, is a newer format, a list in it is not one, or it has an entry with no
+/// name or version.
 pub fn parse_cargo_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let doc = ImDocument::parse(content.to_owned())?;
     let root = doc.as_table();
@@ -25,25 +27,24 @@ pub fn parse_cargo_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
         }
     }
     let mut packages: Vec<LockedPackage> = Vec::new();
-    for pkg in root
-        .get("package")
-        .and_then(TomlItem::as_array_of_tables)
-        .into_iter()
-        .flatten()
-    {
+    for pkg in listed(root)? {
         let text = |key: &str| pkg.get(key).and_then(TomlItem::as_str).map(str::to_owned);
         let (Some(name), Some(version)) = (text("name"), text("version")) else {
             return Err(ParseError::Structural(
                 "a [[package]] entry has no name or no version".to_owned(),
             ));
         };
-        let dependencies = pkg
-            .get("dependencies")
-            .and_then(TomlItem::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect();
+        let malformed = || {
+            ParseError::Structural(format!(
+                "the dependencies of `{name}` are not a list of names"
+            ))
+        };
+        let mut dependencies = Vec::new();
+        if let Some(list) = pkg.get("dependencies") {
+            for dep in list.as_array().ok_or_else(malformed)? {
+                dependencies.push(dep.as_str().ok_or_else(malformed)?.to_owned());
+            }
+        }
         packages.push(LockedPackage::new(
             name,
             Some(version),
@@ -183,5 +184,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
     fn empty_lockfile_is_ok() {
         let lock = parse_cargo_lock("version = 4\n").unwrap();
         assert!(lock.packages.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_is_not_one_is_an_error() {
+        for lock in [
+            "package = \"serde\"\n",
+            "[package]\nname = \"serde\"\nversion = \"1.0.0\"\n",
+            "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = \"serde\"\n",
+            "[[package]]\nname = \"a\"\nversion = \"1.0.0\"\ndependencies = [1]\n",
+        ] {
+            assert!(parse_cargo_lock(lock).is_err(), "{lock}");
+        }
     }
 }
