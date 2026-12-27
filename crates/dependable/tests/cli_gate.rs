@@ -1964,3 +1964,49 @@ fn a_glob_that_matches_nothing_fails_and_an_unused_ecosystem_does_not() {
     let (_, stderr, code) = check(&["--ecosystem", "go"]);
     assert_eq!(code, 0, "{stderr}");
 }
+
+// ---------------------------------------------------------------------------
+// What `--help` promises
+// ---------------------------------------------------------------------------
+
+/// Each sentence of the `--fail-on` help, beside a run that shows it.
+#[test]
+fn the_fail_on_help_says_what_the_gate_does() {
+    let help = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    let help = outcome(&help).0;
+    let help = help.split_whitespace().collect::<Vec<_>>().join(" ");
+    let says = |claim: &str| assert!(help.contains(claim), "no \"{claim}\" in {help}");
+
+    let (_tmp, dir, config) = nested_project("gate_help");
+    let code = |args: &[&str]| outcome(&check(&dir, &config, args)).2;
+
+    says("a finding exits 1");
+    says("The default is `vulnerable`, or `none` when vulnerability scanning is off");
+    assert_eq!(code(&[]), 1);
+    assert_eq!(code(&["--fail-on", "none"]), 0);
+    assert_eq!(code(&["--no-vuln"]), 0);
+
+    // Without its lockfile the project has gaps and no finding.
+    says("Every value but `none` also exits 2 when anything could not be verified");
+    for (level, expected) in [("vulnerable", 2), ("outdated", 2), ("any", 2), ("none", 0)] {
+        let args = ["--no-lock-file", "--fail-on", level];
+        assert_eq!(code(&args), expected, "{level}");
+    }
+
+    #[cfg(feature = "report")]
+    {
+        says("`[policy]` rules apply whatever this says, so `none` can still exit 1 or 2");
+        let without = fs::read_to_string(&config).unwrap();
+        for (rule, expected) in [
+            ("denied_packages = [{ name = \"middle\" }]", 1),
+            ("max_cvss = 7.0\nunrated_advisories = \"ignore\"", 2),
+        ] {
+            fs::write(&config, format!("{without}\n[policy]\n{rule}\n")).unwrap();
+            let args = ["--no-lock-file", "--fail-on", "none"];
+            assert_eq!(code(&args), expected, "{rule}");
+        }
+    }
+}

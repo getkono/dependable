@@ -129,9 +129,10 @@ pub struct CheckArgs {
     /// Output format.
     #[arg(long, value_enum, default_value_t = CheckFormat::Table)]
     pub format: CheckFormat,
-    /// What counts as a failure. The default, `vulnerable`, exits 1 on a known advisory
-    /// and 2 when anything could not be verified. `none` always exits 0. Overrides
-    /// `[global] fail_on`.
+    /// What fails the run: a finding exits 1. Every value but `none` also exits 2 when
+    /// anything could not be verified. The default is `vulnerable`, or `none` when
+    /// vulnerability scanning is off. `[policy]` rules apply whatever this says, so `none`
+    /// can still exit 1 or 2. Overrides `[global] fail_on`.
     #[arg(long, value_enum)]
     pub fail_on: Option<FailOn>,
     /// GitHub Actions annotations and job summary: `auto` (default, on under
@@ -200,6 +201,7 @@ pub struct ListArgs {
     /// publish none. crates.io allows one request a second.
     #[arg(long)]
     pub licenses: bool,
+    /// Verbose logging.
     #[arg(short, long)]
     pub verbose: bool,
 }
@@ -232,7 +234,9 @@ pub struct TreeArgs {
 
 #[derive(Args)]
 pub struct FixArgs {
+    /// Project directory to update (default: current directory).
     pub path: Option<PathBuf>,
+    /// Update a single manifest file instead of discovering them.
     #[arg(long)]
     pub manifest: Option<PathBuf>,
     /// Only use manifests whose path, relative to the scanned directory, matches
@@ -269,10 +273,13 @@ pub struct FixArgs {
     /// Skip vulnerability scanning, so a vulnerable dependency is not upgraded for it.
     #[arg(long)]
     pub no_vuln: bool,
+    /// How many directories deep to search.
     #[arg(long, default_value_t = DEFAULT_DEPTH)]
     pub depth: usize,
+    /// Max concurrent HTTP requests (overrides config).
     #[arg(long)]
     pub concurrency: Option<usize>,
+    /// Verbose logging (HTTP request details).
     #[arg(short, long)]
     pub verbose: bool,
 }
@@ -378,16 +385,14 @@ pub enum TreeFormat {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FailOn {
-    /// Never fail: report and exit 0.
+    /// Nothing but a broken `[policy]` rule.
     None,
-    /// Fail on a dependency behind its latest release, or vulnerable.
+    /// A known advisory, or a dependency behind its latest release.
     Outdated,
-    /// Fail only on a known advisory.
+    /// A known advisory.
     Vulnerable,
-    /// Fail unless every dependency was checked, is current, and has no notice such as
-    /// "unmaintained" against it. A dependency
-    /// whose version could not be read counts against this: nothing was
-    /// established about it, so exiting 0 would claim more than the run knows.
+    /// Any dependency that is not current, or has a notice such as "unmaintained" or
+    /// "withdrawn" against it, or whose version could not be read.
     Any,
 }
 
@@ -505,7 +510,22 @@ impl From<EcosystemArg> for dependable_fetch::Ecosystem {
 mod tests {
     use super::*;
 
+    use clap::CommandFactory as _;
     use dependable_fetch::Ecosystem;
+
+    #[test]
+    fn every_visible_argument_has_help() {
+        for command in Cli::command().get_subcommands() {
+            for arg in command.get_arguments().filter(|arg| !arg.is_hide_set()) {
+                assert!(
+                    arg.get_help().is_some(),
+                    "`{} {}` has no help",
+                    command.get_name(),
+                    arg.get_id()
+                );
+            }
+        }
+    }
 
     /// A bare `dependable` never reaches clap's defaults, so they are written twice.
     #[test]
