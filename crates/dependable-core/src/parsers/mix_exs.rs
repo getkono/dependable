@@ -1764,6 +1764,8 @@ mod tests {
             "organization:\n      @org",
             r#""organization": @org"#,
             r##""#{@key}": "acme""##,
+            // `organization`, spelled with an escape.
+            r#""organiz\u0061tion": "acme""#,
             // The options as a whole are not a literal, so the key may be hidden in them.
             "@opts",
             "opts",
