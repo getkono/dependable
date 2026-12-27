@@ -1839,6 +1839,19 @@ async fn a_central_nuget_version_covers_a_reference_without_one() {
     }
 }
 
+/// A project that changes a central version still installs the package, at that version.
+#[tokio::test]
+async fn a_central_nuget_version_updated_in_the_project_is_the_one_checked() {
+    let project = r#"<Project>
+      <PackageReference Include="Central" />
+      <PackageVersion Update="Central" Version="2.0.0" />
+    </Project>"#;
+    let files = [CENTRAL, ("App.csproj", project)];
+    let (results, gaps) = check_dotnet(&files, "App.csproj").await;
+    assert_eq!(results, ["Central 2.0.0", "Central 2.0.0"]);
+    assert_eq!(gaps, ["partial-tree App.csproj"]);
+}
+
 /// NuGet writes one lockfile for each project, so one above says nothing about this one.
 #[tokio::test]
 async fn a_nuget_lockfile_is_named_only_beside_its_project() {

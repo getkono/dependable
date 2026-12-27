@@ -48,8 +48,9 @@ and neither is one whose unreadable lockfile is a gap already. The gap is about 
 `--no-vuln` leaves it out.
 
 A .NET reference without a version takes the one in the nearest `Directory.Packages.props`
-above it, or each of them where that file has several. A `$(Property)` is resolved only when
-the same file sets it without a condition. A reference still without an exact version is a gap.
+above it, or each of them where that file has several. A `<PackageVersion Update>` in the
+project itself comes first. A `$(Property)` is resolved only when the same file sets it without
+a condition, from the values set above it. A reference still without an exact version is a gap.
 A `packages.lock.json` belongs to the project beside it and to no other.
 
 A Deno import from a URL is listed under the name it is imported by and is a gap, since a URL

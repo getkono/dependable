@@ -577,3 +577,33 @@ fn a_tree_of_a_package_that_is_not_there_is_an_error_naming_it() {
     assert!(output.stdout.is_empty());
     assert!(stderr.contains("no package named \"nosuch\""), "{stderr}");
 }
+
+/// A .NET project is named by its file. The build files projects share have no name.
+#[test]
+fn a_dotnet_project_is_named_by_its_file_and_a_shared_file_is_not() {
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    let files = [
+        ("One.csproj", Some("One")),
+        ("Two.fsproj", Some("Two")),
+        ("Three.vbproj", Some("Three")),
+        ("Directory.Build.props", None),
+        ("Directory.Build.targets", None),
+    ];
+    for (file, _) in files {
+        let content = r#"<Project><PackageReference Include="Json" Version="1.0.0" /></Project>"#;
+        std::fs::write(tmp.path().join(file), content).expect("write manifest");
+    }
+    let doc = list_json(tmp.path(), &[]);
+    let projects = doc["projects"].as_array().expect("projects array");
+    for (file, name) in files {
+        let listed = projects
+            .iter()
+            .find(|p| {
+                p["manifest"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with(file))
+            })
+            .unwrap_or_else(|| panic!("no {file} in {doc}"));
+        assert_eq!(listed["name"].as_str(), name, "{file}");
+    }
+}

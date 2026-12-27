@@ -122,8 +122,8 @@ pub enum DeclineReason {
     /// `--all`) named one. The usual cause is a constraint no published release
     /// satisfies, whose newer releases are all beyond it.
     NoTarget,
-    /// The entry does not spell its version out, as with an MSBuild `$(Property)`, so
-    /// there is no text of its own to replace.
+    /// The entry has no version text of its own to replace: it comes from an MSBuild
+    /// `$(Property)`, or one element states it for several packages.
     NotLiteral,
     /// The constraint already names the version that would have been written.
     /// Reached most sharply by a `Vulnerable` row whose only fixed release is the
@@ -219,7 +219,8 @@ impl DeclineReason {
             }
             Self::Pinned => "the constraint pins one release, and only `--all` moves a pin",
             Self::NotLiteral => {
-                "this entry does not spell its version out, so change it where it is written"
+                "its version comes from elsewhere or is shared with other packages, so change it \
+                 where it is written"
             }
             Self::NoTarget => {
                 "no release the constraint admits was resolved, so there is nothing to write"
@@ -1482,6 +1483,24 @@ mod tests {
         assert_eq!(declined.len(), 1, "{declined:?}");
         assert_eq!(declined[0].reason, DeclineReason::NotLiteral);
         assert_eq!(declined[0].target.as_deref(), Some("2.0.0"));
+    }
+
+    /// The version is on the line, so the note may not say that it is not.
+    #[test]
+    fn a_version_shared_by_several_packages_is_reported_as_shared() {
+        let content = r#"<Project>
+  <PackageReference Include="One;Two" Version="1.0.0" />
+</Project>
+"#;
+        let results = results_for(ManifestKind::Csproj, content, &[("One", "2.0.0")]);
+        let ecosystem = Some(ManifestKind::Csproj.ecosystem());
+        let (updated, records, declined) =
+            plan_fixes(content, &results, true, true, ecosystem).expect("the plan applies");
+        assert_eq!(updated, content);
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(declined.len(), 1, "{declined:?}");
+        let note = declined[0].reason.explain();
+        assert!(note.contains("shared with other packages"), "{note}");
     }
 
     /// The whole point of the flag: asked for by name, the forced version moves.
