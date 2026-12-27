@@ -1,10 +1,11 @@
 //! Composer (`composer.json`) → semver constraint translation for PHP.
 //!
 //! The shared front-end [`normalize_range_constraint`] reads every range Composer has,
-//! with two exceptions. The first is a **bare** version. Composer reads `1.0.0` as that release and no
-//! other, and spells the caret range `^1.0.0`; Cargo and the shared front-end read the
-//! bare form as the caret range. A partial version is no wider: Composer fills in the
-//! missing numbers with zeros, so `1.0` is `1.0.0`, and `1.0.*` is how it says any `1.0`.
+//! with two exceptions. The first is a **bare** version. Composer reads `1.0.0` as that
+//! release and no other, and spells the caret range `^1.0.0`; Cargo and the shared
+//! front-end read the bare form as the caret range. A partial version is no wider:
+//! Composer fills in the missing numbers with zeros, so `1.0` is `1.0.0`, and `1.0.*` is
+//! how it says any `1.0`.
 //!
 //! The second is a tilde with two numbers. Composer lets the last number written rise, so
 //! `~1.2` is `>=1.2.0, <2.0.0`; Cargo and the shared front-end stop it at `1.3.0`. They
