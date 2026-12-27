@@ -1,11 +1,15 @@
 //! The Hex fetcher for Elixir (`hex.pm/api/packages/<name>`).
 
+use std::collections::BTreeMap;
+
 use ::semver::Version;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, Owner, PackageMetadata, RegistryFetcher};
+use super::{
+    FetchedVersions, Owner, PackageMetadata, RegistryFetcher, document, drop_unreadable, not_found,
+};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://hex.pm";
@@ -21,11 +25,41 @@ pub struct HexFetcher {
 struct Package {
     #[serde(default)]
     releases: Vec<Release>,
+    /// The releases that were retired, by version.
+    #[serde(default)]
+    retirements: BTreeMap<String, Retirement>,
 }
 
 #[derive(Deserialize)]
 struct Release {
     version: String,
+}
+
+#[derive(Deserialize)]
+struct Retirement {
+    /// `invalid`, `security`, `deprecated`, `renamed` or `other`.
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+impl Retirement {
+    /// `retired: invalid; the publisher's message`, without the parts that are not stated.
+    fn describe(&self) -> String {
+        // A publisher can write anything, and this is shown on one line.
+        let said: Vec<String> = [&self.reason, &self.message]
+            .into_iter()
+            .flatten()
+            .map(|part| part.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|part| !part.is_empty())
+            .collect();
+        if said.is_empty() {
+            "retired".to_owned()
+        } else {
+            format!("retired: {}", said.join("; "))
+        }
+    }
 }
 
 impl HexFetcher {
@@ -106,29 +140,20 @@ impl RegistryFetcher for HexFetcher {
         async move {
             let url = format!("{}/api/packages/{name}", self.base_url);
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let package: Package = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let package: Package = document(resp, name, not_found).await?;
 
-            let mut versions: Vec<String> = package
-                .releases
-                .into_iter()
-                .map(|r| r.version)
-                .filter(|v| Version::parse(v).is_ok())
+            let withdrawn = package
+                .retirements
+                .iter()
+                .map(|(version, retired)| (version.clone(), retired.describe()))
                 .collect();
+            let mut versions: Vec<String> =
+                package.releases.into_iter().map(|r| r.version).collect();
+            drop_unreadable(&mut versions);
             sort_desc(&mut versions);
-            Ok(FetchedVersions::new(versions))
+            Ok(FetchedVersions::new(versions)
+                .unless_empty(name)?
+                .withdrawing(withdrawn))
         }
         .boxed()
     }
@@ -140,20 +165,7 @@ impl RegistryFetcher for HexFetcher {
         async move {
             let url = format!("{}/api/packages/{name}", self.base_url);
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body: PackageMeta = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let body: PackageMeta = document(resp, name, not_found).await?;
 
             let license = (!body.meta.licenses.is_empty()).then(|| body.meta.licenses.join(" OR "));
             // Hex keeps one license for the package, which each publish replaces, so it is

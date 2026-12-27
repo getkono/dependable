@@ -1513,10 +1513,10 @@ impl Checker {
 
     /// Check every package a lockfile holds, declared or not, against known advisories.
     ///
-    /// The results are the vulnerable ones only, each with the chain that pulls it in
-    /// ([`CheckResult::via`]); [`ManifestCheck::coverage`] accounts for the rest. No
-    /// registry is asked anything. A lockfile that cannot be read is a gap and not an
-    /// error.
+    /// The results are the vulnerable and withdrawn ones only, each with the chain that pulls it in
+    /// ([`CheckResult::via`]); [`ManifestCheck::coverage`] accounts for the rest. The
+    /// registries are asked only whether a version was withdrawn or is not there. A lockfile
+    /// that cannot be read is a gap and not an error.
     ///
     /// # Errors
     /// [`CheckError::UnknownManifest`] when the file name is not a supported lockfile's,
@@ -1739,11 +1739,7 @@ impl Checker {
         place: &str,
     ) -> HashSet<usize> {
         let mut missing = HashSet::new();
-        let Some(fetcher) = self
-            .registries
-            .get(&ecosystem)
-            .filter(|_| has_native_rules(ecosystem))
-        else {
+        let Some(fetcher) = self.registries.get(&ecosystem) else {
             return missing;
         };
         let mut seen = HashSet::new();
@@ -1760,7 +1756,31 @@ impl Checker {
                 }
             })
             .collect();
-        let (fetched, unreachable) = self.fetch_all(tasks, ecosystem).await;
+        let (fetched, mut unreachable) = self.fetch_all(tasks, ecosystem).await;
+        for (row, result) in check.results.iter_mut().enumerate() {
+            let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
+            let name = &result.item.name;
+            let version = result.item.locked_version.as_deref().unwrap_or_default();
+            match fetched.get(&(cache_key, name.clone())) {
+                Some(Ok(listed)) => {
+                    match is_missing(&fetcher, listed, ecosystem, name, version).await {
+                        Ok(true) => {
+                            missing.insert(row);
+                        }
+                        Ok(false) => {}
+                        Err(_) => unreachable.push(registry_of(&fetcher, name, ecosystem)),
+                    }
+                    result.withdrawn = listed.withdrawal(ecosystem, version).map(str::to_owned);
+                }
+                Some(Err(failure)) if failure.origin == ErrorOrigin::NotFound => {
+                    missing.insert(row);
+                }
+                // The registry did not answer, which is recorded below.
+                _ => {}
+            }
+        }
+        unreachable.sort_by(|a, b| unreachable_sort_key(a).cmp(&unreachable_sort_key(b)));
+        unreachable.dedup();
         for registry in &unreachable {
             check.coverage.record(
                 Gap::new(
@@ -1773,24 +1793,6 @@ impl Checker {
         }
         check.registry_unreachable = !unreachable.is_empty();
         check.unreachable_registries = unreachable;
-        for (row, result) in check.results.iter_mut().enumerate() {
-            let (fetcher, cache_key) = self.route_item(&result.item, fetcher, ecosystem);
-            let name = &result.item.name;
-            let version = result.item.locked_version.as_deref().unwrap_or_default();
-            match fetched.get(&(cache_key, name.clone())) {
-                Some(Ok(listed)) => {
-                    if is_missing(&fetcher, listed, ecosystem, name, version).await {
-                        missing.insert(row);
-                    }
-                    result.withdrawn = listed.withdrawal(ecosystem, version).map(str::to_owned);
-                }
-                Some(Err(failure)) if failure.origin == ErrorOrigin::NotFound => {
-                    missing.insert(row);
-                }
-                // The registry did not answer, which is recorded above.
-                _ => {}
-            }
-        }
         missing
     }
 
@@ -2083,9 +2085,6 @@ impl Checker {
                     fetched.insert((key.clone(), parsed.items[i].name.clone()), outcome);
                     own_key.insert(i, key);
                 }
-                unreachable_registries
-                    .sort_by(|a, b| unreachable_sort_key(a).cmp(&unreachable_sort_key(b)));
-                unreachable_registries.dedup();
                 for (i, item) in parsed.items.iter().enumerate() {
                     if !item.is_checkable() || unasked.contains(&i) {
                         continue;
@@ -2115,11 +2114,25 @@ impl Checker {
                     }
                     if let Some(version) = exact_version(item, ecosystem)
                         && let Ok(listed) = outcome
-                        && is_missing(&task_fetcher, listed, ecosystem, &item.name, &version).await
                     {
-                        standing.missing.insert(i, not_published(&version));
+                        match is_missing(&task_fetcher, listed, ecosystem, &item.name, &version)
+                            .await
+                        {
+                            Ok(true) => {
+                                standing.missing.insert(i, not_published(&version));
+                            }
+                            Ok(false) => {}
+                            Err(_) => unreachable_registries.push(registry_of(
+                                &task_fetcher,
+                                &item.name,
+                                ecosystem,
+                            )),
+                        }
                     }
                 }
+                unreachable_registries
+                    .sort_by(|a, b| unreachable_sort_key(a).cmp(&unreachable_sort_key(b)));
+                unreachable_registries.dedup();
                 let mut results: Vec<CheckResult> = parsed
                     .items
                     .iter()
@@ -2419,12 +2432,7 @@ impl Checker {
             .map(|task| {
                 (
                     task.cache_key.clone(),
-                    UnreachableRegistry::new(
-                        ecosystem,
-                        task.fetcher
-                            .registry_root_for(&task.name)
-                            .map(str::to_owned),
-                    ),
+                    registry_of(&task.fetcher, &task.name, ecosystem),
                 )
             })
             .collect();
@@ -3028,7 +3036,21 @@ fn worth_a_row(result: &CheckResult) -> bool {
     !result.advisories.is_empty() || result.withdrawn.is_some()
 }
 
+/// The registry `fetcher` asks about `name`, to report when it did not answer.
+fn registry_of(
+    fetcher: &Arc<dyn RegistryFetcher>,
+    name: &str,
+    ecosystem: Ecosystem,
+) -> UnreachableRegistry {
+    UnreachableRegistry::new(
+        ecosystem,
+        fetcher.registry_root_for(name).map(str::to_owned),
+    )
+}
+
 /// Whether the registry that listed `listed` for `name` does not have `version`.
+///
+/// An error is not an answer: whether it has the version is then not known.
 ///
 /// Asked only where two spellings of one version can be told from two versions: elsewhere
 /// a different spelling would be taken for a missing release. NuGet's list has every
@@ -3039,13 +3061,13 @@ async fn is_missing(
     ecosystem: Ecosystem,
     name: &str,
     version: &str,
-) -> bool {
-    (has_native_rules(ecosystem) || ecosystem == Ecosystem::CSharp)
-        && !listed.lists(ecosystem, version)
-        // An error here is not an answer, and the list already came back without it.
-        && !crate::retry::with_retry(|| fetcher.has_unlisted(name, version))
-            .await
-            .unwrap_or(false)
+) -> Result<bool, FetchError> {
+    let told_apart = has_native_rules(ecosystem) || ecosystem == Ecosystem::CSharp;
+    if !told_apart || listed.lists(ecosystem, version) {
+        return Ok(false);
+    }
+    let unlisted = crate::retry::with_retry(|| fetcher.has_unlisted(name, version)).await?;
+    Ok(!unlisted)
 }
 
 /// The verdict for an item nothing was ever going to fetch.

@@ -5,9 +5,11 @@
 //! string and can return its complete version list. `docs/DESIGN.md` lists what else an
 //! ecosystem needs.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use ::semver::Version;
 use dependable_core::Ecosystem;
 use dependable_core::semver::compare_versions;
 use dependable_core::semver::nuget::same_version as nuget_same_version;
@@ -15,9 +17,12 @@ use dependable_core::semver::python::Constraint;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::StreamExt;
+use reqwest::StatusCode;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::FetchError;
+use crate::retry::retry_after;
 
 pub mod crates_io;
 pub mod go_proxy;
@@ -190,9 +195,13 @@ pub struct FetchedVersions {
     pub versions: Vec<String>,
     /// Named channels: npm's dist-tags.
     pub tags: BTreeMap<String, String>,
-    /// Versions their publisher withdrew, and why: `yanked`, `retracted: …`,
-    /// `deprecated: …`.
+    /// Versions their publisher withdrew or no longer maintains, and why: `yanked`,
+    /// `retracted: …`, `deprecated: …`, `abandoned: …`.
     pub withdrawn: BTreeMap<String, String>,
+    /// Why the package as a whole was withdrawn, where that holds for versions that are not
+    /// listed too, such as the branches of a Composer package.
+    #[serde(default)]
+    pub package_withdrawn: Option<String>,
     /// The Python versions each release says it needs, where it says so.
     pub requires_python: BTreeMap<String, String>,
     /// Available feature-flag names for the newest version, where the registry
@@ -222,6 +231,16 @@ impl FetchedVersions {
         }
         self.withdrawn = withdrawn;
         self
+    }
+
+    /// This, unless it is empty: see [`FetchError::EmptyVersionList`].
+    fn unless_empty(self, package: &str) -> Result<Self, FetchError> {
+        if self.versions.is_empty() {
+            return Err(FetchError::EmptyVersionList {
+                package: package.to_owned(),
+            });
+        }
+        Ok(self)
     }
 
     /// Attach the available feature-flag names (crates.io sparse index).
@@ -264,9 +283,15 @@ impl FetchedVersions {
         fetched
     }
 
-    /// Why `version` was withdrawn, if it was.
+    /// Why `version` was withdrawn, if it was, by itself or with its whole package.
     #[must_use]
     pub fn withdrawal(&self, ecosystem: Ecosystem, version: &str) -> Option<&str> {
+        self.listed_withdrawal(ecosystem, version)
+            .or(self.package_withdrawn.as_deref())
+    }
+
+    /// Why `version` was withdrawn, where the registry says so of that version.
+    fn listed_withdrawal(&self, ecosystem: Ecosystem, version: &str) -> Option<&str> {
         self.withdrawn.get(version).map(String::as_str).or_else(|| {
             self.withdrawn
                 .iter()
@@ -278,11 +303,96 @@ impl FetchedVersions {
     /// Whether the registry lists `version`, withdrawn or not.
     #[must_use]
     pub fn lists(&self, ecosystem: Ecosystem, version: &str) -> bool {
-        self.withdrawal(ecosystem, version).is_some()
+        self.listed_withdrawal(ecosystem, version).is_some()
             || self
                 .versions
                 .iter()
                 .any(|held| held == version || same_version(ecosystem, held, version))
+    }
+}
+
+/// The longest body that is read. npm stops a package's document at 100 MB, and nothing
+/// else comes near that.
+const MAX_BODY: usize = 128 * 1024 * 1024;
+
+/// Read the whole body of `response`, or `None` where it is longer than [`MAX_BODY`].
+///
+/// One that breaks off is a transport failure, which is worth asking again about. Whether
+/// what arrived makes sense is for the caller to say.
+pub(crate) async fn read_body(response: reqwest::Response) -> Result<Option<Vec<u8>>, FetchError> {
+    read_up_to(response, MAX_BODY).await
+}
+
+/// The limit is on what the body unpacks to, so a small answer cannot become a huge one.
+async fn read_up_to(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, FetchError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
+/// `body` as text, without a byte order mark.
+pub(crate) fn text(body: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body))
+}
+
+/// The body of a registry's answer about `package`. A status that `is_absent` is the
+/// registry saying that it does not have it.
+async fn body(
+    response: reqwest::Response,
+    package: &str,
+    is_absent: fn(StatusCode) -> bool,
+) -> Result<Vec<u8>, FetchError> {
+    let status = response.status();
+    if is_absent(status) {
+        return Err(FetchError::NotFound(package.to_owned()));
+    }
+    if !status.is_success() {
+        return Err(FetchError::Status {
+            code: status.as_u16(),
+            package: package.to_owned(),
+            retry_after: retry_after(response.headers()),
+        });
+    }
+    read_body(response)
+        .await?
+        .ok_or_else(|| FetchError::Decode {
+            package: package.to_owned(),
+            detail: format!("it is longer than {} MiB", MAX_BODY / (1024 * 1024)),
+        })
+}
+
+/// The JSON document in a registry's answer about `package`. See [`body`].
+async fn document<T: DeserializeOwned>(
+    response: reqwest::Response,
+    package: &str,
+    is_absent: fn(StatusCode) -> bool,
+) -> Result<T, FetchError> {
+    let body = body(response, package, is_absent).await?;
+    serde_json::from_slice(&body).map_err(|e| FetchError::Decode {
+        package: package.to_owned(),
+        detail: e.to_string(),
+    })
+}
+
+/// The one status most registries say "no such package" with.
+fn not_found(status: StatusCode) -> bool {
+    status == StatusCode::NOT_FOUND
+}
+
+/// Leave out the versions that are not semver, unless that leaves none: a registry that
+/// lists only those still has the package.
+fn drop_unreadable(versions: &mut Vec<String>) {
+    let readable = |v: &String| Version::parse(v).is_ok();
+    if versions.iter().any(readable) {
+        versions.retain(readable);
     }
 }
 
@@ -317,6 +427,11 @@ fn same_version(ecosystem: Ecosystem, a: &str, b: &str) -> bool {
 /// purely additive: implement this trait and register it on the checker builder.
 pub trait RegistryFetcher: Send + Sync {
     /// Fetch all available versions for `name`.
+    ///
+    /// # Errors
+    /// Returns [`FetchError`] if the request fails, or the answer cannot be read or is empty
+    /// ([`FetchError::EmptyVersionList`]). An empty list that is returned counts as an
+    /// answer, and is cached.
     fn fetch_versions<'a>(
         &'a self,
         name: &'a str,
@@ -505,4 +620,42 @@ pub fn publishes_metadata(ecosystem: Ecosystem) -> bool {
         ecosystem,
         Ecosystem::Rust | Ecosystem::Npm | Ecosystem::Python | Ecosystem::Php | Ecosystem::Elixir
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use wiremock::matchers::any;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_past_the_limit_is_not_read() {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("12345678"))
+            .mount(&server)
+            .await;
+        for (limit, read) in [(8, Some(b"12345678".to_vec())), (7, None)] {
+            let response = reqwest::get(server.uri()).await.unwrap();
+            assert_eq!(read_up_to(response, limit).await.unwrap(), read, "{limit}");
+        }
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_text() {
+        assert_eq!(text(b"\xef\xbb\xbfa"), "a");
+        assert_eq!(text(b"a"), "a");
+    }
+
+    #[test]
+    fn unreadable_versions_are_left_out_only_beside_readable_ones() {
+        let kept = |versions: &[&str]| {
+            let mut versions: Vec<String> = versions.iter().map(|v| (*v).to_owned()).collect();
+            drop_unreadable(&mut versions);
+            versions
+        };
+        assert_eq!(kept(&["1.0.0", "1.0.0.1"]), ["1.0.0"]);
+        assert_eq!(kept(&["1.0.0.1"]), ["1.0.0.1"]);
+    }
 }

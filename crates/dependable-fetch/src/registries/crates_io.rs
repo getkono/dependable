@@ -11,7 +11,9 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 
-use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher};
+use super::{
+    FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, body, document, text,
+};
 use crate::error::FetchError;
 
 const DEFAULT_INDEX: &str = "https://index.crates.io";
@@ -146,20 +148,7 @@ impl CratesIoFetcher {
             return Ok(None);
         };
         let resp = self.api_get(format!("{api}/crates/{name}")).await?;
-        let status = resp.status();
-        if is_absent(status) {
-            return Err(FetchError::NotFound(name.to_string()));
-        }
-        if !status.is_success() {
-            return Err(FetchError::Status {
-                code: status.as_u16(),
-                package: name.to_string(),
-            });
-        }
-        let body = resp.json().await.map_err(|e| FetchError::Decode {
-            package: name.to_string(),
-            detail: e.to_string(),
-        })?;
+        let body = document(resp, name, is_absent).await?;
         Ok(Some(body))
     }
 }
@@ -263,25 +252,17 @@ impl RegistryFetcher for CratesIoFetcher {
                 req = req.header(reqwest::header::AUTHORIZATION, token);
             }
             let resp = req.send().await?;
-            let status = resp.status();
-            if is_absent(status) {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body = resp.text().await?;
-            parse_index(&body).map_err(|error| match error {
-                // The package name is only known here, at the call site.
-                FetchError::Decode { detail, .. } => FetchError::Decode {
-                    package: name.to_owned(),
-                    detail,
-                },
-                other => other,
-            })
+            let body = body(resp, name, is_absent).await?;
+            parse_index(&text(&body))
+                .map_err(|error| match error {
+                    // The package name is only known here, at the call site.
+                    FetchError::Decode { detail, .. } => FetchError::Decode {
+                        package: name.to_owned(),
+                        detail,
+                    },
+                    other => other,
+                })?
+                .unless_empty(name)
         }
         .boxed()
     }
@@ -325,8 +306,7 @@ impl RegistryFetcher for CratesIoFetcher {
             // Owners are a second endpoint. They are enrichment, not the point:
             // a failure here must not cost the caller everything else.
             if let Ok(resp) = self.api_get(format!("{api}/crates/{name}/owners")).await
-                && resp.status().is_success()
-                && let Ok(owners) = resp.json::<OwnersResponse>().await
+                && let Ok(owners) = document::<OwnersResponse>(resp, name, is_absent).await
             {
                 meta.owners = owners
                     .users

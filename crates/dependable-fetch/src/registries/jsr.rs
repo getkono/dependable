@@ -7,7 +7,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, RegistryFetcher};
+use super::{FetchedVersions, RegistryFetcher, document, not_found};
 use crate::error::FetchError;
 
 /// The public JSR registry: the root whose cache entries keep the bare `jsr` key.
@@ -71,29 +71,19 @@ impl RegistryFetcher for JsrFetcher {
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
                 .await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let meta: Meta = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let meta: Meta = document(resp, name, not_found).await?;
 
-            let mut versions: Vec<String> = meta
+            let withdrawn = meta
                 .versions
-                .into_iter()
-                .filter(|(_, m)| !m.yanked)
-                .map(|(v, _)| v)
+                .iter()
+                .filter(|(_, m)| m.yanked)
+                .map(|(v, _)| (v.clone(), "yanked".to_owned()))
                 .collect();
+            let mut versions: Vec<String> = meta.versions.into_keys().collect();
             sort_desc(&mut versions);
-            let mut fetched = FetchedVersions::new(versions);
+            let mut fetched = FetchedVersions::new(versions)
+                .unless_empty(name)?
+                .withdrawing(withdrawn);
             if let Some(latest) = meta.latest {
                 fetched = fetched.with_tag("latest", latest);
             }

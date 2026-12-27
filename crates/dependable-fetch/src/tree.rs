@@ -6,9 +6,9 @@
 //! pure graph assembler. No network and no async are involved — the resolved
 //! graph already lives in `Cargo.lock`.
 //!
-//! When no `Cargo.lock` is present it degrades to a **shallow** graph built from
+//! When no `Cargo.lock` is present, or it cannot be read, it degrades to a **shallow** graph built from
 //! the manifests alone (members plus their direct declared dependencies), flagged
-//! via [`GraphSource::Manifests`]. Members keep the version their manifest
+//! via [`GraphSource::Manifests`] or [`GraphSource::UnreadableLockfile`]. Members keep the version their manifest
 //! declares. A dependency's version is normally unknown — a manifest declares a
 //! constraint, not a resolution — except where the constraint names exactly one
 //! release, which `declared_pin` reads off it.
@@ -136,7 +136,8 @@ pub enum TreeError {
 /// Walks up from `root` to the workspace root (the nearest ancestor `Cargo.toml`
 /// with a `[workspace]` table, else the nearest package), collects member crate
 /// names, and assembles the graph from `Cargo.lock` when present or from the
-/// manifests otherwise.
+/// manifests otherwise, which [`WorkspaceGraph::source`] tells apart from a lockfile that
+/// is there and cannot be read.
 ///
 /// # Errors
 /// Returns [`TreeError::NoManifest`] if no `Cargo.toml` is found, [`TreeError::Io`]
@@ -189,21 +190,25 @@ fn workspace_graph(root: &Path, opts: &WorkspaceGraphOptions) -> Result<Workspac
         .lockfiles()
         .first()
         .map_or("Cargo.lock", |lockfile| lockfile.file_name());
-    if let Ok(lock_content) = std::fs::read_to_string(root_dir.join(lock_name)) {
-        let resolved = parse_cargo_lock(&lock_content)?;
-        let graph = DependencyGraph::from_resolved(&resolved, &workspace_names, &roots);
-        return Ok(WorkspaceGraph {
-            nested_roots: nested_roots(&graph, &members, &scopes, &root_dir),
-            graph,
-            source: GraphSource::Lockfile,
-        });
-    }
+    let source = match std::fs::read_to_string(root_dir.join(lock_name)) {
+        Ok(lock_content) => {
+            let resolved = parse_cargo_lock(&lock_content)?;
+            let graph = DependencyGraph::from_resolved(&resolved, &workspace_names, &roots);
+            return Ok(WorkspaceGraph {
+                nested_roots: nested_roots(&graph, &members, &scopes, &root_dir),
+                graph,
+                source: GraphSource::Lockfile,
+            });
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => GraphSource::Manifests,
+        Err(_) => GraphSource::UnreadableLockfile,
+    };
 
     let graph = shallow_graph(&members, &workspace_names, &roots, &scopes);
     Ok(WorkspaceGraph {
         nested_roots: nested_roots(&graph, &members, &scopes, &root_dir),
         graph,
-        source: GraphSource::Manifests,
+        source,
     })
 }
 

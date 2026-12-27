@@ -1635,12 +1635,17 @@ pub fn run_tree(args: TreeArgs) -> anyhow::Result<ExitCode> {
     opts.package = args.package.clone();
 
     let built = build_workspace_graph(root, &opts).context("building the dependency graph")?;
-    if built.source == GraphSource::Manifests {
-        errln!(
+    match built.source {
+        GraphSource::Manifests => errln!(
             "warning: no Cargo.lock found — showing a shallow tree of direct \
              dependencies only. Run `cargo generate-lockfile` for the full \
              resolved graph."
-        );
+        ),
+        GraphSource::UnreadableLockfile => errln!(
+            "warning: Cargo.lock is there but could not be read — showing a shallow \
+             tree of direct dependencies only."
+        ),
+        _ => {}
     }
 
     let graph = if args.invert {

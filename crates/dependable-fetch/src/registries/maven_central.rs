@@ -17,7 +17,7 @@ use dependable_core::semver::maven::maven_to_semver;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 
-use super::{FetchedVersions, RegistryFetcher, Repository};
+use super::{FetchedVersions, RegistryFetcher, Repository, body, not_found, text};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://repo1.maven.org/maven2";
@@ -83,18 +83,8 @@ impl MavenCentralFetcher {
     async fn ask(&self, root: &str, path: &str, name: &str) -> Result<FetchedVersions, FetchError> {
         let url = format!("{root}/{path}/maven-metadata.xml");
         let resp = self.client.get(&url).send().await?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(FetchError::NotFound(name.to_string()));
-        }
-        if !status.is_success() {
-            return Err(FetchError::Status {
-                code: status.as_u16(),
-                package: name.to_string(),
-            });
-        }
-        let body = resp.text().await?;
-        parse_metadata(&body, name)
+        let body = body(resp, name, not_found).await?;
+        parse_metadata(&text(&body), name)
     }
 }
 
@@ -227,18 +217,12 @@ fn parse_metadata(body: &str, package: &str) -> Result<FetchedVersions, FetchErr
         .filter(|v| !v.is_empty())
         .map(str::to_owned)
         .collect();
+    sort_desc(&mut versions);
     // A document that parsed but names no version is *not* the repository saying the
     // artifact does not exist — a Nexus/Artifactory group repo whose upstream proxy is
     // down serves exactly this for an artifact that does exist. Reporting it as a 404
     // exempted it from the gate; reporting it distinctly keeps the gate honest.
-    if versions.is_empty() {
-        return Err(FetchError::EmptyVersionList {
-            package: package.to_string(),
-        });
-    }
-    sort_desc(&mut versions);
-
-    let fetched = FetchedVersions::new(versions);
+    let fetched = FetchedVersions::new(versions).unless_empty(package)?;
     let release = versioning
         .children()
         .find(|n| n.has_tag_name("release"))

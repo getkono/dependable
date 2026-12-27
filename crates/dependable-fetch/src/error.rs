@@ -1,5 +1,7 @@
 //! Error type for the fetch layer.
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 use crate::registries::Repository;
@@ -34,6 +36,8 @@ pub enum FetchError {
         code: u16,
         /// The package that was requested.
         package: String,
+        /// How long the registry asked to be left alone, from `Retry-After`.
+        retry_after: Option<Duration>,
     },
 
     /// A successful response that carried no versions at all.
@@ -50,8 +54,9 @@ pub enum FetchError {
         package: String,
     },
 
-    /// A successful registry response whose body could not be read as the expected
-    /// document.
+    /// A successful registry response whose body arrived whole and is not the expected
+    /// document, or is too long to be one. A body that broke off is
+    /// [`Http`](Self::Http).
     #[error("failed to decode response for `{package}`: {detail}")]
     Decode {
         /// The package that was requested.
@@ -79,6 +84,8 @@ pub enum FetchError {
     OsvStatus {
         /// The HTTP status code.
         code: u16,
+        /// How long OSV asked to be left alone, from `Retry-After`.
+        retry_after: Option<Duration>,
     },
 }
 
@@ -110,7 +117,7 @@ impl FetchError {
     #[must_use]
     pub fn is_transient(&self) -> bool {
         match self {
-            Self::Status { code, .. } | Self::OsvStatus { code } => {
+            Self::Status { code, .. } | Self::OsvStatus { code, .. } => {
                 *code == 429 || (500..600).contains(code)
             }
             // Every request here only reads, so one that broke off can be repeated. A
@@ -125,6 +132,15 @@ impl FetchError {
             | Self::EmptyVersionList { .. }
             | Self::Decode { .. }
             | Self::Osv(_) => false,
+        }
+    }
+
+    /// How long the server asked to be left alone, whichever repository it was.
+    pub(crate) fn retry_after(&self) -> Option<Duration> {
+        match self {
+            Self::Status { retry_after, .. } | Self::OsvStatus { retry_after, .. } => *retry_after,
+            Self::Repository { error, .. } => error.retry_after(),
+            _ => None,
         }
     }
 

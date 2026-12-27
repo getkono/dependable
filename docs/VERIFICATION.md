@@ -72,4 +72,4 @@ earlier version does.
   allows. Your toolchain may be newer.
 - **A `go.mod` below Go 1.17** lists only part of the tree and is reported as partial.
 - **An unavailable registry** is retried for each package, so a large repository can take
-  minutes to fail.
+  minutes to fail, and longer where the registry asks for a pause each time.

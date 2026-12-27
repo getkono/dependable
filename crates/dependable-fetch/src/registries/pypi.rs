@@ -9,7 +9,10 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, newest_first};
+use super::{
+    FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, document, newest_first,
+    not_found,
+};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://pypi.org/pypi";
@@ -76,20 +79,7 @@ impl PyPiFetcher {
     async fn describe(&self, name: &str, path: &str) -> Result<InfoResponse, FetchError> {
         let url = format!("{}/{path}/json", self.base_url);
         let resp = self.client.get(&url).send().await?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(FetchError::NotFound(name.to_string()));
-        }
-        if !status.is_success() {
-            return Err(FetchError::Status {
-                code: status.as_u16(),
-                package: name.to_string(),
-            });
-        }
-        resp.json().await.map_err(|e| FetchError::Decode {
-            package: name.to_string(),
-            detail: e.to_string(),
-        })
+        document(resp, name, not_found).await
     }
 }
 
@@ -367,20 +357,7 @@ impl RegistryFetcher for PyPiFetcher {
         async move {
             let url = format!("{}/{name}/json", self.base_url);
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body: Response = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let body: Response = document(resp, name, not_found).await?;
 
             let withdrawn = body
                 .releases
@@ -399,7 +376,7 @@ impl RegistryFetcher for PyPiFetcher {
             newest_first(Ecosystem::Python, &mut versions);
             let mut fetched = FetchedVersions::new(versions).withdrawing(withdrawn);
             fetched.requires_python = requires_python;
-            Ok(fetched)
+            fetched.unless_empty(name)
         }
         .boxed()
     }
