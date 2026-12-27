@@ -222,7 +222,7 @@ dependable check --snapshot advisories.json     # the same advisories, no OSV re
 ## CI
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@v7
 - uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
 ```
 
