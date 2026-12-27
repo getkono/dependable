@@ -1,0 +1,31 @@
+# Keeps the pinned actions and the Cargo dependencies current. mise.toml is not covered:
+# Dependabot has no support for it, so its versions are raised by hand.
+#
+# The prefixes keep the commits passing the Conventional Commits check.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # A compromised release is usually found within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: ci
+    groups:
+      actions:
+        patterns: ["*"]
+
+  # The root workspace only. The test fixtures are data and stay as they are.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: chore
+    groups:
+      cargo-compatible:
+        update-types: [minor, patch]
