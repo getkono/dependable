@@ -490,7 +490,10 @@ mod tests {
             ("1.2", Ecosystem::Npm),
             ("=1.2", Ecosystem::Rust),
             ("1.0.*", Ecosystem::Php),
+            // A branch moves, so naming one is not naming a release.
             ("1.0-dev", Ecosystem::Php),
+            ("1.0.0-dev", Ecosystem::Php),
+            ("=1.0.0-dev", Ecosystem::Php),
             ("1.0.x-dev", Ecosystem::Php),
             ("1.0 || 2.0", Ecosystem::Php),
             ("==1.0.*", Ecosystem::Python),

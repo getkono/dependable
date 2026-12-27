@@ -9,7 +9,7 @@
 //! So this module reads the bare form itself, alone or as one branch of a union, and
 //! hands everything else to the shared front-end unchanged.
 
-use ::semver::{BuildMetadata, Version, VersionReq};
+use ::semver::{BuildMetadata, Op, Version, VersionReq};
 
 use crate::semver::normalize::{normalize_range_constraint, strip_stability_flag};
 
@@ -19,8 +19,8 @@ use crate::semver::normalize::{normalize_range_constraint, strip_stability_flag}
 /// the spelling to ask one about. Build metadata is dropped, as Composer drops it.
 ///
 /// `None` for what is not a version, and for one that three numbers cannot express, such
-/// as `1.0.0.1`. `None` as well for a partial `-dev` version (`1.0-dev`), which is how a
-/// branch is named.
+/// as `1.0.0.1`. `None` as well for a `-dev` version (`1.0-dev`, `1.0.0-dev`), which is how
+/// a branch is named: a branch moves, so it is not one release.
 ///
 /// Pure: consults no registry, filesystem, or network.
 ///
@@ -36,7 +36,10 @@ use crate::semver::normalize::{normalize_range_constraint, strip_stability_flag}
 pub fn full_version(version: &str) -> Option<String> {
     let version = version.trim();
     let version = version.strip_prefix(['v', 'V']).unwrap_or(version);
-    let mut parsed = Version::parse(version).ok().or_else(|| padded(version))?;
+    let mut parsed = Version::parse(version)
+        .ok()
+        .or_else(|| padded(version))
+        .filter(|version| !version.pre.eq_ignore_ascii_case("dev"))?;
     parsed.build = BuildMetadata::EMPTY;
     Some(parsed.to_string())
 }
@@ -50,9 +53,7 @@ fn padded(version: &str) -> Option<Version> {
         4 => core.strip_suffix(".0")?.to_owned(),
         _ => return None,
     };
-    Version::parse(&format!("{core}{suffix}"))
-        .ok()
-        .filter(|version| !version.pre.eq_ignore_ascii_case("dev"))
+    Version::parse(&format!("{core}{suffix}")).ok()
 }
 
 /// The one release a constraint without a union names: a bare version, or one after the
@@ -66,6 +67,36 @@ fn named_release(constraint: &str) -> Option<String> {
     full_version(version)
 }
 
+/// One range of a union, with `~1.2` written out as Composer reads it: `>=1.2.0, <2.0.0`.
+///
+/// Cargo, and so the shared front-end, stops it at `1.3.0`. A range with no such tilde is
+/// returned as written.
+fn with_composer_tilde(range: &str) -> String {
+    let two_numbers = |c: &::semver::Comparator| {
+        (c.op == Op::Tilde && c.patch.is_none())
+            .then_some(c.minor)
+            .flatten()
+    };
+    match VersionReq::parse(&normalize_range_constraint(range)) {
+        Ok(req) if req.comparators.iter().any(|c| two_numbers(c).is_some()) => {
+            let written_out: Vec<String> = req
+                .comparators
+                .iter()
+                .map(|c| match two_numbers(c) {
+                    Some(minor) => format!(
+                        ">={}.{minor}.0, <{}.0.0",
+                        c.major,
+                        c.major.saturating_add(1)
+                    ),
+                    None => c.to_string(),
+                })
+                .collect();
+            written_out.join(", ")
+        }
+        _ => range.trim().to_owned(),
+    }
+}
+
 /// Convert a Composer version constraint into a `semver::VersionReq`-compatible string.
 ///
 /// A bare version becomes the exact comparator `=x.y.z`, whatever its precision, and so
@@ -74,6 +105,7 @@ fn named_release(constraint: &str) -> Option<String> {
 ///
 /// In a union that front-end keeps one branch, the highest. A version that a range beside
 /// it already admits is left out first, or `^1.0 || 1.5.0` would admit nothing but `1.5.0`.
+/// Beside a version, `~1.2` is read as Composer reads it, up to `2.0.0`.
 ///
 /// Pure: consults no registry, filesystem, or network.
 ///
@@ -92,7 +124,7 @@ pub fn composer_constraint_to_semver(constraint: &str) -> String {
     for branch in constraint.split('|').filter(|b| !b.trim().is_empty()) {
         match named_release(branch) {
             Some(release) => releases.push(release),
-            None => ranges.push(branch),
+            None => ranges.push(with_composer_tilde(branch)),
         }
     }
     if releases.is_empty() {
@@ -113,7 +145,7 @@ pub fn composer_constraint_to_semver(constraint: &str) -> String {
     let branches: Vec<String> = releases
         .iter()
         .map(|release| format!("={release}"))
-        .chain(ranges.iter().map(|range| range.trim().to_owned()))
+        .chain(ranges)
         .collect();
     normalize_range_constraint(&branches.join(" || "))
 }
@@ -180,9 +212,15 @@ mod tests {
             "1.5|^1.0",
             ">=1.0 <2.0 || 1.5",
             "^1.0 || 1.5.0-beta1",
+            "~1.2 || 1.5.0",
+            "1.5|~1.2@beta",
+            "~1.2 <1.9.5 || 1.5.0",
         ] {
             assert!(admits(constraint, "1.9.0"), "{constraint:?}");
+            assert!(!admits(constraint, "2.0.0"), "{constraint:?}");
         }
+        // With three numbers a tilde stops at the next minor version, as in Cargo.
+        assert_eq!(composer_constraint_to_semver("~1.2.0 || 1.5.0"), "=1.5.0");
     }
 
     #[test]
@@ -201,6 +239,9 @@ mod tests {
             "@dev",
             "dev-master",
             "1.0-dev",
+            "1.0.0-dev",
+            "v1.0.0-DEV",
+            "=1.0.0-dev",
             "1.0.x-dev",
             "dev-main as 1.0.x-dev",
             "!=1.0.0",
