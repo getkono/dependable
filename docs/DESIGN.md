@@ -76,6 +76,23 @@ advisory requests and refuses packages it does not cover. Registry lookups still
 those OSV's answer is used without a second opinion. That is one reason they are
 experimental.
 
+## Registries
+
+**Withdrawn releases** are reported as each registry words it: yanked (crates.io, PyPI, JSR),
+deprecated (npm, NuGet, Go), unlisted (NuGet), retracted (Go, pub.dev), discontinued
+(pub.dev), retired (Hex) or abandoned (Packagist). Every package a lockfile holds is looked up
+for this, not only the declared ones, so its registry must answer.
+
+**An empty version list is an error**, never an answer, and is not cached. A proxy whose
+upstream is down serves one for a package that exists. A Go module without tags is asked for
+its latest commit instead, and a Composer package without tags for its branches.
+
+**Retries.** A rate limit, a server error, and a connection or answer that breaks off are
+tried up to four times. An answer that arrives whole and cannot be read is not. A server that
+sends `Retry-After` is not asked again any sooner, and one that asks for more than a minute
+altogether is not asked again at all. Waits are lengthened at random by up to a quarter. An
+answer over 128 MiB is refused.
+
 ## Licenses
 
 Looked up only for `[policy] allowed_licenses` and `list --licenses`. Each package is asked
