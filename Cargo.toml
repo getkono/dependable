@@ -16,7 +16,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/getkono/dependable"
-homepage = "https://github.com/getkono/dependable"
+homepage = "https://github.com/getkono/dependable#readme"
 authors = ["Justin Chung"]
 
 # Shared dependency catalogue for the Rust/Crates.io MVP.
