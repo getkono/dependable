@@ -48,6 +48,12 @@ Elixir manifest that no lockfile covers. A manifest that installs nothing is not
 one whose unreadable lockfile is a gap already. The gap is about what judges
 those dependencies, so `--no-vuln` leaves it out unless `allowed_licenses` is set.
 
+No Python lockfile records what a `[build-system]` requirement brings in, so a `pyproject.toml`
+with one is a `partial-tree` gap even when its lockfile was read. It is one gap naming each such
+requirement. A requirement is left out of it when the project also depends on that package, from
+the same place and with any extras the requirement names, and the locked version fits it. The
+project has to declare it, since `poetry.lock` does not tell its direct dependencies from the rest.
+
 A .NET reference without a version takes the one in the nearest `Directory.Packages.props`
 above it, or each of them where that file has several. A `<PackageVersion Update>` in the
 project itself comes first. A `$(Property)` is resolved only when the same file sets it without

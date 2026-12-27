@@ -129,6 +129,20 @@ verified, since what its dependencies bring in is not known. So is each version 
 which is not an exact version. Commit a lockfile, or acknowledge them. A lockfile you switch
 off, with `--no-lock-file` or `lock_file = false`, is reported as not verified too.
 
+**A Python project with a `[build-system]` table usually exits 2 until you acknowledge it**,
+even with a lockfile. `uv.lock` and `poetry.lock` do not record what a build requirement such
+as `hatchling` brings in, so those packages are not checked. The requirement itself still is.
+One entry covers every build requirement in the file:
+
+```toml
+[[acknowledge]]
+path = "pyproject.toml"
+reason = "Build tools are reviewed separately"
+```
+
+A build requirement that is also a dependency of the project needs no entry, as long as the
+locked version is one the build accepts.
+
 Symlinks to folders are not followed. One that leads to a manifest or lockfile outside what is
 scanned is reported as not verified: scan its target separately, or acknowledge it.
 
