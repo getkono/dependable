@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use dependable_fetch::core::GapKind;
 use dependable_fetch::{
-    CheckResult, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, ManifestCheck, NpmFetcher,
-    NuGetFetcher, PyPiFetcher, RegistryFetcher, build_client,
+    CheckResult, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, HexFetcher, JsrFetcher,
+    ManifestCheck, NpmFetcher, NuGetFetcher, PackagistFetcher, PubDevFetcher, PyPiFetcher,
+    RegistryFetcher, build_client,
 };
 use serde_json::json;
 use wiremock::matchers::{method, path};
@@ -44,8 +45,21 @@ fn checker(server: &MockServer, private: &str) -> Checker {
         )
         .registry(
             Ecosystem::CSharp,
-            Arc::new(NuGetFetcher::with_registry(client, &uri)),
+            Arc::new(NuGetFetcher::with_registry(client.clone(), &uri)),
         )
+        .registry(
+            Ecosystem::Php,
+            Arc::new(PackagistFetcher::with_registry(client.clone(), &uri)),
+        )
+        .registry(
+            Ecosystem::Dart,
+            Arc::new(PubDevFetcher::with_registry(client.clone(), &uri)),
+        )
+        .registry(
+            Ecosystem::Elixir,
+            Arc::new(HexFetcher::with_registry(client.clone(), &uri)),
+        )
+        .jsr_registry(Arc::new(JsrFetcher::with_registry(client, &uri)))
         .registry(Ecosystem::Go, Arc::new(go))
         .osv_url(format!("{uri}/v1/querybatch"))
         .disk_cache(false)
@@ -428,4 +442,158 @@ async fn manifests_checked_together_share_their_requests() {
 fn public_names_are_not_withheld() {
     let client = build_client().unwrap();
     assert!(GoProxyFetcher::new(client).withheld("a.com/x").is_none());
+}
+
+/// Check a lockfile on its own, which is how what nobody declared is reported.
+async fn check_locked(server: &MockServer, name: &str, content: &str) -> ManifestCheck {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(name), content).unwrap();
+    checker(server, "")
+        .check_lockfile(dir.path().join(name))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_abandoned_composer_package_is_named_with_its_replacement() {
+    let page = |name: &str, releases: serde_json::Value| {
+        json!({"minified": "composer/2.0", "packages": {name: releases}}).to_string()
+    };
+    let server = server(&[
+        // Each release says only what differs from the one before it.
+        (
+            "/p2/a/moved.json",
+            page(
+                "a/moved",
+                json!([{"version": "v2.0.0", "abandoned": "b/new"}, {"version": "v1.0.0"}]),
+            ),
+        ),
+        (
+            "/p2/a/left.json",
+            page("a/left", json!([{"version": "1.0.0", "abandoned": true}])),
+        ),
+        (
+            "/p2/a/kept.json",
+            page(
+                "a/kept",
+                json!([{"version": "2.0.0", "abandoned": true}, {"version": "1.0.0", "abandoned": "__unset"}]),
+            ),
+        ),
+    ])
+    .await;
+    let manifest = r#"{"require":{"a/moved":"1.0.0","a/left":"1.0.0","a/kept":"1.0.0"}}"#;
+    let found = check(&server, &[("composer.json", manifest)]).await;
+    let why = |name| find(&found, name).withdrawn.as_deref();
+    assert_eq!(why("a/moved"), Some("abandoned: use b/new"));
+    assert_eq!(why("a/left"), Some("abandoned"));
+    assert_eq!(why("a/kept"), None);
+
+    let package = |name: &str| {
+        json!({"name": name, "version": "v1.0.0", "notification-url": "https://packagist.org/downloads/",
+            "dist": {"type": "zip", "url": format!("https://api.github.com/repos/{name}/zipball/x")}})
+    };
+    let lock = json!({"packages": [package("a/moved"), package("a/kept")], "packages-dev": []});
+    let found = check_locked(&server, "composer.lock", &lock.to_string()).await;
+    let why = find(&found, "a/moved").withdrawn.as_deref();
+    assert_eq!(why, Some("abandoned: use b/new"));
+    assert_eq!(found.results.len(), 1);
+    assert_eq!(gaps(&found), []);
+}
+
+#[tokio::test]
+async fn a_retracted_or_discontinued_dart_package_is_named() {
+    let server = server(&[
+        (
+            "/api/packages/pulled",
+            json!({"versions": [{"version": "1.0.0", "retracted": true}, {"version": "1.0.1"}]})
+                .to_string(),
+        ),
+        (
+            "/api/packages/ended",
+            json!({"isDiscontinued": true, "replacedBy": "lints", "versions": [
+                {"version": "1.0.0"}, {"version": "1.1.0", "retracted": true}]})
+            .to_string(),
+        ),
+        (
+            "/api/packages/over",
+            json!({"isDiscontinued": true, "versions": [{"version": "1.0.0"}]}).to_string(),
+        ),
+    ])
+    .await;
+    let manifest = "name: a\ndependencies:\n  pulled: 1.0.0\n  ended: 1.0.0\n  over: 1.0.0\n";
+    let found = check(&server, &[("pubspec.yaml", manifest)]).await;
+    let pulled = find(&found, "pulled");
+    assert_eq!(pulled.withdrawn.as_deref(), Some("retracted"));
+    assert_eq!(pulled.latest_available.as_deref(), Some("1.0.1"));
+    let why = |name| find(&found, name).withdrawn.as_deref();
+    assert_eq!(why("ended"), Some("discontinued: use lints"));
+    assert_eq!(why("over"), Some("discontinued"));
+
+    let lock = "packages:\n  pulled:\n    dependency: transitive\n    description:\n      name: pulled\n      url: \"https://pub.dev\"\n    source: hosted\n    version: \"1.0.0\"\n";
+    let found = check_locked(&server, "pubspec.lock", lock).await;
+    let why = find(&found, "pulled").withdrawn.as_deref();
+    assert_eq!(why, Some("retracted"));
+}
+
+#[tokio::test]
+async fn a_retired_hex_release_gives_its_reason() {
+    let page = json!({
+        "releases": [{"version": "1.0.2"}, {"version": "1.0.1"}, {"version": "1.0.0"}],
+        "retirements": {
+            "1.0.0": {"reason": "security", "message": "Use\n1.0.2"},
+            "1.0.1": {"reason": "invalid", "message": null},
+        },
+    });
+    let server = server(&[("/api/packages/tool", page.to_string())]).await;
+    for (version, why) in [
+        ("1.0.0", Some("retired: security; Use 1.0.2")),
+        ("1.0.1", Some("retired: invalid")),
+        ("1.0.2", None),
+    ] {
+        let manifest = format!(
+            "defmodule A.MixProject do\n  defp deps do\n    [{{:tool, \"== {version}\"}}]\n  end\nend\n"
+        );
+        let found = check(&server, &[("mix.exs", &manifest)]).await;
+        let tool = find(&found, "tool");
+        assert_eq!(tool.withdrawn.as_deref(), why, "{version}");
+        assert_eq!(tool.latest_available.as_deref(), Some("1.0.2"));
+    }
+    let lock = r#"%{
+  "tool": {:hex, :tool, "1.0.0", "aa", [:mix], [], "hexpm", "bb"},
+}
+"#;
+    let found = check_locked(&server, "mix.lock", lock).await;
+    let why = find(&found, "tool").withdrawn.as_deref();
+    assert_eq!(why, Some("retired: security; Use 1.0.2"));
+}
+
+#[tokio::test]
+async fn a_yanked_jsr_release_is_named_and_is_not_missing() {
+    let page = json!({"latest": "1.0.1", "versions": {"1.0.0": {"yanked": true}, "1.0.1": {}}});
+    let server = server(&[("/@a/tool/meta.json", page.to_string())]).await;
+    let manifest = r#"{"imports":{"tool":"jsr:@a/tool@1.0.0"}}"#;
+    let found = check(&server, &[("deno.json", manifest)]).await;
+    let tool = find(&found, "@a/tool");
+    assert_eq!(tool.withdrawn.as_deref(), Some("yanked"));
+    assert_eq!(tool.latest_available.as_deref(), Some("1.0.1"));
+    let kinds: Vec<GapKind> = gaps(&found).into_iter().map(|(kind, _)| kind).collect();
+    assert!(!kinds.contains(&GapKind::NotInRegistry), "{kinds:?}");
+}
+
+/// Acknowledging that a version does not exist must not be a way to accept an outage.
+#[tokio::test]
+async fn a_go_proxy_that_fails_is_not_a_version_that_does_not_exist() {
+    let commit = "0.0.0-20240101000000-abcdefabcdef";
+    let server = server(&[("/a.com/x/@v/list", "v1.0.0\n".to_owned())]).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/a.com/x/@v/v{commit}.info")))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let manifest = format!("module a.com/a\n\ngo 1.21\n\nrequire a.com/x v{commit}\n");
+    let found = check(&server, &[("go.mod", &manifest)]).await;
+    let kinds: Vec<GapKind> = gaps(&found).into_iter().map(|(kind, _)| kind).collect();
+    assert!(kinds.contains(&GapKind::RegistryUnavailable), "{kinds:?}");
+    assert!(!kinds.contains(&GapKind::NotInRegistry), "{kinds:?}");
+    assert!(found.registry_unreachable);
 }

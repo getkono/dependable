@@ -9,7 +9,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, RegistryFetcher, newest_first};
+use super::{FetchedVersions, RegistryFetcher, newest_first, text};
 use crate::error::FetchError;
 
 const DEFAULT_PROXY: &str = "https://proxy.golang.org";
@@ -93,10 +93,9 @@ impl GoProxyFetcher {
         }
         // A private proxy may not mirror it, which leaves only "is there a newer Go?"
         // unanswered.
-        let list = self
-            .get("golang.org/toolchain", "@v/list")
-            .await?
-            .unwrap_or_default();
+        let Some(list) = self.get("golang.org/toolchain", "@v/list").await? else {
+            return Ok(FetchedVersions::new(Vec::new()));
+        };
         let mut versions: Vec<String> = list
             .lines()
             .filter_map(|line| {
@@ -108,7 +107,7 @@ impl GoProxyFetcher {
             })
             .collect();
         newest_first(Ecosystem::Go, &mut versions);
-        Ok(FetchedVersions::new(versions))
+        FetchedVersions::new(versions).unless_empty(STDLIB)
     }
 
     async fn module(&self, name: &str) -> Result<FetchedVersions, FetchError> {
@@ -218,18 +217,11 @@ fn split_major(name: &str) -> Option<(&str, &'static str, u64)> {
 
 /// Send `request`, whose answer is about `name`. `None` when the proxy does not have it.
 async fn body(request: reqwest::RequestBuilder, name: &str) -> Result<Option<String>, FetchError> {
-    let response = request.send().await?;
-    let status = response.status();
-    if is_absent(status) {
-        return Ok(None);
+    match super::body(request.send().await?, name, is_absent).await {
+        Ok(body) => Ok(Some(text(&body).into_owned())),
+        Err(FetchError::NotFound(_)) => Ok(None),
+        Err(error) => Err(error),
     }
-    if !status.is_success() {
-        return Err(FetchError::Status {
-            code: status.as_u16(),
-            package: name.to_owned(),
-        });
-    }
-    Ok(Some(response.text().await?))
 }
 
 impl RegistryFetcher for GoProxyFetcher {

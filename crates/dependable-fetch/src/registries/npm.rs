@@ -7,7 +7,9 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher};
+use super::{
+    FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, document, not_found,
+};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
@@ -134,20 +136,7 @@ impl NpmFetcher {
             req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
         }
         let resp = req.send().await?;
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Err(FetchError::NotFound(name.to_string()));
-        }
-        if !status.is_success() {
-            return Err(FetchError::Status {
-                code: status.as_u16(),
-                package: name.to_string(),
-            });
-        }
-        resp.json().await.map_err(|e| FetchError::Decode {
-            package: name.to_string(),
-            detail: e.to_string(),
-        })
+        document(resp, name, not_found).await
     }
 }
 
@@ -252,20 +241,7 @@ impl RegistryFetcher for NpmFetcher {
                 req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
             }
             let resp = req.send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let packument: Packument = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let packument: Packument = document(resp, name, not_found).await?;
 
             let withdrawn = packument
                 .versions
@@ -276,7 +252,7 @@ impl RegistryFetcher for NpmFetcher {
             sort_desc(&mut versions);
             let mut fetched = FetchedVersions::new(versions).withdrawing(withdrawn);
             fetched.tags = packument.dist_tags;
-            Ok(fetched)
+            fetched.unless_empty(name)
         }
         .boxed()
     }

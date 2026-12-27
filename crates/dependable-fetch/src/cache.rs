@@ -75,8 +75,9 @@ pub fn workspace_cache() -> WorkspaceCache {
 /// CI runs cheap, short enough that a freshly published version shows up soon.
 pub(crate) const DISK_CACHE_TTL: Duration = Duration::from_secs(3600);
 
-/// The layout of [`CacheEntry`]. An entry in any other layout is a miss.
-const ENTRY_FORMAT: u32 = 2;
+/// The layout of [`CacheEntry`] and what the fetchers put in it. An entry in any other
+/// format is a miss.
+const ENTRY_FORMAT: u32 = 3;
 
 /// One cached registry response: what the registry listed plus the wall-clock time it was
 /// fetched (for TTL) and the package name (to detect the rare hash collision).

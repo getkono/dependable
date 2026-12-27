@@ -290,6 +290,27 @@ async fn private_dart_hex_and_composer_packages_are_gaps_and_are_never_sent() {
     let server = MockServer::start().await;
     let known = support::ranged("GHSA-ecto", "Hex", "ecto", "3.11.0", &["3.10.3"]);
     support::mount(&server, &[known]).await;
+    // The registries are asked whether what is installed was withdrawn.
+    for (at, listed) in [
+        (
+            "/p2/acme/open.json",
+            r#"{"packages": {"acme/open": [{"version": "1.0.0"}]}}"#,
+        ),
+        (
+            "/api/packages/open",
+            r#"{"versions": [{"version": "1.0.0"}], "releases": [{"version": "1.0.0"}]}"#,
+        ),
+        (
+            "/api/packages/ecto",
+            r#"{"releases": [{"version": "3.10.3"}]}"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(listed))
+            .mount(&server)
+            .await;
+    }
     let client = build_client().unwrap();
     let checker = Checker::builder()
         .http_client(client.clone())

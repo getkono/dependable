@@ -1,13 +1,19 @@
 //! Hermetic HTTP tests against a local wiremock server (run in normal CI), plus
 //! `#[ignore]`d live smoke tests (run via `mise run test:live`).
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use dependable_fetch::core::parsers::go_mod::STDLIB;
 use dependable_fetch::registries::fetch_features;
 use dependable_fetch::{
-    CratesIoFetcher, Ecosystem, GoProxyFetcher, HexFetcher, JsrFetcher, MavenCentralFetcher,
-    NpmFetcher, NuGetFetcher, OsvClient, OsvQuery, PackagistFetcher, PubDevFetcher, PyPiFetcher,
-    RegistryFetcher, ScopedRegistry, build_client,
+    CheckError, Checker, CratesIoFetcher, Ecosystem, FetchError, GoProxyFetcher, HexFetcher,
+    JsrFetcher, MavenCentralFetcher, NpmFetcher, NuGetFetcher, OsvClient, OsvQuery,
+    PackagistFetcher, PubDevFetcher, PyPiFetcher, RegistryFetcher, ScopedRegistry, build_client,
 };
-use wiremock::matchers::{header, method, path};
+use wiremock::matchers::{any, header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
@@ -254,7 +260,7 @@ async fn npm_scoped_package_routes_to_private_registry_with_bearer() {
 }
 
 #[tokio::test]
-async fn jsr_fetch_parses_versions_filtering_yanked() {
+async fn jsr_fetch_parses_versions_and_sets_yanked_ones_apart() {
     let server = MockServer::start().await;
     let body = r#"{"scope":"std","name":"path","latest":"1.0.0",
         "versions":{"1.0.0":{},"0.9.0":{"yanked":true},"0.8.0":{}}}"#;
@@ -266,7 +272,8 @@ async fn jsr_fetch_parses_versions_filtering_yanked() {
 
     let fetcher = JsrFetcher::with_registry(build_client().unwrap(), server.uri());
     let fetched = fetcher.fetch_versions("@std/path").await.unwrap();
-    assert_eq!(fetched.versions, vec!["1.0.0", "0.8.0"]); // 0.9.0 yanked
+    assert_eq!(fetched.versions, vec!["1.0.0", "0.8.0"]);
+    assert_eq!(fetched.withdrawn["0.9.0"], "yanked");
     assert_eq!(
         fetched.tags.get("latest").map(String::as_str),
         Some("1.0.0")
@@ -564,4 +571,242 @@ async fn live_osv_known_vulnerable_crate() {
         !out[0].advisories.is_empty(),
         "expected at least one advisory for time 0.2.7"
     );
+}
+
+/// One fetcher, a package of it, an answer that lists 1.0.0, and one that lists nothing.
+struct Registry {
+    ecosystem: Ecosystem,
+    fetcher: fn(reqwest::Client, String) -> Arc<dyn RegistryFetcher>,
+    name: &'static str,
+    good: &'static str,
+    empty: &'static str,
+}
+
+const REGISTRIES: [Registry; 10] = [
+    Registry {
+        ecosystem: Ecosystem::Rust,
+        fetcher: |client, url| Arc::new(CratesIoFetcher::with_registry(client, url, None)),
+        name: "tool",
+        good: r#"{"name":"tool","vers":"1.0.0"}"#,
+        empty: "",
+    },
+    Registry {
+        ecosystem: Ecosystem::Npm,
+        fetcher: |client, url| Arc::new(NpmFetcher::with_registry(client, url)),
+        name: "tool",
+        good: r#"{"versions":{"1.0.0":{}}}"#,
+        empty: r#"{"versions":{}}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::Npm,
+        fetcher: |client, url| Arc::new(JsrFetcher::with_registry(client, url)),
+        name: "@a/tool",
+        good: r#"{"versions":{"1.0.0":{}}}"#,
+        empty: r#"{"versions":{}}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::Python,
+        fetcher: |client, url| Arc::new(PyPiFetcher::with_registry(client, url)),
+        name: "tool",
+        good: r#"{"releases":{"1.0.0":[{}]}}"#,
+        empty: r#"{"releases":{}}"#,
+    },
+    // A module without tagged versions has another source for them; toolchains do not.
+    Registry {
+        ecosystem: Ecosystem::Go,
+        fetcher: |client, url| Arc::new(GoProxyFetcher::with_proxy(client, url)),
+        name: STDLIB,
+        good: "v0.0.1-go1.0.0.linux-amd64",
+        empty: "",
+    },
+    Registry {
+        ecosystem: Ecosystem::Php,
+        fetcher: |client, url| Arc::new(PackagistFetcher::with_registry(client, url)),
+        name: "a/tool",
+        good: r#"{"packages":{"a/tool":[{"version":"1.0.0"}]}}"#,
+        empty: r#"{"packages":{"a/tool":[]}}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::Dart,
+        fetcher: |client, url| Arc::new(PubDevFetcher::with_registry(client, url)),
+        name: "tool",
+        good: r#"{"versions":[{"version":"1.0.0"}]}"#,
+        empty: r#"{"versions":[]}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::Elixir,
+        fetcher: |client, url| Arc::new(HexFetcher::with_registry(client, url)),
+        name: "tool",
+        good: r#"{"releases":[{"version":"1.0.0"}]}"#,
+        empty: r#"{"releases":[]}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::CSharp,
+        fetcher: |client, url| Arc::new(NuGetFetcher::with_registry(client, url)),
+        name: "tool",
+        good: r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0"}}]}]}"#,
+        empty: r#"{"items":[]}"#,
+    },
+    Registry {
+        ecosystem: Ecosystem::Jvm,
+        fetcher: |client, url| Arc::new(MavenCentralFetcher::with_registry(client, url)),
+        name: "a:tool",
+        good: "<metadata><versioning><versions><version>1.0.0</version></versions></versioning></metadata>",
+        empty: "<metadata><versioning><versions/></versioning></metadata>",
+    },
+];
+
+impl Registry {
+    /// A checker that asks only the server at `url`, and keeps what it says in `cache`.
+    fn checker(&self, url: String, cache: &std::path::Path) -> Checker {
+        let client = build_client().unwrap();
+        Checker::builder()
+            .http_client(client.clone())
+            .registry(self.ecosystem, (self.fetcher)(client, url))
+            .vulnerabilities(false)
+            .disk_cache_dir(cache)
+            .build()
+            .unwrap()
+    }
+}
+
+/// The address of a server that cuts its first answer short, and then gives `body` whole.
+fn cut_short_once(body: &'static str) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for (served, stream) in listener.incoming().enumerate() {
+            let mut stream = stream.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                request.push(byte[0]);
+            }
+            let sent = if served == 0 {
+                body.len() / 2
+            } else {
+                body.len()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(&body.as_bytes()[..sent]).unwrap();
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_asked_for_again_by_every_fetcher() {
+    for registry in &REGISTRIES {
+        let cache = tempfile::tempdir().unwrap();
+        let checker = registry.checker(cut_short_once(registry.good), cache.path());
+        let fetched = checker
+            .fetch_versions(registry.ecosystem, registry.name)
+            .await
+            .unwrap_or_else(|e| panic!("{:?} {}: {e}", registry.ecosystem, registry.name));
+        assert_eq!(fetched.versions, ["1.0.0"], "{:?}", registry.ecosystem);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_whole_and_wrong_is_not_asked_for_again() {
+    for registry in &REGISTRIES {
+        // Any text is a list to the Go proxy protocol.
+        if registry.ecosystem == Ecosystem::Go {
+            continue;
+        }
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string("{\"versions\": <"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let cache = tempfile::tempdir().unwrap();
+        let error = registry
+            .checker(server.uri(), cache.path())
+            .fetch_versions(registry.ecosystem, registry.name)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, CheckError::Fetch(FetchError::Decode { .. })),
+            "{:?}: {error}",
+            registry.ecosystem
+        );
+    }
+}
+
+/// Were it kept, the next run would take the same silence for an answer.
+#[tokio::test]
+async fn an_empty_version_list_is_an_error_and_is_not_cached() {
+    for registry in &REGISTRIES {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(registry.empty))
+            .mount(&server)
+            .await;
+        let cache = tempfile::tempdir().unwrap();
+        let checker = registry.checker(server.uri(), cache.path());
+        let mut asked = 0;
+        for _ in 0..2 {
+            let error = checker
+                .fetch_versions(registry.ecosystem, registry.name)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    CheckError::Fetch(FetchError::EmptyVersionList { .. })
+                ),
+                "{:?}: {error}",
+                registry.ecosystem
+            );
+            let before =
+                std::mem::replace(&mut asked, server.received_requests().await.unwrap().len());
+            assert!(asked > before, "{:?}", registry.ecosystem);
+        }
+    }
+}
+
+/// `roave/security-advisories` is such a package.
+#[tokio::test]
+async fn a_composer_package_that_has_only_branches_is_not_an_empty_answer() {
+    let server = MockServer::start().await;
+    for (at, body) in [
+        ("/p2/a/tool.json", r#"{"packages":{"a/tool":[]}}"#),
+        (
+            "/p2/a/tool~dev.json",
+            r#"{"packages":{"a/tool":[{"version":"dev-latest"}]}}"#,
+        ),
+    ] {
+        Mock::given(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
+    let fetcher = PackagistFetcher::with_registry(build_client().unwrap(), server.uri());
+    let fetched = fetcher.fetch_versions("a/tool").await.unwrap();
+    assert_eq!(fetched.versions, ["dev-latest"]);
+}
+
+#[tokio::test]
+async fn a_rate_limited_registry_is_asked_again_no_sooner_than_it_says() {
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "2"))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(200).set_body_string(REGISTRIES[0].good))
+        .mount(&server)
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    let checker = REGISTRIES[0].checker(server.uri(), cache.path());
+    let started = Instant::now();
+    let fetched = checker.fetch_versions(Ecosystem::Rust, "tool").await;
+    assert_eq!(fetched.unwrap().versions, ["1.0.0"]);
+    assert!(started.elapsed() >= Duration::from_secs(2));
 }

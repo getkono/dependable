@@ -24,6 +24,8 @@ use super::snapshot::{Record, Snapshot};
 use super::types::{BatchRequest, BatchResponse, Package, Query, VulnRef};
 use crate::cache::now_secs;
 use crate::error::FetchError;
+use crate::registries::{read_body, text};
+use crate::retry::retry_after;
 
 const DEFAULT_BATCH_URL: &str = "https://api.osv.dev/v1/querybatch";
 
@@ -506,9 +508,13 @@ async fn body_of(response: reqwest::Response) -> Result<String, FetchError> {
     if !response.status().is_success() {
         return Err(FetchError::OsvStatus {
             code: response.status().as_u16(),
+            retry_after: retry_after(response.headers()),
         });
     }
-    Ok(response.text().await?)
+    let body = read_body(response)
+        .await?
+        .ok_or_else(|| FetchError::Osv("the answer is too long to read".to_owned()))?;
+    Ok(text(&body).into_owned())
 }
 
 /// Write `text` to `file` whole or not at all. Failing costs a request next time.

@@ -19,7 +19,7 @@ use futures::future::BoxFuture;
 use serde::Deserialize;
 use tokio::task::JoinSet;
 
-use super::{FetchedVersions, RegistryFetcher};
+use super::{FetchedVersions, RegistryFetcher, document, not_found};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://api.nuget.org";
@@ -162,20 +162,7 @@ impl RegistryFetcher for NuGetFetcher {
                 self.base_url
             );
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let index: RegistrationIndex = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let index: RegistrationIndex = document(resp, name, not_found).await?;
 
             let mut entries: Vec<CatalogEntry> = Vec::new();
             let mut set: JoinSet<Result<Vec<CatalogEntry>, FetchError>> = JoinSet::new();
@@ -201,7 +188,7 @@ impl RegistryFetcher for NuGetFetcher {
                 }
             }
 
-            Ok(offer(entries))
+            offer(entries).unless_empty(name)
         }
         .boxed()
     }
@@ -233,16 +220,8 @@ async fn fetch_page(
     package: &str,
 ) -> Result<Vec<CatalogEntry>, FetchError> {
     let resp = client.get(url).send().await?;
-    if !resp.status().is_success() {
-        return Err(FetchError::Status {
-            code: resp.status().as_u16(),
-            package: package.to_string(),
-        });
-    }
-    let page: PageResponse = resp.json().await.map_err(|e| FetchError::Decode {
-        package: package.to_string(),
-        detail: e.to_string(),
-    })?;
+    // The index names this page, so one that is missing is a fault and not an answer.
+    let page: PageResponse = document(resp, package, |_| false).await?;
     Ok(page.items.into_iter().map(|l| l.catalog_entry).collect())
 }
 

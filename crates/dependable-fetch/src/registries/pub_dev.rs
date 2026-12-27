@@ -1,11 +1,13 @@
 //! The pub.dev fetcher for Dart / Flutter (`pub.dev/api/packages/<name>`).
 
+use std::collections::BTreeMap;
+
 use ::semver::Version;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use super::{FetchedVersions, RegistryFetcher};
+use super::{FetchedVersions, RegistryFetcher, document, drop_unreadable, not_found};
 use crate::error::FetchError;
 
 const DEFAULT_REGISTRY: &str = "https://pub.dev";
@@ -23,11 +25,19 @@ struct Package {
     versions: Vec<VersionEntry>,
     #[serde(default)]
     latest: Option<VersionEntry>,
+    /// Its publisher no longer maintains the package, in any version.
+    #[serde(default, rename = "isDiscontinued")]
+    is_discontinued: bool,
+    /// The package to use in its place.
+    #[serde(default, rename = "replacedBy")]
+    replaced_by: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct VersionEntry {
     version: String,
+    #[serde(default)]
+    retracted: bool,
 }
 
 impl PubDevFetcher {
@@ -62,29 +72,27 @@ impl RegistryFetcher for PubDevFetcher {
         async move {
             let url = format!("{}/api/packages/{name}", self.base_url);
             let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let package: Package = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let package: Package = document(resp, name, not_found).await?;
 
-            let mut versions: Vec<String> = package
+            let discontinued = package.is_discontinued.then(|| match &package.replaced_by {
+                Some(other) => format!("discontinued: use {other}"),
+                None => "discontinued".to_owned(),
+            });
+            let withdrawn: BTreeMap<String, String> = package
                 .versions
-                .into_iter()
-                .map(|v| v.version)
-                .filter(|v| Version::parse(v).is_ok())
+                .iter()
+                .filter_map(|entry| {
+                    let retracted = entry.retracted.then(|| "retracted".to_owned());
+                    Some((entry.version.clone(), retracted.or(discontinued.clone())?))
+                })
                 .collect();
+            let mut versions: Vec<String> =
+                package.versions.into_iter().map(|v| v.version).collect();
+            drop_unreadable(&mut versions);
             sort_desc(&mut versions);
-            let fetched = FetchedVersions::new(versions);
+            let fetched = FetchedVersions::new(versions)
+                .unless_empty(name)?
+                .withdrawing(withdrawn);
             Ok(match package.latest {
                 Some(latest) => fetched.with_tag("latest", latest.version),
                 None => fetched,
