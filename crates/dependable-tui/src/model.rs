@@ -171,7 +171,11 @@ pub fn dated_age(timestamp: &str) -> String {
 /// The `YYYY-MM-DD` portion of an RFC 3339 timestamp.
 fn calendar_date(timestamp: &str) -> Option<String> {
     let then = timestamp.parse::<jiff::Timestamp>().ok()?;
-    Some(then.to_zoned(jiff::tz::TimeZone::UTC).date().to_string())
+    Some(
+        then.to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .date()
+            .to_string(),
+    )
 }
 
 /// Format an RFC 3339 timestamp as an age narrow enough for a column: `3d`,

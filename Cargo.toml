@@ -58,7 +58,7 @@ anyhow = "1"
 # --- dependable-tui (terminal UI; not pulled in by the libraries) ---
 ratatui = "0.30"
 globset = "0.4"
-jiff = "0.2"
+jiff = "1"
 url = "2"
 # --- dependable: the `report` feature (HTML, SARIF, policy) ---
 time = { version = "0.3", features = ["formatting"] }
