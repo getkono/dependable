@@ -160,7 +160,9 @@ itself, such as an advisory service that is down, cannot be acknowledged.
 
 A `[policy]` rule whose data is missing is not met. By default an advisory with no score, or
 a package whose licence cannot be read, counts as a violation. Set `unrated_advisories` or
-`unknown_licenses` to `"warn"` or `"ignore"` to change that.
+`unknown_licenses` to `"warn"` or `"ignore"` to change that. `max_cvss` and
+`fail_on_severity` are not met either while part of the project is not verified: JSON lists
+them in `policy.incomplete`.
 
 `allowed_licenses` covers everything a lockfile installs, each judged on the version in use.
 Your own path dependencies are exempt. Go, NuGet, pub.dev, JSR and Maven licences cannot be
@@ -168,8 +170,12 @@ read, and neither can those of private registries or git repositories, so all of
 unknown. Hex states only the licence of the release published last. crates.io allows one
 request a second, so expect about a second for each crate.
 
-`DEPENDABLE_FAIL_ON`, `DEPENDABLE_CONCURRENCY`, `DEPENDABLE_NO_VULN` and
-`DEPENDABLE_NO_CACHE` override the file, and flags override both.
+`DEPENDABLE_CONCURRENCY`, `DEPENDABLE_NO_VULN` and `DEPENDABLE_NO_CACHE` override the file in
+every command that looks something up, and `DEPENDABLE_FAIL_ON` does in `check`. Flags override
+both.
+
+Switching vulnerability scanning off does not fail a run, and every format says it was off: in
+JSON, `coverage.complete` is then `false`.
 
 ### Android and other Maven repositories
 
@@ -223,7 +229,7 @@ dependable check --snapshot advisories.json     # the same advisories, no OSV re
 It annotates the pull request and writes a job summary.
 [Its inputs and outputs](.github/actions/dependable-check/README.md). Anywhere else, run
 `dependable check`. `--format` gives `json`, `text` or `sarif`, the last for GitHub's
-Security tab.
+Security tab. Each of them reports broken `[policy]` rules too.
 
 ## Updating
 

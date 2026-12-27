@@ -79,7 +79,7 @@ fn check_format_sarif_emits_a_valid_log() {
     let driver = &runs[0]["tool"]["driver"];
     assert_eq!(driver["name"], "dependable");
     let rules = driver["rules"].as_array().expect("rules");
-    assert_eq!(rules.len(), 5);
+    assert_eq!(rules.len(), 6);
     assert_eq!(rules[0]["id"], "DEP001");
     assert_eq!(rules[1]["id"], "DEP002");
     assert_eq!(rules[2]["id"], "DEP003");

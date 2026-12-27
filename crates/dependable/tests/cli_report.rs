@@ -51,6 +51,26 @@ fn hermetic_tree(name: &str) -> (TempDir, PathBuf, PathBuf) {
     (tmp, dir, config)
 }
 
+/// A CI job that prints the report has its runner read every line of it.
+#[test]
+fn a_report_on_stdout_cannot_control_the_runner() {
+    let (_tmp, dir) = workdir("report_hostile");
+    fs::write(
+        dir.join("package.json"),
+        r###"{"dependencies": {"evil\n::stop-commands::t": "file:x", "##[stop-commands]t": "file:y"}}"###,
+    )
+    .unwrap();
+    let output = run(&["report", dir.to_str().unwrap(), "--no-vuln"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("&#58;:stop-commands::t"), "{stdout}");
+    assert!(stdout.contains("#&#35;[stop-commands]t"), "{stdout}");
+    for line in stdout.lines() {
+        assert!(!line.contains("##["), "{line}");
+        assert!(!line.trim_start().starts_with("::"), "{line}");
+    }
+}
+
 #[test]
 fn report_writes_a_document_to_stdout() {
     let (_tmp, dir, config) = hermetic_tree("report_stdout");
@@ -372,4 +392,33 @@ fn report_on_a_folder_that_declares_nothing_exits_zero() {
     fs::write(dir.join("README.md"), "").expect("write the README");
     let out = run(&["report", dir.to_str().expect("a UTF-8 path")]);
     assert_eq!(out.status.code(), Some(0));
+}
+
+/// A lockfile declares nothing, and installs a great deal.
+#[test]
+fn report_counts_what_a_lockfile_installs() {
+    let (_tmp, dir) = workdir("report_lockfile");
+    fs::write(dir.join("package.json"), "{\"name\": \"app\"}").expect("write the manifest");
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"},
+            "node_modules/a": {"version": "1.0.0"}, "node_modules/b": {"version": "1.0.0"}}}"#,
+    )
+    .expect("write the lockfile");
+    let at = dir.to_str().expect("a UTF-8 path");
+    let out = run(&["report", at, "--no-vuln", "--quiet"]);
+    let html = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{html}");
+    assert!(
+        html.contains("package-lock.json</code> — npm (2 packages installed)"),
+        "{html}"
+    );
+    assert!(html.contains("scanning was off"), "{html}");
+    // Said under `--quiet` too, or the empty sections read as clean ones.
+    assert!(
+        html.contains("Vulnerability scanning was disabled"),
+        "{html}"
+    );
+    let manifests = "<span class=\"n\">1</span><span class=\"k\">manifests</span>";
+    assert!(html.contains(manifests), "{html}");
 }

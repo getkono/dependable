@@ -14,10 +14,8 @@ use rustix::termios::{Winsize, tcsetwinsize};
 /// Far longer than starting or leaving takes: what a UI that does neither costs a run.
 const LIMIT: Duration = Duration::from_secs(20);
 
-/// Start the UI on a terminal of its own, and wait until it has drawn the one project
-/// there is. That project has no dependencies, so nothing is looked up.
-fn start(dir: &tempfile::TempDir) -> (Child, File) {
-    std::fs::write(dir.path().join("package.json"), "{}").expect("write");
+/// Both ends of a terminal.
+fn terminal() -> (OwnedFd, OwnedFd) {
     let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY;
     let screen = openpt(flags | OpenptFlags::CLOEXEC).expect("a pseudo-terminal");
     grantpt(&screen).expect("grantpt");
@@ -30,6 +28,14 @@ fn start(dir: &tempfile::TempDir) -> (Child, File) {
         ws_ypixel: 0,
     };
     tcsetwinsize(&tty, size).expect("a size to draw in");
+    (screen, tty)
+}
+
+/// Start the UI on a terminal of its own, and wait until it has drawn the one project
+/// there is. That project has no dependencies, so nothing is looked up.
+fn start(dir: &tempfile::TempDir) -> (Child, File) {
+    std::fs::write(dir.path().join("package.json"), "{}").expect("write");
+    let (screen, tty) = terminal();
     // `setsid --ctty` makes it the UI's controlling terminal, so that closing it hangs
     // the UI up exactly as closing a window does.
     let child = Command::new("setsid")
@@ -95,4 +101,27 @@ fn a_signal_puts_the_terminal_back() {
     let _ = screen.read_to_end(&mut rest);
     let rest = String::from_utf8_lossy(&rest);
     assert!(rest.contains("\u{1b}[?1049l"), "{rest:?}");
+}
+
+/// The UI resolves the documented variables as every other command does, so one it cannot
+/// understand stops it before it draws.
+#[test]
+fn a_variable_the_ui_cannot_understand_is_an_error() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_screen, tty) = terminal();
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .arg("tui")
+        .arg(dir.path())
+        .env("DEPENDABLE_CONCURRENCY", "many")
+        .env("TERM", "xterm")
+        .stdin(tty.try_clone().expect("dup"))
+        .stdout(tty)
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run dependable")
+        .wait_with_output()
+        .expect("wait");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(stderr.contains("DEPENDABLE_CONCURRENCY"), "{stderr}");
 }

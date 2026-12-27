@@ -1,13 +1,17 @@
 //! Machine-readable text output: one line per dependency.
 
-use super::{ManifestReport, current_display, latest_display, notices, printable, via_note};
+use super::{
+    ManifestReport, current_display, latest_display, notices, path_text, printable, via_note,
+};
 use crate::gate::Verdict;
 
 /// Render each dependency as `STATUS name current latest manifest [ids]`, then each thing
-/// that was not verified as `UNVERIFIED reason package path`.
+/// that was not verified as `UNVERIFIED reason package path`, then each policy finding as
+/// `POLICY-VIOLATION rule package path`. A `-` stands for a package or a path where the line
+/// is about no single one.
 ///
 /// # Errors
-/// Never fails; returns `Result` to match the renderer signature.
+/// When stdout cannot be written.
 pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<()> {
     for report in reports {
         let manifest = super::shown(&report.path);
@@ -15,7 +19,10 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             let ids = if result.current_vulnerabilities.is_empty() {
                 String::new()
             } else {
-                format!("  [{}]", result.current_vulnerabilities.join(","))
+                format!(
+                    "  [{}]",
+                    printable(&result.current_vulnerabilities.join(","))
+                )
             };
             let notices = notices(result);
             let notices = if notices.is_empty() {
@@ -23,7 +30,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             } else {
                 format!("  [{}]", notices.join(","))
             };
-            println!(
+            outln!(
                 "{:<8} {} {} {} {}{}{}{}",
                 result.status.token(),
                 printable(&result.item.name),
@@ -33,7 +40,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 ids,
                 notices,
                 via_note(result)
-            );
+            )?;
         }
     }
     let coverage = &verdict.coverage;
@@ -43,14 +50,36 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
         .iter()
         .map(|(gap, _)| ("ACKNOWLEDGED", gap));
     for (tag, gap) in open.chain(acknowledged) {
-        println!(
+        outln!(
             "{tag} {} {} {}",
             gap.kind.token(),
             gap.package
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |p| printable(&p.name)),
             printable(&gap.path)
-        );
+        )?;
+    }
+    if verdict.scan_off {
+        outln!("UNVERIFIED scanning-off - -")?;
+    }
+    if let Some(policy) = &verdict.policy {
+        for (tag, findings) in [
+            ("POLICY-VIOLATION", &policy.violations),
+            ("POLICY-NOT-EVALUATED", &policy.not_evaluated),
+            ("POLICY-WARNING", &policy.warnings),
+        ] {
+            for finding in findings {
+                outln!(
+                    "{tag} {} {} {}",
+                    finding.rule,
+                    printable(&finding.package),
+                    path_text(&finding.manifest)
+                )?;
+            }
+        }
+        for incomplete in &policy.incomplete {
+            outln!("POLICY-NOT-EVALUATED {} - -", incomplete.rule)?;
+        }
     }
     Ok(())
 }

@@ -695,6 +695,119 @@ fn a_tree_of_a_package_that_is_not_there_is_an_error_naming_it() {
     assert!(stderr.contains("no package named \"nosuch\""), "{stderr}");
 }
 
+/// Fail if `output` holds an escape sequence, or a line a GitHub runner would act on.
+fn assert_inert(output: &str) {
+    assert!(!output.contains('\u{1b}'), "{output:?}");
+    assert!(
+        !output
+            .lines()
+            .any(|line| line.trim_start().starts_with("::") || line.contains("##[")),
+        "{output}"
+    );
+}
+
+/// What a repository calls its packages is printed by every command that reads it, so it
+/// must neither drive the terminal nor give a workflow command to a CI runner.
+#[test]
+fn names_and_constraints_cannot_control_the_terminal_or_the_runner() {
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    std::fs::write(
+        tmp.path().join("package.json"),
+        r###"{"name": "app\n::stop-commands::t", "version": "1\u001b[2J",
+            "dependencies": {"evil\n::stop-commands::t\t\u001b[31m": "1.0\n::error::x",
+                "##[stop-commands]t": "1.0 ##[error]x"}}"###,
+    )
+    .expect("write the manifest");
+    std::fs::write(
+        tmp.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         [dependencies]\n\"evil\\n::stop-commands::t\\u001b\\\\\" = \"1.0\"\n\
+         \"##[stop-commands]t\" = \"1.0\"\n",
+    )
+    .expect("write the manifest");
+    let path = tmp.path().to_str().expect("a UTF-8 path");
+
+    for format in ["table", "text"] {
+        let stdout = run(&["list", path, "--format", format]);
+        assert_inert(&stdout);
+        assert!(
+            stdout.contains(r"evil\n::stop-commands::t\t\u{1b}[31m"),
+            "{stdout}"
+        );
+    }
+    for command in ["list", "tree"] {
+        let stdout = run(&[command, path, "--format", "json"]);
+        assert_inert(&stdout);
+        let document: Value = serde_json::from_str(&stdout).expect("JSON");
+        assert!(
+            document.to_string().contains("\"##[stop-commands]t\""),
+            "the document no longer says what the name is: {stdout}"
+        );
+    }
+    let text = run(&["list", path, "--format", "text"]);
+    for line in text.lines() {
+        assert_eq!(line.split('\t').count(), 9, "{line}");
+    }
+    for format in ["tree", "dot"] {
+        let stdout = run(&["tree", path, "--format", format]);
+        assert_inert(&stdout);
+        assert!(stdout.contains("::stop-commands::t"), "{stdout}");
+    }
+    let dot = run(&["tree", path, "--format", "dot"]);
+    // The backslash that ends the name does not take the closing quote with it.
+    assert!(dot.contains(r#"\\u{1b}\\"];"#), "{dot}");
+}
+
+/// A file name can hold a line break too, and notices name files.
+#[cfg(unix)]
+#[test]
+fn a_file_name_cannot_control_the_runner() {
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    let dir = tmp.path().join("a\n::stop-commands::t\n");
+    std::fs::create_dir(&dir).expect("create the directory");
+    std::fs::write(dir.join("package.json"), "{}").expect("write the manifest");
+    std::fs::write(dir.join("bun.lockb"), "").expect("write the lockfile");
+    std::fs::write(dir.join("Cargo.toml"), "[package]\nname = 1 = 2").expect("write a broken one");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .arg("list")
+        .arg(tmp.path())
+        .env("NO_COLOR", "1")
+        .env_remove("FORCE_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .output()
+        .expect("run dependable");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bun.lockb"), "{stderr}");
+    assert!(stderr.contains("error: parsing "), "{stderr}");
+    assert_inert(&stderr);
+    assert_inert(&String::from_utf8_lossy(&output.stdout));
+}
+
+/// `dependable list | head -1`: the reader has what it wanted and leaves.
+#[test]
+fn a_closed_pipe_is_not_a_failure() {
+    let path = fixture("sample-workspace");
+    let path = path.to_str().expect("a UTF-8 path");
+    for args in [
+        &["list", path][..],
+        &["list", path, "--format", "json"],
+        &["list", path, "--format", "text"],
+        &["tree", path],
+    ] {
+        let (reader, writer) = std::io::pipe().expect("a pipe");
+        drop(reader);
+        let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .expect("run dependable");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+    }
+}
+
 /// A .NET project is named by its file. The build files projects share have no name.
 #[test]
 fn a_dotnet_project_is_named_by_its_file_and_a_shared_file_is_not() {

@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use dependable_fetch::{DependencyGraph, NodeKind, Placement, TreeNode, TreeOptions};
 use owo_colors::Style;
 
-use super::paint;
+use super::{inert_json, paint, printable, write_stdout};
 use serde::Serialize;
 
 use crate::cli::TreeFormat;
@@ -22,27 +22,23 @@ use crate::cli::TreeFormat;
 /// marks so they do not read as members of the workspace being shown.
 ///
 /// # Errors
-/// Propagates serialization errors from the JSON renderer.
+/// Propagates serialization errors from the JSON renderer, and a failure to write stdout.
 pub fn render(
     graph: &DependencyGraph,
     nested: &BTreeMap<usize, PathBuf>,
     format: TreeFormat,
     opts: &TreeOptions,
 ) -> anyhow::Result<()> {
-    match format {
-        TreeFormat::Tree => {
-            print!("{}", ascii(graph, nested, opts));
-            Ok(())
-        }
-        TreeFormat::Json => {
-            println!("{}", json(graph, nested, opts)?);
-            Ok(())
-        }
-        TreeFormat::Dot => {
-            print!("{}", dot(graph, nested, opts));
-            Ok(())
-        }
+    let mut text = match format {
+        TreeFormat::Tree => ascii(graph, nested, opts),
+        TreeFormat::Json => inert_json(&json(graph, nested, opts)?),
+        TreeFormat::Dot => dot(graph, nested, opts),
+    };
+    if !text.ends_with('\n') {
+        text.push('\n');
     }
+    write_stdout(format_args!("{text}"))?;
+    Ok(())
 }
 
 /// A nested root's directory as every format spells it: its components joined by
@@ -166,7 +162,7 @@ fn label(graph: &DependencyGraph, nested: &BTreeMap<usize, PathBuf>, node: &Tree
     if collapsed(node) {
         style = style.dimmed();
     }
-    paint(&text, style)
+    paint(&printable(&text), style)
 }
 
 /// Whether a node's dependencies are shown somewhere other than beneath it.
@@ -338,7 +334,8 @@ fn dot(graph: &DependencyGraph, nested: &BTreeMap<usize, PathBuf>, opts: &TreeOp
         if let Some(dir) = nested.get(&orig) {
             let _ = write!(label, " (workspace: {})", root_text(dir));
         }
-        let escaped = label.replace('"', "\\\"");
+        // Backslashes too, or one at the end of a name would take the closing quote.
+        let escaped = printable(&label).replace('\\', "\\\\").replace('"', "\\\"");
         let attrs = match n.kind {
             NodeKind::Workspace => ", style=filled, fillcolor=\"#a6d8ff\"",
             NodeKind::Git => ", style=filled, fillcolor=\"#e6ccff\"",

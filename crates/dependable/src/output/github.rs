@@ -38,8 +38,10 @@ use dependable_fetch::core::result::Advisory;
 use dependable_fetch::{CheckResult, DependencyStatus, Ecosystem, PackageSource};
 
 use crate::cli::AnnotationMode;
-use crate::gate::Verdict;
-use crate::output::{ManifestReport, Summary, current_display, latest_display, via_note};
+use crate::gate::{PolicyFinding, PolicyReport, Verdict};
+use crate::output::{
+    ManifestReport, Summary, current_display, latest_display, printable, via_note,
+};
 
 /// How many annotations of one level are emitted before the rest are elided.
 ///
@@ -139,6 +141,9 @@ struct Finding<'a> {
     /// The manifest's ecosystem, which decides why an `Undetermined` result
     /// could not be checked.
     ecosystem: Ecosystem,
+    /// What to call the result. Its own status, unless its advisories are all accepted and
+    /// it is behind too: then how far behind.
+    status: DependencyStatus,
 }
 
 impl Finding<'_> {
@@ -164,7 +169,8 @@ impl Finding<'_> {
 
 /// Escape a workflow-command **message** (everything after `::`).
 ///
-/// `%`, CR and LF only — `:` and `,` are left alone, because a message is
+/// `%`, CR, LF and the control characters [`printable`] escapes, which the runner has no
+/// spelling for. `:` and `,` are left alone, because a message is
 /// terminated by end-of-line, not by a delimiter. Advisory summaries routinely
 /// contain both, and escaping them here would render literal `%3A`/`%2C` in the
 /// annotation.
@@ -180,7 +186,7 @@ fn escape_data(value: &str) -> String {
             '%' => out.push_str("%25"),
             '\r' => out.push_str("%0D"),
             '\n' => out.push_str("%0A"),
-            other => out.push(other),
+            other => out.push_str(&printable(other.encode_utf8(&mut [0; 4]))),
         }
     }
     out
@@ -202,7 +208,7 @@ fn escape_property(value: &str) -> String {
             '\n' => out.push_str("%0A"),
             ':' => out.push_str("%3A"),
             ',' => out.push_str("%2C"),
-            other => out.push(other),
+            other => out.push_str(&printable(other.encode_utf8(&mut [0; 4]))),
         }
     }
     out
@@ -273,8 +279,11 @@ fn group<'a>(
             .clone()
             .unwrap_or_else(|| report.path.display().to_string());
         for result in &report.results {
+            let behind = verdict.accepted_but_behind(result, report.ecosystem);
             let level = match level_of(&result.status) {
-                // An accepted advisory does not fail the run.
+                // An accepted advisory does not fail the run, and does not excuse being
+                // out of date.
+                Some(Level::Error) if behind.is_some() => Level::Warning,
                 Some(Level::Error) if !verdict.is_vulnerable(result) => Level::Notice,
                 Some(level) => level,
                 None if !super::notices(result).is_empty() => Level::Notice,
@@ -290,6 +299,7 @@ fn group<'a>(
                 file: file.clone(),
                 manifest: manifest.clone(),
                 ecosystem: report.ecosystem,
+                status: behind.unwrap_or_else(|| result.status.clone()),
             });
         }
     }
@@ -349,8 +359,8 @@ fn cmp_warning(a: &Finding<'_>, b: &Finding<'_>) -> Ordering {
             _ => 1,
         }
     }
-    rank(&a.result.status)
-        .cmp(&rank(&b.result.status))
+    rank(&a.status)
+        .cmp(&rank(&b.status))
         .then_with(|| cmp_location(a, b))
 }
 
@@ -406,9 +416,14 @@ fn message(finding: &Finding<'_>, level: Level) -> String {
             text
         }
         Level::Warning => format!(
-            "{name} {current} is {}; latest is {}",
-            result.status.label(),
-            latest_display(result)
+            "{name} {current} is {}; latest is {}{}",
+            finding.status.label(),
+            latest_display(result),
+            if result.status == DependencyStatus::Vulnerable {
+                " (its advisories are accepted)"
+            } else {
+                ""
+            }
         ),
         Level::Notice => match &result.status {
             DependencyStatus::Error(why) => format!("{name} could not be checked: {why}"),
@@ -588,16 +603,22 @@ pub fn annotations(
         };
         let findings = &grouped[slot];
         let total = leading.len() + findings.len();
+        let mut policy = verdict.policy.as_ref().map_or_else(Vec::new, |policy| {
+            policy_annotations(policy, level, workspace, cwd)
+        });
+        // They share the level's cap, and up to half of it is kept for them: each is a
+        // reason of its own for the run to fail.
+        let cap = MAX_ANNOTATIONS_PER_LEVEL - policy.len().min(POLICY_ANNOTATIONS);
         let mut emitted = 0;
         for line in leading {
-            if emitted == MAX_ANNOTATIONS_PER_LEVEL {
+            if emitted == cap {
                 break;
             }
             lines.push(line);
             emitted += 1;
         }
         for finding in findings {
-            if emitted == MAX_ANNOTATIONS_PER_LEVEL {
+            if emitted == cap {
                 break;
             }
             lines.push(command(finding, level));
@@ -606,28 +627,135 @@ pub fn annotations(
         if total > emitted {
             lines.push(elision(level, total - emitted));
         }
+        let room = MAX_ANNOTATIONS_PER_LEVEL - emitted;
+        let omitted = policy.len().saturating_sub(room);
+        policy.truncate(room);
+        lines.extend(policy);
+        if omitted > 0 {
+            lines.push(format!(
+                "dependable: {omitted} more policy findings not annotated; see the job \
+                     summary."
+            ));
+        }
     }
     lines
 }
 
-/// Make `text` safe inside a Markdown table cell.
+/// How many annotations of one level are kept for the policy, however full the level is.
+const POLICY_ANNOTATIONS: usize = 5;
+
+/// The workflow commands for what the policy decided at `level`.
+fn policy_annotations(
+    policy: &PolicyReport,
+    level: Level,
+    workspace: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Vec<String> {
+    let groups = match level {
+        Level::Error => vec![
+            (&policy.violations, "dependable: policy violation"),
+            (&policy.not_evaluated, "dependable: policy not evaluated"),
+        ],
+        Level::Warning => vec![(&policy.warnings, "dependable: policy warning")],
+        Level::Notice => Vec::new(),
+    };
+    let one = |entry: &PolicyFinding, title: &str| {
+        let mut properties = Vec::new();
+        let mut body = format!("{}: {}: {}", entry.rule, versioned(entry), entry.message);
+        if let Some(file) = relative_file(&entry.manifest, workspace, cwd) {
+            properties.push(format!("file={}", escape_property(&file)));
+            if let Some(line) = entry.line {
+                properties.push(format!("line={line}"));
+                properties.push(format!("endLine={line}"));
+            }
+        } else {
+            body = format!("{} — {body}", super::shown(&entry.manifest));
+        }
+        properties.push(format!("title={}", escape_property(title)));
+        format!(
+            "::{} {}::{}",
+            level.token(),
+            properties.join(","),
+            escape_data(&body)
+        )
+    };
+    // First, because it is about the whole project and there are at most two.
+    let incomplete = policy
+        .incomplete
+        .iter()
+        .filter(|_| level == Level::Error)
+        .map(|entry| {
+            format!(
+                "::{} title={}::{}",
+                level.token(),
+                escape_property("dependable: policy not evaluated in full"),
+                escape_data(&format!("{}: {}", entry.rule, entry.message))
+            )
+        });
+    let findings = groups
+        .into_iter()
+        .flat_map(|(entries, title)| entries.iter().map(move |entry| one(entry, title)));
+    incomplete.chain(findings).collect()
+}
+
+/// `package 1.2.3`, or the name alone where no version is known.
+fn versioned(entry: &PolicyFinding) -> String {
+    match &entry.version {
+        Some(version) => format!("{} {version}", entry.package),
+        None => entry.package.clone(),
+    }
+}
+
+/// `text` as it can stand inside a code span in a Markdown table cell: on one line, with no
+/// backtick to end the span and no unescaped `|` to end the cell.
 fn cell(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
+            // After a backslash, the one that escapes the `|` would be escaped itself.
+            '|' if out.ends_with('\\') => out.push_str(" \\|"),
             '|' => out.push_str("\\|"),
             '\r' | '\n' => out.push(' '),
-            other => out.push(other),
+            '`' => {}
+            other => out.push_str(&printable(other.encode_utf8(&mut [0; 4]))),
         }
     }
     out
 }
 
-/// A table cell wrapped in backticks, with any backtick in the content dropped
-/// so the wrapping cannot be broken from inside.
+/// A table cell holding text from a registry, an advisory or a manifest.
+///
+/// Always a code span: in it a link, an image, HTML and an `@mention` are only text. As
+/// Markdown, the author of a package could put a link of their own under this tool's name.
 fn code_cell(text: &str) -> String {
-    let inner: String = cell(text).chars().filter(|ch| *ch != '`').collect();
-    format!("`{inner}`")
+    let inner = cell(text);
+    match inner.trim() {
+        "" => "—".to_owned(),
+        inner => format!("`{inner}`"),
+    }
+}
+
+/// `url` as the target of a Markdown link, or `None` when it is not a web address. Whatever
+/// could end the target, or the table cell, is percent-encoded.
+fn link_target(url: &str) -> Option<String> {
+    let url = url.trim();
+    let web = ["https://", "http://"].iter().any(|scheme| {
+        url.get(..scheme.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+    });
+    web.then(|| {
+        let mut out = String::with_capacity(url.len());
+        for ch in url.chars() {
+            if ch.is_ascii_graphic() && !"()<>|\\`\"".contains(ch) {
+                out.push(ch);
+            } else {
+                for byte in ch.encode_utf8(&mut [0; 4]).bytes() {
+                    let _ = write!(out, "%{byte:02X}");
+                }
+            }
+        }
+        out
+    })
 }
 
 /// One Markdown table, kept structured so truncation can drop whole rows.
@@ -668,6 +796,28 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
+/// The tally of `reports` under the statuses the tables below it give them, and how many
+/// dependencies are current but have accepted advisories. As [`group`] has it, a dependency
+/// whose advisories are all accepted is not vulnerable, and may be outdated.
+fn judged(reports: &[ManifestReport], verdict: &Verdict) -> (Summary, usize) {
+    let mut summary = Summary::of(reports);
+    let mut accepted = 0;
+    for report in reports {
+        for result in &report.results {
+            if result.status != DependencyStatus::Vulnerable || verdict.is_vulnerable(result) {
+                continue;
+            }
+            summary.vulnerable -= 1;
+            match verdict.accepted_but_behind(result, report.ecosystem) {
+                Some(DependencyStatus::Outdated) => summary.outdated += 1,
+                Some(_) => summary.update_available += 1,
+                None => accepted += 1,
+            }
+        }
+    }
+    (summary, accepted)
+}
+
 /// The totals line, from the same [`Summary`] the table renderer uses.
 ///
 /// `undetermined` is carried here for the same reason [`crate::output::table`]
@@ -680,16 +830,28 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 /// The clause appears only when the count is non-zero. A run with no
 /// undetermined row has nothing to disclaim, and leaving its line exactly as it
 /// was keeps every such run's job summary byte-identical to before.
-fn totals(summary: &Summary) -> String {
+///
+/// So does the clause for accepted advisories, which [`judged`] counts.
+fn totals(summary: &Summary, accepted: usize, scan_off: bool) -> String {
+    let accepted = if accepted == 0 {
+        String::new()
+    } else {
+        format!(", {accepted} with accepted advisories")
+    };
     let undetermined = if summary.undetermined == 0 {
         String::new()
     } else {
         format!(", {} undetermined", summary.undetermined)
     };
+    // A zero would say that none was found.
+    let vulnerable = if scan_off {
+        "vulnerabilities not looked for".to_owned()
+    } else {
+        format!("{} vulnerable", summary.vulnerable)
+    };
     format!(
-        "{} checked — {} vulnerable, {} outdated, {}{undetermined}, {} up to date.",
+        "{} checked — {vulnerable}{accepted}, {} outdated, {}{undetermined}, {} up to date.",
         counted(summary.total, "dependency", "dependencies"),
-        summary.vulnerable,
         summary.outdated + summary.update_available,
         counted(summary.error, "error", "errors"),
         summary.up_to_date + summary.patch_available
@@ -791,20 +953,72 @@ fn verdict_block(verdict: &Verdict) -> String {
 }
 
 /// The advisory cell: a Markdown link where there is a canonical page, else the
-/// bare advisory IDs.
+/// advisory's title or the bare IDs.
 fn advisory_cell(result: &CheckResult) -> String {
-    if let Some(advisory) = top_advisory(result) {
-        let title = cell(advisory.title());
-        return match advisory.advisory_url() {
-            Some(url) => format!("[{title}]({})", cell(url)),
-            None => title,
-        };
+    let Some(advisory) = top_advisory(result) else {
+        return code_cell(&result.current_vulnerabilities.join(", "));
+    };
+    // An advisory with an empty title still has an ID to link.
+    let title = Some(advisory.title()).filter(|title| !cell(title).trim().is_empty());
+    let title = code_cell(title.unwrap_or(&advisory.id));
+    match advisory.advisory_url().and_then(link_target) {
+        Some(url) => format!("[{title}]({url})"),
+        None => title,
     }
-    if result.current_vulnerabilities.is_empty() {
-        "—".to_string()
-    } else {
-        cell(&result.current_vulnerabilities.join(", "))
-    }
+}
+
+/// The table of what the policy decided, or `None` when it found nothing to report.
+fn policy_table(
+    policy: &PolicyReport,
+    workspace: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<Table> {
+    let incomplete = policy.incomplete.iter().map(|entry| {
+        format!(
+            "| not evaluated in full | {} | — | — | {} |",
+            code_cell(entry.rule),
+            code_cell(entry.message)
+        )
+    });
+    let findings = [
+        ("violation", &policy.violations),
+        ("not evaluated", &policy.not_evaluated),
+        ("warning", &policy.warnings),
+    ]
+    .into_iter()
+    .flat_map(|(what, entries)| entries.iter().map(move |entry| (what, entry)))
+    .map(|(what, entry)| {
+        let manifest = relative_file(&entry.manifest, workspace, cwd)
+            .unwrap_or_else(|| super::shown(&entry.manifest));
+        format!(
+            "| {what} | {} | {} | {} | {} |",
+            code_cell(entry.rule),
+            code_cell(&versioned(entry)),
+            code_cell(&manifest),
+            code_cell(&entry.message)
+        )
+    });
+    // The most general first, so that the row cap cannot drop it.
+    let rows: Vec<String> = incomplete.chain(findings).collect();
+    let total = rows.len();
+    (total > 0).then(|| Table {
+        heading: format!("### Policy ({total})"),
+        columns: "| Result | Rule | Package | Manifest | Why |",
+        divider: "| --- | --- | --- | --- | --- |",
+        notes: (total > MAX_ROWS_PER_TABLE)
+            .then(|| not_shown(total))
+            .into_iter()
+            .collect(),
+        rows: rows.into_iter().take(MAX_ROWS_PER_TABLE).collect(),
+    })
+}
+
+/// The note under a table that had more than [`MAX_ROWS_PER_TABLE`] rows.
+fn not_shown(total: usize) -> String {
+    format!(
+        "_… {} more not shown (at most {MAX_ROWS_PER_TABLE} rows per table)._",
+        total - MAX_ROWS_PER_TABLE
+    )
 }
 
 /// Build the three tables, already ordered and row-capped.
@@ -859,15 +1073,15 @@ fn tables(grouped: &[Vec<Finding<'_>>; 3]) -> Vec<Table> {
                         "| {package} | {manifest} | {} | {} | {} |",
                         code_cell(&current_display(result)),
                         code_cell(&latest_display(result)),
-                        cell(result.status.label()),
+                        cell(finding.status.label()),
                     ),
                     Level::Notice => format!(
                         "| {package} | {manifest} | {} |",
                         match &result.status {
-                            DependencyStatus::Error(why) => cell(why),
+                            DependencyStatus::Error(why) => code_cell(why),
                             DependencyStatus::Undetermined => cell(result.status.label()),
                             DependencyStatus::Vulnerable => cell("advisories accepted"),
-                            _ => cell(&super::notices(result).join(", ")),
+                            _ => code_cell(&super::notices(result).join(", ")),
                         }
                     ),
                 }
@@ -876,15 +1090,11 @@ fn tables(grouped: &[Vec<Finding<'_>>; 3]) -> Vec<Table> {
 
         let mut notes = Vec::new();
         if findings.len() > MAX_ROWS_PER_TABLE {
-            notes.push(format!(
-                "_… {} more not shown (at most {MAX_ROWS_PER_TABLE} rows per table)._",
-                findings.len() - MAX_ROWS_PER_TABLE
-            ));
+            notes.push(not_shown(findings.len()));
         }
         if findings.len() > MAX_ANNOTATIONS_PER_LEVEL {
             notes.push(format!(
-                "_{} of these were not annotated: GitHub renders at most {MAX_ANNOTATIONS_PER_LEVEL} {} annotations per step._",
-                findings.len() - MAX_ANNOTATIONS_PER_LEVEL,
+                "_Not all of these were annotated: GitHub renders at most {MAX_ANNOTATIONS_PER_LEVEL} {} annotations per step._",
                 level.token()
             ));
         }
@@ -933,14 +1143,26 @@ pub fn summary_markdown(
     cwd: Option<&Path>,
 ) -> String {
     let grouped = group(reports, verdict, workspace, cwd);
-    let summary = Summary::of(reports);
+    let (summary, accepted) = judged(reports, verdict);
+    let scanning = if verdict.scan_off {
+        "**Vulnerability scanning was off for this run.** Nothing below says whether a \
+         dependency has a known vulnerability.\n\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "## dependable\n\n{}\n\n{}{}",
-        totals(&summary),
+        "## dependable\n\n{}\n\n{scanning}{}{}",
+        totals(&summary, accepted, verdict.scan_off),
         verdict_block(verdict),
         caveats(reports, &summary, workspace, cwd)
     );
-    let tables = tables(&grouped);
+    // First, so that it is the last to be cut for size.
+    let policy = verdict.policy.as_ref();
+    let tables: Vec<Table> = policy
+        .and_then(|policy| policy_table(policy, workspace, cwd))
+        .into_iter()
+        .chain(tables(&grouped))
+        .collect();
 
     if tables.is_empty() {
         // An empty summary is indistinguishable from a step that never ran, so
@@ -956,7 +1178,12 @@ pub fn summary_markdown(
             && summary.manifests_unread == 0
             && verdict.unverified().is_empty()
         {
-            format!("{head}No outdated or vulnerable dependencies found.\n\n")
+            let found = if verdict.scan_off {
+                "outdated"
+            } else {
+                "outdated or vulnerable"
+            };
+            format!("{head}No {found} dependencies found.\n\n")
         } else {
             head
         };
@@ -1017,7 +1244,7 @@ fn write_summary(
     let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => file,
         Err(why) => {
-            eprintln!("warning: could not write GitHub step summary: {why}");
+            errln!("warning: could not write GitHub step summary: {why}");
             return;
         }
     };
@@ -1031,11 +1258,11 @@ fn write_summary(
 
     let markdown = summary_markdown(reports, verdict, budget, workspace, cwd);
     if markdown.is_empty() {
-        eprintln!("warning: GitHub step summary is at its size limit; nothing written");
+        errln!("warning: GitHub step summary is at its size limit; nothing written");
         return;
     }
     if let Err(why) = file.write_all(markdown.as_bytes()) {
-        eprintln!("warning: could not write GitHub step summary: {why}");
+        errln!("warning: could not write GitHub step summary: {why}");
     }
 }
 
@@ -1379,7 +1606,7 @@ mod tests {
             vec![CheckResult::new(item("a", 1), DependencyStatus::UpToDate)],
         )];
         assert_eq!(
-            totals(&Summary::of(&clean)),
+            totals(&Summary::of(&clean), 0, false),
             "1 dependency checked — 0 vulnerable, 0 outdated, 0 errors, 1 up to date."
         );
 
@@ -1391,7 +1618,7 @@ mod tests {
             ],
         )];
         assert_eq!(
-            totals(&Summary::of(&unknown)),
+            totals(&Summary::of(&unknown), 0, false),
             "2 dependencies checked — 0 vulnerable, 0 outdated, 0 errors, 1 undetermined, \
              1 up to date."
         );
@@ -1408,7 +1635,7 @@ mod tests {
                 CheckResult::new(item("b", 2), DependencyStatus::UpToDate),
             ],
         )];
-        let line = totals(&Summary::of(&reports));
+        let line = totals(&Summary::of(&reports), 0, false);
         assert!(line.contains("1 undetermined"), "{line}");
         assert!(line.contains("0 errors"), "{line}");
     }
@@ -1436,7 +1663,7 @@ mod tests {
             markdown.contains("### Not checked, or worth a look (1)"),
             "{markdown}"
         );
-        assert!(markdown.contains("[serde: use after free, plus a comma](https://osv.dev/x)"));
+        assert!(markdown.contains("[`serde: use after free, plus a comma`](https://osv.dev/x)"));
         assert!(markdown.contains("critical (9.8)"));
         assert!(markdown.contains("`2.0.0`"));
     }
@@ -1489,6 +1716,88 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Everything in the summary that a registry wrote is only text there.
+    #[test]
+    fn registry_text_is_not_markdown() {
+        let hostile = "[Fix now](https://evil.example) ![x](https://evil.example/x.png) \
+                       <img src=x> `<b>` a\\|b @someone";
+        let mut noted = CheckResult::new(item("noted", 1), DependencyStatus::UpToDate);
+        noted.withdrawn = Some(format!("deprecated: {hostile}"));
+        let failed = CheckResult::new(item("failed", 2), DependencyStatus::Error(hostile.into()));
+        let mut bad = vulnerable("bad", 3, 9.0);
+        bad.advisories = vec![
+            Advisory::new("GHSA-bad")
+                .with_summary(hostile)
+                .with_severity(AdvisorySeverity::from_score(9.0))
+                .with_references(vec![AdvisoryReference::new(
+                    ReferenceKind::Advisory,
+                    "https://osv.dev/x) [y](https://evil.example",
+                )]),
+        ];
+        let reports = vec![report("/w/Cargo.toml", vec![noted, failed, bad])];
+        let markdown = summary_markdown(&reports, &Verdict::default(), SUMMARY_LIMIT, None, None);
+
+        // What is left once every code span is taken out is what Markdown would act on.
+        let live: String = markdown.split('`').step_by(2).collect();
+        let rows: Vec<&str> = markdown.lines().filter(|l| l.starts_with("| `")).collect();
+        assert_eq!(rows.len(), 3, "{markdown}");
+        assert!(!live.contains("](https://evil"), "{live}");
+        assert!(!live.contains('<') && !live.contains('@'), "{live}");
+        assert!(!live.contains("!["), "{live}");
+        assert!(
+            live.contains("](https://osv.dev/x%29%20[y]%28https://evil.example)"),
+            "{live}"
+        );
+        assert!(
+            markdown.contains("[Fix now](https://evil.example)"),
+            "{markdown}"
+        );
+        for row in rows {
+            let cells = row.replace("\\|", "").matches('|').count();
+            assert!(cells == 4 || cells == 7, "{row}");
+        }
+    }
+
+    #[test]
+    fn only_a_web_address_is_linked() {
+        assert_eq!(link_target("javascript:alert(1)"), None);
+        assert_eq!(
+            link_target("https://osv.dev/a_b").as_deref(),
+            Some("https://osv.dev/a_b")
+        );
+    }
+
+    /// A policy with many violations takes no more than half the level, and is told of.
+    #[test]
+    fn policy_annotations_share_the_cap_of_their_level() {
+        let finding = |i: usize| PolicyFinding {
+            rule: "denied_packages",
+            package: format!("denied{i}"),
+            version: None,
+            manifest: PathBuf::from("/w/Cargo.toml"),
+            ecosystem: Ecosystem::Rust,
+            message: "listed".to_owned(),
+            line: Some(i),
+        };
+        let verdict = Verdict {
+            policy: Some(PolicyReport {
+                violations: (1..=7).map(finding).collect(),
+                ..PolicyReport::default()
+            }),
+            ..Verdict::default()
+        };
+        let results = (0..12).map(|i| vulnerable(&format!("p{i:02}"), i, 9.0));
+        let reports = vec![report("/w/Cargo.toml", results.collect())];
+        let lines = annotations(&reports, &verdict, Some(&workspace()), None);
+        let errors: Vec<_> = lines.iter().filter(|l| l.starts_with("::error")).collect();
+        assert_eq!(errors.len(), MAX_ANNOTATIONS_PER_LEVEL, "{lines:?}");
+        let policy = errors.iter().filter(|l| l.contains("policy violation"));
+        assert_eq!(policy.count(), POLICY_ANNOTATIONS, "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("7 more vulnerable")));
+        assert!(lines.iter().any(|l| l.contains("2 more policy findings")));
+        assert!(errors[9].contains("file=Cargo.toml,line=5"), "{lines:?}");
     }
 
     #[test]

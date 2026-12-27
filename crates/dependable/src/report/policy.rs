@@ -290,8 +290,14 @@ pub struct PolicyOutcome {
 /// One rule that could not be applied to one package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unmeasured {
+    /// The rule.
+    pub rule: Rule,
     /// The file the package is in.
     pub manifest: PathBuf,
+    /// That file's ecosystem.
+    pub ecosystem: Ecosystem,
+    /// The line that states the version, counted from one, where the file has one.
+    pub line: Option<usize>,
     /// The package.
     pub package: String,
     /// Which rule, and what was missing.
@@ -474,6 +480,8 @@ pub struct Finding {
     pub rule: Rule,
     /// The manifest the dependency was declared in.
     pub manifest: PathBuf,
+    /// The line that states the version, counted from one, where the file has one.
+    pub line: Option<usize>,
     /// The manifest's ecosystem.
     pub ecosystem: Ecosystem,
     /// The dependency's name.
@@ -497,17 +505,24 @@ impl Finding {
             Some(version) => format!("{} {version}", self.package),
             None => self.package.clone(),
         };
-        let mut line = format!(
+        format!(
             "{:<18}{package} ({}): {}",
             self.rule.token(),
             self.manifest.display(),
-            self.detail_text()
-        );
+            self.explanation()
+        )
+    }
+
+    /// What tripped the rule, and the reason the policy gives for it, without naming the
+    /// rule or the dependency.
+    #[must_use]
+    pub fn explanation(&self) -> String {
+        let mut text = self.detail_text();
         if let Some(reason) = &self.reason {
-            line.push_str(" — ");
-            line.push_str(reason);
+            text.push_str(" — ");
+            text.push_str(reason);
         }
-        line
+        text
     }
 
     fn detail_text(&self) -> String {
@@ -624,11 +639,16 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
             outcome.evaluated += 1;
             let name = result.item.name.as_str();
             let current = current_version(result);
+            let line = result
+                .item
+                .has_position()
+                .then(|| result.item.version_line + 1);
             let mut push = |level: Level, rule: Rule, detail: Detail, reason: Option<String>| {
                 outcome.findings.push(Finding {
                     level,
                     rule,
                     manifest: manifest.path.clone(),
+                    line,
                     ecosystem,
                     package: name.to_string(),
                     current: current.clone(),
@@ -661,7 +681,10 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                     .and_then(|version| is_below(version, &entry.min_version, ecosystem));
                 let Some(below) = below else {
                     unmeasured.push(Unmeasured {
+                        rule: Rule::MinimumVersion,
                         manifest: manifest.path.clone(),
+                        ecosystem,
+                        line,
                         package: name.to_owned(),
                         why: no_floor(current.as_deref(), &entry.min_version),
                     });
@@ -690,7 +713,10 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 };
                 if !known(result.latest_available.as_deref()) || !known(current.as_deref()) {
                     unmeasured.push(Unmeasured {
+                        rule: Rule::MaxMajorBehind,
                         manifest: manifest.path.clone(),
+                        ecosystem,
+                        line,
                         package: name.to_owned(),
                         why: "`max_major_behind`: the version in use or the newest one is unknown"
                             .to_owned(),
@@ -889,7 +915,10 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                         entry.reason.clone(),
                     )),
                     None => unmeasured.push(Unmeasured {
+                        rule: Rule::MinimumVersion,
                         manifest: manifest.path.clone(),
+                        ecosystem: manifest.ecosystem,
+                        line: None,
                         package: name.clone(),
                         why: no_floor(version.as_deref(), &entry.min_version),
                     }),
@@ -919,6 +948,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                         level,
                         rule,
                         manifest: manifest.path.clone(),
+                        line: None,
                         ecosystem: manifest.ecosystem,
                         package: name.clone(),
                         current: version.clone(),

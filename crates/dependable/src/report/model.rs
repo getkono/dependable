@@ -11,7 +11,7 @@ use dependable_fetch::InstalledPackage;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::gate::{Accepted, Unverified};
+use crate::gate::{Accepted, PolicyReport, Unverified};
 use crate::report::error::ReportError;
 
 /// Everything a renderer needs to produce a report for one project tree.
@@ -31,6 +31,10 @@ pub struct Report {
     pub unverified: Vec<Unverified>,
     /// The findings the project accepts for now.
     pub accepted: Vec<Accepted>,
+    /// What the policy decided. `None` when none applied.
+    pub policy: Option<PolicyReport>,
+    /// Vulnerability scanning was switched off, so the absence of advisories means nothing.
+    pub scan_off: bool,
 }
 
 impl Report {
@@ -52,6 +56,8 @@ impl Report {
             manifests: Vec::new(),
             unverified: Vec::new(),
             accepted: Vec::new(),
+            policy: None,
+            scan_off: false,
         }
     }
 
@@ -99,6 +105,8 @@ pub struct ManifestResults {
     /// For a lockfile, every package it installs.
     /// [`Self::results`] has only those worth a row.
     pub installed: Vec<InstalledPackage>,
+    /// For a lockfile, how many packages it installs. `None` for a manifest.
+    pub locked_packages: Option<usize>,
 }
 
 impl ManifestResults {
@@ -111,7 +119,15 @@ impl ManifestResults {
             results,
             dependencies_unread: false,
             installed: Vec::new(),
+            locked_packages: None,
         }
+    }
+
+    /// Record that this is a lockfile, and how many packages it installs.
+    #[must_use]
+    pub fn with_locked_packages(mut self, packages: Option<usize>) -> Self {
+        self.locked_packages = packages;
+        self
     }
 
     /// Record whether this manifest's dependency list went unread.

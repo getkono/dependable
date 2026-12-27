@@ -13,7 +13,7 @@ use crate::gate::Verdict;
 /// Render all reports as tables, with a combined totals line for multi-manifest runs.
 ///
 /// # Errors
-/// Never fails; returns `Result` to match the renderer signature.
+/// When stdout cannot be written.
 pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> anyhow::Result<()> {
     // `--quiet` means "only the exit code matters" (CI use): print nothing.
     if quiet {
@@ -21,35 +21,39 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> any
     }
     for (i, report) in reports.iter().enumerate() {
         if i > 0 {
-            println!();
+            outln!()?;
         }
-        render_one(report);
+        render_one(report, verdict)?;
     }
     let summary = Summary::of(reports);
     if summary.manifests > 1 {
-        println!();
+        outln!()?;
         // The scope of the rollup, said out loud: how many manifests it spans and
         // how many distinct packages they actually depend on. The totals that
         // follow stay per-declaration, because that is what there is to act on.
-        print!(
-            "Overall ({}, {}) — ",
+        outln!(
+            "Overall ({}, {}) — {}",
             counted(summary.manifests, "manifest", "manifests"),
-            counted(summary.unique_packages, "unique package", "unique packages")
-        );
-        print_totals(&summary);
+            counted(summary.unique_packages, "unique package", "unique packages"),
+            totals(&summary)
+        )?;
     }
-    println!();
-    println!("{}", coverage_line(verdict));
+    outln!()?;
+    outln!("{}", coverage_line(verdict))?;
     Ok(())
 }
 
 /// The one line that says how much of the project the results above cover.
 fn coverage_line(verdict: &Verdict) -> String {
     let coverage = &verdict.coverage;
-    let mut line = format!(
-        "Verified {} against known advisories",
-        counted(coverage.verified(), "package", "packages")
-    );
+    let mut line = if verdict.scan_off {
+        "Vulnerability scanning was off, so nothing was compared with known advisories".to_owned()
+    } else {
+        format!(
+            "Verified {} against known advisories",
+            counted(coverage.verified(), "package", "packages")
+        )
+    };
     let open = coverage.gaps().len();
     if open > 0 {
         let open = format!("{open} NOT verified, listed on stderr");
@@ -59,6 +63,17 @@ fn coverage_line(verdict: &Verdict) -> String {
     let acknowledged = coverage.acknowledged().len();
     if acknowledged > 0 {
         line.push_str(&format!("; {acknowledged} acknowledged as unverified"));
+    }
+    if let Some(policy) = verdict.policy.as_ref().filter(|policy| !policy.passed) {
+        let broken = match policy.violations.len() {
+            0 => "policy NOT evaluated in full, explained on stderr".to_owned(),
+            n => {
+                let broken = counted(n, "violation", "violations");
+                format!("policy NOT met ({broken}), explained on stderr")
+            }
+        };
+        line.push_str("; ");
+        line.push_str(&paint(&broken, Style::new().red().bold()));
     }
     if let Some(data) = &verdict.advisory_data {
         line.push_str(&format!(
@@ -75,7 +90,7 @@ fn coverage_line(verdict: &Verdict) -> String {
     line
 }
 
-fn render_one(report: &ManifestReport) {
+fn render_one(report: &ManifestReport, verdict: &Verdict) -> std::io::Result<()> {
     if let Some(packages) = report.locked_packages {
         return render_lockfile(report, packages);
     }
@@ -89,12 +104,12 @@ fn render_one(report: &ManifestReport) {
     } else {
         format!("{count} dependenc{}", if count == 1 { "y" } else { "ies" })
     };
-    println!(
+    outln!(
         "{} — {} ({scope})",
-        paint(&super::shown(&report.path), Style::new().bold()),
+        paint(&printable(&super::shown(&report.path)), Style::new().bold()),
         report.ecosystem.display_name(),
-    );
-    println!();
+    )?;
+    outln!()?;
 
     let rows: Vec<(String, String, String, &CheckResult)> = report
         .results
@@ -117,38 +132,42 @@ fn render_one(report: &ManifestReport) {
         "{:<wp$}  {:<wc$}  {:<wl$}  Status",
         "Package", "Current", "Latest"
     );
-    println!("{}", paint(&header, Style::new().bold()));
+    outln!("{}", paint(&header, Style::new().bold()))?;
     for (name, current, latest, result) in &rows {
-        println!(
+        outln!(
             "{:<wp$}  {:<wc$}  {:<wl$}  {}",
             name,
             current,
             latest,
-            status_cell(result)
-        );
+            status_cell(
+                result,
+                verdict.accepted_but_behind(result, report.ecosystem)
+            )
+        )?;
     }
-    println!();
-    print_totals(&Summary::of(std::slice::from_ref(report)));
+    outln!()?;
+    outln!("{}", totals(&Summary::of(std::slice::from_ref(report))))
 }
 
 /// A lockfile's rows are only its vulnerable packages, so the heading says how many
 /// were looked at and each row says what pulls the package in.
-fn render_lockfile(report: &ManifestReport, packages: usize) {
-    println!(
+fn render_lockfile(report: &ManifestReport, packages: usize) -> std::io::Result<()> {
+    outln!(
         "{} — {} ({} installed)",
-        paint(&super::shown(&report.path), Style::new().bold()),
+        paint(&printable(&super::shown(&report.path)), Style::new().bold()),
         report.ecosystem.display_name(),
         counted(packages, "package", "packages"),
-    );
+    )?;
     for result in &report.results {
-        println!(
+        outln!(
             "  {} {}  {}{}",
             printable(&result.item.name),
             printable(&current_display(result)),
-            status_cell(result),
+            status_cell(result, None),
             via_note(result)
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The Package cell: the name, followed by its kind's label.
@@ -196,10 +215,14 @@ fn vulnerable_text(result: &CheckResult) -> String {
     format!("{what}: {}{more}", shown.join(", "))
 }
 
-/// The status text, colored when stdout supports it.
-fn status_cell(result: &CheckResult) -> String {
+/// The status text, colored when stdout supports it. `behind` is how far behind a result
+/// is whose advisories are all accepted.
+fn status_cell(result: &CheckResult, behind: Option<DependencyStatus>) -> String {
     let text = match &result.status {
-        DependencyStatus::Vulnerable => vulnerable_text(result),
+        DependencyStatus::Vulnerable => match behind {
+            Some(behind) => format!("{}, {}", vulnerable_text(result), behind.label()),
+            None => vulnerable_text(result),
+        },
         DependencyStatus::Error(msg) => format!("error: {}", printable(msg)),
         // The advisory below says it.
         DependencyStatus::Notice => String::new(),
@@ -237,7 +260,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-fn print_totals(summary: &Summary) {
+fn totals(summary: &Summary) -> String {
     let mut parts = Vec::new();
     if summary.up_to_date > 0 {
         parts.push(format!("{} up to date", summary.up_to_date));
@@ -270,5 +293,5 @@ fn print_totals(summary: &Summary) {
     if parts.is_empty() {
         parts.push("nothing to check".to_string());
     }
-    println!("Totals: {}", parts.join(" · "));
+    format!("Totals: {}", parts.join(" · "))
 }
