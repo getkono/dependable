@@ -6,6 +6,7 @@ use ::semver::Version;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
 use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher};
 use crate::error::FetchError;
@@ -59,19 +60,53 @@ impl PackagistFetcher {
 #[derive(Deserialize)]
 struct MetadataDoc {
     #[serde(default)]
-    packages: HashMap<String, Vec<DetailedRelease>>,
+    packages: HashMap<String, Vec<Map<String, Value>>>,
+    /// `composer/2.0` when each release states only what differs from the one before it.
+    #[serde(default)]
+    minified: Option<String>,
 }
 
+/// The license of each of `releases`, by version.
+///
+/// In a `minified` document a release without a `license` has that of the one before it,
+/// and `"__unset"` is how one says it has none.
+fn licenses(releases: &[Map<String, Value>], minified: bool) -> BTreeMap<String, String> {
+    let mut found = BTreeMap::new();
+    let mut current = None;
+    for release in releases {
+        match release.get("license") {
+            Some(stated) => current = license_text(stated),
+            None if minified => {}
+            None => current = None,
+        }
+        if let (Some(license), Some(version)) = (&current, text(release, "version")) {
+            found.insert(strip_v(version), license.clone());
+        }
+    }
+    found
+}
+
+/// The licenses in a list, any of which may be chosen.
+fn license_text(stated: &Value) -> Option<String> {
+    let names: Vec<&str> = stated
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    (!names.is_empty()).then(|| names.join(" OR "))
+}
+
+fn text<'a>(release: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    release.get(key)?.as_str()
+}
+
+/// The newest release, which every document states in full.
 #[derive(Deserialize)]
 struct DetailedRelease {
-    #[serde(default)]
-    version: Option<String>,
     #[serde(default)]
     description: Option<String>,
     #[serde(default)]
     homepage: Option<String>,
-    #[serde(default)]
-    license: Vec<String>,
     #[serde(default)]
     authors: Vec<Author>,
     #[serde(default)]
@@ -178,18 +213,26 @@ impl RegistryFetcher for PackagistFetcher {
             };
             let published: BTreeMap<String, String> = releases
                 .iter()
-                .filter_map(|r| Some((strip_v(r.version.as_deref()?), r.time.clone()?)))
+                .filter_map(|r| Some((strip_v(text(r, "version")?), text(r, "time")?.to_owned())))
                 .collect();
+            let licenses = licenses(&releases, body.minified.is_some());
             let Some(newest) = releases.into_iter().next() else {
                 return Ok(None);
             };
+            let license = newest.get("license").and_then(license_text);
+            let newest: DetailedRelease =
+                serde_json::from_value(Value::Object(newest)).map_err(|e| FetchError::Decode {
+                    package: name.to_string(),
+                    detail: e.to_string(),
+                })?;
 
             Ok(Some(PackageMetadata {
                 description: newest.description,
                 repository: newest.source.and_then(|s| s.url),
                 homepage: newest.homepage,
                 documentation: None,
-                license: (!newest.license.is_empty()).then(|| newest.license.join(" OR ")),
+                license,
+                licenses,
                 owners: newest
                     .authors
                     .into_iter()

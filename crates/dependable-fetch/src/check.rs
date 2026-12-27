@@ -7,12 +7,12 @@
 //! [`crate::OsvClient`]) remain public for callers who want to compose by hand.
 
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use dependable_core::lockfiles::python_name;
 use dependable_core::parsers::go_mod::STDLIB;
@@ -44,7 +44,7 @@ use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
 use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
 use crate::registries::go_proxy::NEXT_MAJOR;
 use crate::registries::{
-    CratesIoFetcher, FetchedVersions, PackageMetadata, RegistryFetcher, Repository,
+    CratesIoFetcher, FetchedVersions, PackageMetadata, RegistryFetcher, Repository, license_of,
 };
 
 /// Default OSV `querybatch` endpoint.
@@ -256,6 +256,43 @@ pub(crate) fn authority_of(root: &str) -> Option<String> {
     (!host.is_empty()).then(|| host.to_owned())
 }
 
+/// A package a lockfile installs.
+///
+/// `#[non_exhaustive]`: build one with [`InstalledPackage::new`]; future fields are
+/// additive.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct InstalledPackage {
+    /// The name it is published under.
+    pub name: String,
+    /// Its version, unless the lockfile records none.
+    pub version: Option<String>,
+    /// Where it came from, as [`LockedPackage::source`] spells it.
+    pub source: Option<String>,
+    /// The license its registry declares for this version. `None` when that is not known,
+    /// which is never "unlicensed", and when licenses were not
+    /// [asked for](CheckerBuilder::licenses).
+    pub license: Option<String>,
+}
+
+impl InstalledPackage {
+    /// A package known only by its name and version.
+    #[must_use]
+    pub fn new(name: impl Into<String>, version: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            version,
+            ..Self::default()
+        }
+    }
+
+    /// Whether it was installed from a git repository.
+    #[must_use]
+    pub fn is_from_git(&self) -> bool {
+        self.source.as_deref().is_some_and(|s| s.starts_with("git"))
+    }
+}
+
 /// The outcome of checking one manifest.
 ///
 /// `#[non_exhaustive]`: future fields are additive.
@@ -332,8 +369,11 @@ pub struct ManifestCheck {
     /// For [`Checker::check_lockfile`], how many packages the lockfile holds. `None` for
     /// a manifest.
     pub locked_packages: Option<usize>,
-    /// For a lockfile, every package it installs, by name and version.
-    pub installed: Vec<(String, Option<String>)>,
+    /// For a lockfile, every package it installs. One version from two sources is two.
+    pub installed: Vec<InstalledPackage>,
+    /// The feature flags of each result's package, by index into
+    /// [`results`](Self::results), where its registry lists any (crates.io).
+    pub features: BTreeMap<usize, Vec<String>>,
     /// What this check verified against advisory data, and what it could not.
     ///
     /// The one place completeness is recorded. An empty [`results`](Self::results), or a
@@ -401,6 +441,7 @@ pub struct Checker {
     /// The requests that may run at once.
     slots: Arc<tokio::sync::Semaphore>,
     metadata_cache: MetadataCache,
+    license_cache: LicenseCache,
     workspace_cache: WorkspaceCache,
     lock_cache: LockCache,
     /// Persistent on-disk cache, consulted below the in-process cache. `None`
@@ -420,6 +461,20 @@ struct FetchTask {
     fetcher: Arc<dyn RegistryFetcher>,
     cache_key: String,
 }
+
+/// One license to look up: that of `version` of the package `at` names.
+struct LicenseTask {
+    ecosystem: Ecosystem,
+    version: String,
+    at: FetchTask,
+}
+
+/// What each package's registry said about the licenses of its versions, by cache key and
+/// name. A version it was asked about and gave no license for is `None`.
+type LicenseCache = Cache<(String, String), Arc<BTreeMap<String, Option<String>>>>;
+
+/// How long a license is remembered. A published version does not change its own.
+const LICENSE_CACHE_TTL: Duration = Duration::from_secs(600);
 
 /// Where the content being checked came from, and the gaps found while reading it.
 #[derive(Default)]
@@ -915,12 +970,15 @@ impl Checker {
             .get(&ecosystem)
             .ok_or(CheckError::UnsupportedEcosystem(ecosystem))?;
         let key = (default_cache_key(fetcher, name, ecosystem), name.to_owned());
-        if let Some(hit) = self.versions_cache.get(&key).await {
+        if let Some(hit) = self.cached(&key).await {
             return Ok(hit);
         }
-        let versions = Arc::new(fetcher.fetch_versions(name).await?);
-        self.versions_cache.insert(key, versions.clone()).await;
-        Ok(versions)
+        let task = FetchTask {
+            name: name.to_owned(),
+            fetcher: fetcher.clone(),
+            cache_key: key.0,
+        };
+        Ok(self.fetch_one(&task).await?)
     }
 
     /// The advisories affecting one exact package version.
@@ -1061,75 +1119,130 @@ impl Checker {
         self.osv.as_ref().map(|osv| osv.snapshot())
     }
 
-    /// Attach each dependency's registry-declared license to its result.
+    /// Attach to each result the license its registry declares for the version in use.
     ///
-    /// Costs one metadata request per **distinct** dependency name, run at the
-    /// checker's configured concurrency and served from the metadata cache when
-    /// a name was already looked up — so a second manifest naming the same
-    /// packages is free. Nothing else about a result is touched.
+    /// Each dependency is asked about where its versions come from, so one from an
+    /// alternate Cargo registry, JSR or a private npm scope is never looked up on the
+    /// public registry. `withheld` holds the indexes of the results that must not be looked
+    /// up at all: those [`withheld_source`](Self::withheld_source) gives a reason for,
+    /// which only a caller with the lockfile can tell. Pass an empty set without one.
     ///
-    /// Registries that publish no metadata endpoint (the Go module proxy, JSR,
-    /// NuGet, pub.dev) simply leave every license `None`; that is "we cannot
-    /// ask", not "unlicensed", and the distinction is the caller's to preserve.
-    /// Metadata is fetched from the ecosystem's default fetcher, so a crate from
-    /// an alternate Cargo registry is looked up on crates.io and typically comes
-    /// back without a license rather than with a wrong one.
+    /// A license stays `None` when it is not known: a registry that publishes none (the Go
+    /// module proxy, JSR, NuGet, pub.dev), a version it states none for, a dependency with
+    /// no version in use, or a withheld one. That is "we cannot tell", not "unlicensed".
+    ///
+    /// Answers are cached by registry, name and version, so a second manifest naming the
+    /// same packages is free. crates.io allows one request a second, so there it takes
+    /// about a second for each distinct crate.
     ///
     /// [`CheckerBuilder::licenses`] runs this automatically at the end of each
     /// check. A failure is non-fatal there: the versions are still correct.
     ///
     /// # Errors
-    /// Returns the first [`CheckError`] a metadata request produced. The packages
-    /// that did succeed are still attached — a partial answer beats none.
+    /// Returns the first [`CheckError`] a request produced. The licenses that were found
+    /// are still attached — a partial answer beats none.
     pub async fn attach_licenses(
         &self,
         ecosystem: Ecosystem,
         results: &mut [CheckResult],
+        withheld: &HashSet<usize>,
     ) -> Result<(), CheckError> {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let names: Vec<String> = results
+        let tasks = results
             .iter()
-            .filter(|result| result.item.is_checkable())
-            .filter(|result| seen.insert(result.item.name.as_str()))
-            .map(|result| result.item.name.clone())
+            .enumerate()
+            .filter(|(i, _)| !withheld.contains(i))
+            .filter_map(|(i, result)| {
+                let version = exact_version(&result.item, ecosystem)
+                    .or_else(|| result.latest_compatible.clone())?;
+                Some((i, self.license_task(ecosystem, &result.item, version)?))
+            })
             .collect();
-        if names.is_empty() {
-            return Ok(());
+        let (found, failure) = self.find_licenses(tasks).await;
+        for (i, license) in found {
+            results[i].license = Some(license);
         }
+        failure.map_or(Ok(()), |error| Err(error.into()))
+    }
 
-        let checker = self;
-        let fetched: Vec<(String, Result<Option<PackageMetadata>, CheckError>)> =
-            stream::iter(names)
-                .map(move |name| async move {
-                    let metadata = checker.fetch_metadata(ecosystem, &name).await;
-                    (name, metadata)
-                })
-                .buffer_unordered(self.concurrency)
-                .collect()
-                .await;
+    /// Where to ask for the license of `item` at `version`, or `None` when nowhere.
+    fn license_task(
+        &self,
+        ecosystem: Ecosystem,
+        item: &Item,
+        version: String,
+    ) -> Option<LicenseTask> {
+        let default = self.registries.get(&ecosystem)?;
+        if !item.is_checkable() || self.is_unasked(item, default, ecosystem) {
+            return None;
+        }
+        let (fetcher, cache_key) = self.route_item(item, default, ecosystem);
+        Some(LicenseTask {
+            ecosystem,
+            version,
+            at: FetchTask {
+                name: item.name.clone(),
+                fetcher,
+                cache_key,
+            },
+        })
+    }
 
-        let mut licenses: HashMap<String, String> = HashMap::new();
-        let mut failure: Option<CheckError> = None;
-        for (name, outcome) in fetched {
-            match outcome {
-                Ok(Some(metadata)) => {
-                    if let Some(license) = metadata.license {
-                        licenses.insert(name, license);
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => failure = failure.or(Some(e)),
+    /// The licenses found for `tasks`, each under the index it came with, and the first
+    /// failure.
+    async fn find_licenses(
+        &self,
+        tasks: Vec<(usize, LicenseTask)>,
+    ) -> (Vec<(usize, String)>, Option<FetchError>) {
+        let answers: Vec<_> = stream::iter(tasks)
+            .map(|(i, task)| async move { (i, self.find_license(&task).await) })
+            .buffered(self.concurrency)
+            .collect()
+            .await;
+        let mut found = Vec::new();
+        let mut failure = None;
+        for (i, answer) in answers {
+            match answer {
+                Ok(license) => found.extend(license.map(|license| (i, license))),
+                Err(error) => failure = failure.or(Some(error)),
             }
         }
-        for result in results.iter_mut() {
-            if let Some(license) = licenses.get(&result.item.name) {
-                result.license = Some(license.clone());
-            }
+        (found, failure)
+    }
+
+    /// The license of one version, from the cache or its registry.
+    async fn find_license(&self, task: &LicenseTask) -> Result<Option<String>, FetchError> {
+        let LicenseTask {
+            ecosystem,
+            version,
+            at,
+        } = task;
+        let key = (at.cache_key.clone(), at.name.clone());
+        let flight = self
+            .flights
+            .get_with((format!("license-{}", key.0), key.1.clone()), async {
+                Arc::default()
+            })
+            .await;
+        // One at a time for each package, since one answer may hold every version.
+        let _landed = flight.lock().await;
+        let known = self.license_cache.get(&key).await.unwrap_or_default();
+        if let Some(license) = license_of(*ecosystem, &known, version) {
+            return Ok(license.clone());
         }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        // Never closed, so this always waits its turn.
+        let _slot = self.slots.acquire().await;
+        let stated =
+            match crate::retry::with_retry(|| at.fetcher.fetch_licenses(&at.name, version)).await {
+                // The registry has no such package or version, so it states no license.
+                Err(error) if error.is_permanent_absence() => BTreeMap::new(),
+                answer => answer?,
+            };
+        let license = license_of(*ecosystem, &stated, version).cloned();
+        let mut known = Arc::unwrap_or_clone(known);
+        known.extend(stated.into_iter().map(|(v, license)| (v, Some(license))));
+        known.insert(version.clone(), license.clone());
+        self.license_cache.insert(key, Arc::new(known)).await;
+        Ok(license)
     }
 
     /// Fetch the registry's public metadata for one package.
@@ -1158,7 +1271,9 @@ impl Checker {
             .registries
             .get(&ecosystem)
             .ok_or(CheckError::UnsupportedEcosystem(ecosystem))?;
-        let metadata = fetcher.fetch_metadata(name).await?;
+        // Never closed, so this always waits its turn.
+        let _slot = self.slots.acquire().await;
+        let metadata = crate::retry::with_retry(|| fetcher.fetch_metadata(name)).await?;
         self.metadata_cache.insert(key, metadata.clone()).await;
         Ok(metadata)
     }
@@ -1416,6 +1531,7 @@ impl Checker {
             lockfile: Some(path.to_path_buf()),
             locked_packages: Some(0),
             installed: Vec::new(),
+            features: BTreeMap::new(),
             coverage: Coverage::new(),
         };
         let lock = match self.cached_lock(path, lock_kind) {
@@ -1429,10 +1545,20 @@ impl Checker {
             .packages
             .iter()
             .filter(|package| package.source.is_some())
-            .map(|package| (package.name.clone(), package.version.clone()))
+            .map(|package| InstalledPackage {
+                source: package.source.clone(),
+                ..InstalledPackage::new(&package.name, package.version.clone())
+            })
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        if self.licenses
+            && let Err(e) = self
+                .license_installed(ecosystem, &mut check.installed)
+                .await
+        {
+            check.warnings.push(unread_licenses(&e));
+        }
         let Some(osv) = &self.osv else {
             check.locked_packages =
                 Some(lock.packages.iter().filter(|p| p.source.is_some()).count());
@@ -1535,12 +1661,51 @@ impl Checker {
                 continue;
             }
             result.via = chains.to(&lock, i);
+            let package = &lock.packages[i];
+            result.license = check
+                .installed
+                .iter()
+                .find(|own| {
+                    own.name == package.name
+                        && own.version == package.version
+                        && own.source == package.source
+                })
+                .and_then(|own| own.license.clone());
             if result.status != DependencyStatus::Vulnerable {
                 result.status = DependencyStatus::Notice;
             }
         }
         check.results.retain(worth_a_row);
         Ok(check)
+    }
+
+    /// Fill in the license of each package a lockfile installs.
+    async fn license_installed(
+        &self,
+        ecosystem: Ecosystem,
+        installed: &mut [InstalledPackage],
+    ) -> Result<(), CheckError> {
+        let tasks = installed
+            .iter()
+            .enumerate()
+            .filter_map(|(i, package)| {
+                let version = package.version.clone()?;
+                let source = package.source.as_deref();
+                if self
+                    .withheld_source(ecosystem, &package.name, source)
+                    .is_some()
+                {
+                    return None;
+                }
+                let item = Item::locked(&package.name, package.version.clone());
+                Some((i, self.license_task(ecosystem, &item, version)?))
+            })
+            .collect();
+        let (found, failure) = self.find_licenses(tasks).await;
+        for (i, license) in found {
+            installed[i].license = Some(license);
+        }
+        failure.map_or(Ok(()), |error| Err(error.into()))
     }
 
     /// Mark each locked package whose version was withdrawn, and return the rows whose
@@ -1713,6 +1878,8 @@ impl Checker {
         };
         // Locked to a source that is not the default registry, which is then not asked.
         let mut elsewhere: HashSet<usize> = HashSet::new();
+        // Nothing a registry says of the name is about these, so they get no license.
+        let mut no_license: HashSet<usize> = HashSet::new();
         let mut lockfile_path = None;
         if let Some(LockInput { project, pins }) = lockfile {
             standing.lockfile = project
@@ -1735,6 +1902,7 @@ impl Checker {
                         Some(LockedPackage { source: None, .. })
                             if ecosystem == Ecosystem::Rust =>
                         {
+                            no_license.insert(i);
                             standing.unpublished.insert(
                                 i,
                                 "is replaced by code in this repository, which advisories for \
@@ -1747,6 +1915,11 @@ impl Checker {
                             parsed.items[i].source = PackageSource::Local;
                         }
                         Some(package) => {
+                            let source = package.source.as_deref();
+                            let name = &parsed.items[i].name;
+                            if self.withheld_source(ecosystem, name, source).is_some() {
+                                no_license.insert(i);
+                            }
                             if let Some(why) =
                                 unpublished(package.source.as_deref(), ecosystem, mirror)
                             {
@@ -1763,8 +1936,9 @@ impl Checker {
             }
             lockfile_path = Some(project.path);
         }
-        // With scanning off, no package a manifest leaves out is missed by the scan.
-        if self.osv.is_some()
+        // With scanning and licenses both off, nothing misses a package a manifest leaves
+        // out.
+        if (self.osv.is_some() || self.licenses)
             && !lock_unusable
             && let Some(why) = unlisted_tree(kind)
             && installs_something(kind, &parsed.items)
@@ -1807,6 +1981,7 @@ impl Checker {
             warnings.push(warning);
         }
 
+        let mut features = BTreeMap::new();
         let (mut results, unreachable_registries): (Vec<CheckResult>, Vec<UnreachableRegistry>) =
             if let Some(fetcher) = &fetcher {
                 // Build the fetch task list, routing each checkable item to a fetcher:
@@ -1899,6 +2074,11 @@ impl Checker {
                         continue;
                     };
                     let outcome = outcome.as_deref();
+                    if let Ok(listed) = outcome
+                        && !listed.features.is_empty()
+                    {
+                        features.insert(i, listed.features.clone());
+                    }
                     let from = task_fetcher.repositories();
                     if !from.is_empty() {
                         match place(from, outcome) {
@@ -2025,9 +2205,11 @@ impl Checker {
         // never asked this ecosystem for.
         if self.licenses
             && fetcher.is_some()
-            && let Err(e) = self.attach_licenses(ecosystem, &mut results).await
+            && let Err(e) = self
+                .attach_licenses(ecosystem, &mut results, &no_license)
+                .await
         {
-            warnings.push(format!("license collection skipped: {e}"));
+            warnings.push(unread_licenses(&e));
         }
 
         Ok(ManifestCheck {
@@ -2045,6 +2227,7 @@ impl Checker {
             lockfile: lockfile_path,
             locked_packages: None,
             installed: Vec::new(),
+            features,
             coverage,
         })
     }
@@ -2793,6 +2976,10 @@ fn currency_is_unknowable(
     ))
 }
 
+fn unread_licenses(error: &CheckError) -> String {
+    format!("some licenses could not be looked up: {error}")
+}
+
 /// Whether a lockfile's package has anything to say about it.
 fn worth_a_row(result: &CheckResult) -> bool {
     !result.advisories.is_empty() || result.withdrawn.is_some()
@@ -3502,10 +3689,11 @@ impl CheckerBuilder {
 
     /// Collect each dependency's registry-declared license (default: false).
     ///
-    /// Off by default because it is not free: one metadata request per distinct
-    /// dependency name, on top of the version lookups. Turn it on when something
-    /// is going to *use* the license — a `[policy] allowed_licenses` gate, or a
-    /// report that shows it. Registries with no metadata endpoint stay `None`.
+    /// Off by default because it is not free: at least one more request for each distinct
+    /// package, and [`Checker::check_lockfile`] asks about everything a lockfile installs.
+    /// Turn it on when something is going to *use* the license — a
+    /// `[policy] allowed_licenses` gate, or a report that shows it. See
+    /// [`Checker::attach_licenses`].
     pub fn licenses(mut self, enabled: bool) -> Self {
         self.licenses = enabled;
         self
@@ -3656,6 +3844,10 @@ impl CheckerBuilder {
             flights: Cache::new(100_000),
             slots: Arc::new(tokio::sync::Semaphore::new(self.concurrency.max(1))),
             metadata_cache: metadata_cache(),
+            license_cache: Cache::builder()
+                .time_to_live(LICENSE_CACHE_TTL)
+                .max_capacity(100_000)
+                .build(),
             workspace_cache: workspace_cache(),
             lock_cache: LockCache::default(),
             disk_cache,

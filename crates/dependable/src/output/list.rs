@@ -64,11 +64,13 @@ pub struct ProjectReport {
     pub inherited: Vec<String>,
     /// The declared dependencies, in manifest order.
     pub items: Vec<Item>,
-    /// Available feature flags per dependency, when `--features` was passed.
-    pub features: BTreeMap<String, Vec<String>>,
-    /// The registry-declared license per dependency, when `--licenses` was
-    /// passed. An absent key is "not published to us", never "unlicensed".
-    pub licenses: BTreeMap<String, String>,
+    /// Available feature flags per dependency, by index into [`items`](Self::items), when
+    /// `--features` was passed.
+    pub features: BTreeMap<usize, Vec<String>>,
+    /// The registry-declared license per dependency, by index into
+    /// [`items`](Self::items), when `--licenses` was passed. An absent key is "not
+    /// published to us", never "unlicensed".
+    pub licenses: BTreeMap<usize, String>,
 }
 
 impl ProjectReport {
@@ -118,9 +120,9 @@ fn table(reports: &[ProjectReport]) {
         } else {
             Columns::default()
         };
-        for item in &report.items {
-            println!("{}", dependency_line(report, item, &columns));
-            if let Some(features) = report.features.get(&item.name)
+        for (i, item) in report.items.iter().enumerate() {
+            println!("{}", dependency_line(report, i, item, &columns));
+            if let Some(features) = report.features.get(&i)
                 && !features.is_empty()
             {
                 let features = format!("features: {}", features.join(", "));
@@ -184,12 +186,12 @@ impl Columns {
 }
 
 /// One dependency: its name, its constraint, then whatever else there is to say.
-fn dependency_line(report: &ProjectReport, item: &Item, columns: &Columns) -> String {
+fn dependency_line(report: &ProjectReport, i: usize, item: &Item, columns: &Columns) -> String {
     let constraint = blank_as_dash(&item.version_constraint);
     let notes = [
         (locked_note(item), Style::new().green()),
         (annotation(item).to_owned(), annotation_style(item)),
-        (license_note(report, item), Style::new().magenta()),
+        (license_note(report, i), Style::new().magenta()),
     ];
     // Padding goes outside the styled text, so escapes are never counted as width.
     let mut line = format!("  {}", paint(&item.name, Style::new().cyan()));
@@ -234,7 +236,7 @@ fn text(reports: &[ProjectReport]) {
     for report in reports {
         let label = report.label();
         let manifest = posix(&report.relative);
-        for item in &report.items {
+        for (i, item) in report.items.iter().enumerate() {
             // The license is emitted unconditionally, so every record keeps the
             // same arity whether or not `--licenses` was passed.
             println!(
@@ -245,7 +247,7 @@ fn text(reports: &[ProjectReport]) {
                 item.kind.token(),
                 source_token(item.source),
                 item.locked_version.as_deref().unwrap_or("—"),
-                report.licenses.get(&item.name).map_or("—", String::as_str),
+                report.licenses.get(&i).map_or("—", String::as_str),
             );
         }
     }
@@ -278,7 +280,8 @@ fn json(reports: &[ProjectReport], root: &Path) -> anyhow::Result<()> {
             dependencies: report
                 .items
                 .iter()
-                .map(|item| DependencyDto {
+                .enumerate()
+                .map(|(i, item)| DependencyDto {
                     name: &item.name,
                     constraint: (!item.version_constraint.is_empty())
                         .then_some(item.version_constraint.as_str()),
@@ -289,8 +292,8 @@ fn json(reports: &[ProjectReport], root: &Path) -> anyhow::Result<()> {
                     registry: item.registry.as_deref(),
                     inherited: item.source == PackageSource::Inherited
                         || report.inherited.contains(&item.name),
-                    features: report.features.get(&item.name).map(Vec::as_slice),
-                    license: report.licenses.get(&item.name).map(String::as_str),
+                    features: report.features.get(&i).map(Vec::as_slice),
+                    license: report.licenses.get(&i).map(String::as_str),
                 })
                 .collect(),
         })
@@ -390,8 +393,8 @@ struct DependencyDto<'a> {
 }
 
 /// ` [MIT OR Apache-2.0]` in table output, or nothing when no license is known.
-fn license_note(report: &ProjectReport, item: &Item) -> String {
-    match report.licenses.get(&item.name) {
+fn license_note(report: &ProjectReport, i: usize) -> String {
+    match report.licenses.get(&i) {
         Some(license) => format!(" [{license}]"),
         None => String::new(),
     }

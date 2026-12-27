@@ -121,6 +121,34 @@ impl NpmFetcher {
         }
         (&self.base_url, self.default_token.as_deref())
     }
+
+    /// The document at `path` below the registry that `name` is routed to.
+    async fn document<T: serde::de::DeserializeOwned>(
+        &self,
+        name: &str,
+        path: &str,
+    ) -> Result<T, FetchError> {
+        let (registry, token) = self.resolve(name);
+        let mut req = self.client.get(format!("{registry}/{path}"));
+        if let Some(token) = token {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(FetchError::NotFound(name.to_string()));
+        }
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                code: status.as_u16(),
+                package: name.to_string(),
+            });
+        }
+        resp.json().await.map_err(|e| FetchError::Decode {
+            package: name.to_string(),
+            detail: e.to_string(),
+        })
+    }
 }
 
 /// The **full** packument, narrowed to what we render.
@@ -134,7 +162,9 @@ struct FullPackument {
     #[serde(default)]
     homepage: Option<String>,
     #[serde(default)]
-    license: Option<String>,
+    license: serde_json::Value,
+    #[serde(default)]
+    versions: HashMap<String, Licensed>,
     #[serde(default)]
     repository: Option<Repository>,
     #[serde(default)]
@@ -143,6 +173,21 @@ struct FullPackument {
     time: HashMap<String, String>,
     #[serde(default, rename = "dist-tags")]
     dist_tags: DistTags,
+}
+
+/// One version's own document, narrowed to its license.
+#[derive(Deserialize)]
+struct Licensed {
+    #[serde(default)]
+    license: serde_json::Value,
+}
+
+/// The license in a `license` field: an SPDX string, or in older packages
+/// `{"type": "MIT", "url": "..."}`. Any other shape states none that can be read.
+fn license_text(license: &serde_json::Value) -> Option<String> {
+    let text = license.as_str().or_else(|| license.get("type")?.as_str())?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
 }
 
 /// npm writes `repository` either as an object or as a bare shorthand string.
@@ -241,28 +286,8 @@ impl RegistryFetcher for NpmFetcher {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<PackageMetadata>, FetchError>> {
         async move {
-            let (registry, token) = self.resolve(name);
-            let url = format!("{}/{}", registry, encode_name(name));
             // No abbreviated `Accept` header: that form carries none of this.
-            let mut req = self.client.get(&url);
-            if let Some(token) = token {
-                req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-            }
-            let resp = req.send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body: FullPackument = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let body: FullPackument = self.document(name, &encode_name(name)).await?;
 
             // `time` is keyed by version, plus `created`/`modified` entries; the
             // publish date we want is the one for the version tagged `latest`.
@@ -278,7 +303,12 @@ impl RegistryFetcher for NpmFetcher {
                 repository: body.repository.map(Repository::into_url),
                 homepage: body.homepage,
                 documentation: None,
-                license: body.license,
+                license: license_text(&body.license),
+                licenses: body
+                    .versions
+                    .into_iter()
+                    .filter_map(|(version, own)| Some((version, license_text(&own.license)?)))
+                    .collect(),
                 owners: body
                     .maintainers
                     .into_iter()
@@ -297,6 +327,30 @@ impl RegistryFetcher for NpmFetcher {
                 yanked: false,
                 msrv: None,
             }))
+        }
+        .boxed()
+    }
+
+    /// One version's document is a few kilobytes, where the whole packument can be tens of
+    /// megabytes. A registry that serves only the packument is asked for that instead.
+    fn fetch_licenses<'a>(
+        &'a self,
+        name: &'a str,
+        version: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, FetchError>> {
+        async move {
+            let path = format!("{}/{version}", encode_name(name));
+            match self.document::<Licensed>(name, &path).await {
+                Ok(own) => Ok(license_text(&own.license)
+                    .map(|license| (version.to_owned(), license))
+                    .into_iter()
+                    .collect()),
+                Err(error) if error.is_permanent_absence() => {
+                    let whole = self.fetch_metadata(name).await?;
+                    Ok(whole.map(|m| m.licenses).unwrap_or_default())
+                }
+                Err(error) => Err(error),
+            }
         }
         .boxed()
     }
