@@ -247,6 +247,10 @@ fn command(subcommand: &str, dir: &Path, config: &Path, args: &[&str]) -> Comman
     command.env("DEPENDABLE_NO_CACHE", "1");
     command.env_remove("DEPENDABLE_FAIL_ON");
     command.env_remove("DEPENDABLE_NO_VULN");
+    // On a runner these add an annotation that repeats each gap on stderr.
+    command.env_remove("GITHUB_ACTIONS");
+    command.env_remove("GITHUB_WORKSPACE");
+    command.env_remove("GITHUB_STEP_SUMMARY");
     // A user `.npmrc` would override the configured registry and send the run at the
     // real npm.
     command.env("HOME", dir);
