@@ -895,7 +895,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                     }),
                 }
             }
-            if !policy.allowed_licenses.is_empty() {
+            if !policy.allowed_licenses.is_empty() && !package.is_from_directory() {
                 licensable += 1;
                 any_license |= package.license.is_some();
                 let license = package.license.as_deref();
@@ -910,7 +910,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 let reported = outcome.findings.iter().any(|f| {
                     f.rule == rule
                         && f.ecosystem == manifest.ecosystem
-                        && f.package == *name
+                        && matches(None, &f.package, f.ecosystem, name)
                         && (f.current == *version || f.current.is_none())
                         && f.detail == detail
                 });
@@ -1929,6 +1929,49 @@ reason = "CVE-2023-xxxx fix"
 
         assert_eq!(outcome.warnings().count(), 1);
         assert_eq!(outcome.violation_count(), 1, "the warning must not hide it");
+    }
+
+    #[test]
+    fn a_lockfile_directory_needs_no_license_and_an_archive_does() {
+        let mut report = rust(Vec::new());
+        report.manifests[0].installed = ["file:../a", "link:b", "file:../c-1.0.0.tgz"]
+            .map(|source| {
+                let mut package = InstalledPackage::new(source, None);
+                package.source = Some(source.to_string());
+                package
+            })
+            .into();
+
+        let outcome = evaluate(&report, &allowlist());
+
+        let judged: Vec<_> = outcome
+            .findings
+            .iter()
+            .map(|f| f.package.as_str())
+            .collect();
+        assert_eq!(judged, ["file:../c-1.0.0.tgz"]);
+    }
+
+    #[test]
+    fn a_package_its_lockfile_spells_another_way_is_reported_once() {
+        let mut item = checked("placeholder = \"1\"");
+        item.item.name = "Typing_Extensions".to_string();
+        item.item.locked_version = Some("4.0.0".to_string());
+        let mut manifest = ManifestResults::new(
+            PathBuf::from("pyproject.toml"),
+            Ecosystem::Python,
+            vec![item],
+        );
+        manifest.installed = vec![InstalledPackage::new(
+            "typing-extensions",
+            Some("4.0.0".to_string()),
+        )];
+        let mut report = Report::new(PathBuf::from("/proj"));
+        report.push(manifest);
+
+        let outcome = evaluate(&report, &allowlist());
+
+        assert_eq!(outcome.violation_count(), 1, "{:?}", messages(&outcome));
     }
 
     #[test]

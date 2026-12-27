@@ -892,6 +892,123 @@ source = "sparse+https://crates.corp.example/index/"
     assert_eq!(paths, ["/shared/1.0.0"]);
 }
 
+/// A failed lookup is not an unknown license: a setting that lets those pass must not let
+/// an outage pass.
+#[tokio::test]
+async fn a_license_lookup_that_fails_is_a_gap() {
+    let server = MockServer::start().await;
+    mount(&server, "/a", r#"{ "versions": { "1.0.0": {} } }"#).await;
+    Mock::given(path("/a/1.0.0"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let checker = licensing(&server);
+    let lock = r#"{ "lockfileVersion": 3, "packages": { "": { "name": "app" },
+        "node_modules/a": { "version": "1.0.0" } } }"#;
+    let manifest = r#"{ "dependencies": { "a": "1.0.0" } }"#;
+
+    for check in [
+        check_lock(&checker, "package-lock.json", lock).await,
+        checker
+            .check_manifest(ManifestKind::PackageJson, manifest, None)
+            .await
+            .unwrap(),
+    ] {
+        assert!(
+            check.coverage.gaps().iter().any(|gap| {
+                gap.kind == GapKind::RegistryUnavailable && gap.detail.contains("licenses")
+            }),
+            "{:?}",
+            check.coverage
+        );
+    }
+}
+
+/// Every lockfile format that writes a directory down as a source.
+#[tokio::test]
+async fn a_directory_in_a_lockfile_is_first_party() {
+    let server = MockServer::start().await;
+    let checker = licensing(&server);
+    let poetry = |kind: &str, url: &str| {
+        format!(
+            "[[package]]\nname = \"lib\"\nversion = \"1.0.0\"\n\n[package.source]\n\
+             type = \"{kind}\"\nurl = \"{url}\"\n\n[metadata]\nlock-version = \"2.1\"\n"
+        )
+    };
+    let bun = |at: &str| {
+        format!(
+            r#"{{ "lockfileVersion": 1, "workspaces": {{ "": {{ "name": "app" }} }},
+                 "packages": {{ "lib": ["lib@{at}", {{}}] }} }}"#
+        )
+    };
+    let npm_1 = |at: &str| {
+        format!(
+            r#"{{ "lockfileVersion": 1, "dependencies": {{ "lib": {{ "version": "{at}" }} }} }}"#
+        )
+    };
+    let npm_3 = |at: &str| {
+        format!(
+            r#"{{ "lockfileVersion": 3, "packages": {{ "": {{ "name": "app" }},
+                 "node_modules/lib": {{ "version": "1.0.0", "resolved": "{at}" }} }} }}"#
+        )
+    };
+    for (name, lock, directory) in [
+        ("poetry.lock", poetry("directory", "../lib"), true),
+        ("poetry.lock", poetry("file", "../lib-1.0.0.whl"), false),
+        ("bun.lock", bun("file:../lib"), true),
+        ("bun.lock", bun("link:lib"), true),
+        ("bun.lock", bun("../lib-1.0.0.tgz"), false),
+        ("package-lock.json", npm_1("file:../lib"), true),
+        ("package-lock.json", npm_1("file:../lib-1.0.0.tgz"), false),
+        ("package-lock.json", npm_3("file:../lib"), true),
+        ("package-lock.json", npm_3("file:../lib-1.0.0.tgz"), false),
+    ] {
+        let check = check_lock(&checker, name, &lock).await;
+        assert_eq!(check.installed.len(), 1, "{lock}");
+        assert_eq!(check.installed[0].is_from_directory(), directory, "{lock}");
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+/// A `[patch]` leaves its crate in `Cargo.lock` with no source, as a project here has. What
+/// tells them apart is a published crate depending on it.
+#[tokio::test]
+async fn a_transitive_crate_replaced_by_local_code_is_installed_with_no_license() {
+    let server = MockServer::start().await;
+    mount(
+        &server,
+        "/crates/published",
+        r#"{ "crate": {}, "versions": [ { "num": "1.0.0", "license": "MIT" } ] }"#,
+    )
+    .await;
+    let lock = r#"version = 4
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["helper", "published"]
+[[package]]
+name = "helper"
+version = "0.1.0"
+[[package]]
+name = "patched"
+version = "1.0.0"
+[[package]]
+name = "published"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = ["patched"]
+"#;
+    let check = check_lock(&licensing(&server), "Cargo.lock", lock).await;
+    assert_eq!(
+        installed(&check),
+        [
+            ("patched@1.0.0".to_owned(), None),
+            ("published@1.0.0".to_owned(), Some("MIT")),
+        ]
+    );
+    assert_eq!(requests_for(&server, "/crates/patched").await, 0);
+}
+
 /// With licenses to judge, an unseen dependency tree is a gap even when nothing is scanned.
 #[tokio::test]
 async fn licenses_make_an_unlisted_tree_a_gap_without_a_scan() {

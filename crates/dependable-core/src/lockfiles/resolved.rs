@@ -22,7 +22,8 @@ pub struct LockedPackage {
     /// Never `Some("")`: [`LockedPackage::new`] turns an empty version into `None`.
     pub version: Option<String>,
     /// Where it came from: `registry+https://…`, `sparse+https://…`, `git+…`, or
-    /// another URL. `None` for first-party code.
+    /// another URL. `None` for first-party code, though some formats record a directory of
+    /// it as `file:…` or `link:…`.
     pub source: Option<String>,
     /// What it depends on, each `"name"`, `"name version"` or `"name version (source)"`.
     pub dependencies: Vec<String>,

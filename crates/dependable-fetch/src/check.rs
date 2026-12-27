@@ -267,7 +267,8 @@ pub struct InstalledPackage {
     pub name: String,
     /// Its version, unless the lockfile records none.
     pub version: Option<String>,
-    /// Where it came from, as [`LockedPackage::source`] spells it.
+    /// Where it came from, as [`LockedPackage::source`] spells it. `None` for a crate that
+    /// a `[patch]` replaced with local code.
     pub source: Option<String>,
     /// The license its registry declares for this version. `None` when that is not known,
     /// which is never "unlicensed", and when licenses were not
@@ -290,6 +291,20 @@ impl InstalledPackage {
     #[must_use]
     pub fn is_from_git(&self) -> bool {
         self.source.as_deref().is_some_and(|s| s.starts_with("git"))
+    }
+
+    /// Whether it is a directory on this machine, which makes it first-party code. An
+    /// archive at a local path is not: someone published what is in it.
+    #[must_use]
+    pub fn is_from_directory(&self) -> bool {
+        let source = self.source.as_deref().unwrap_or_default();
+        source.starts_with("link:")
+            || source.strip_prefix("file:").is_some_and(|path| {
+                let path = path.to_ascii_lowercase();
+                ![".tgz", ".tar", ".tar.gz", ".tar.bz2", ".zip", ".whl"]
+                    .iter()
+                    .any(|archive| path.ends_with(archive))
+            })
     }
 }
 
@@ -1541,11 +1556,13 @@ impl Checker {
                 return Ok(check);
             }
         };
+        let replaced = replaced_crates(&lock, ecosystem);
         check.installed = lock
             .packages
             .iter()
-            .filter(|package| package.source.is_some())
-            .map(|package| InstalledPackage {
+            .enumerate()
+            .filter(|(i, package)| package.source.is_some() || replaced.contains(i))
+            .map(|(_, package)| InstalledPackage {
                 source: package.source.clone(),
                 ..InstalledPackage::new(&package.name, package.version.clone())
             })
@@ -1557,7 +1574,11 @@ impl Checker {
                 .license_installed(ecosystem, &mut check.installed)
                 .await
         {
-            check.warnings.push(unread_licenses(&e));
+            let why = unread_licenses(&e);
+            check.coverage.record(
+                Gap::new(GapKind::RegistryUnavailable, label(path), &why).in_ecosystem(ecosystem),
+            );
+            check.warnings.push(why);
         }
         let Some(osv) = &self.osv else {
             check.locked_packages =
@@ -1690,9 +1711,10 @@ impl Checker {
             .enumerate()
             .filter_map(|(i, package)| {
                 let version = package.version.clone()?;
-                let source = package.source.as_deref();
+                // Without one it is local code, which the published crate does not describe.
+                let source = package.source.as_deref()?;
                 if self
-                    .withheld_source(ecosystem, &package.name, source)
+                    .withheld_source(ecosystem, &package.name, Some(source))
                     .is_some()
                 {
                     return None;
@@ -2197,9 +2219,9 @@ impl Checker {
         }
 
         // License collection is a post-pass over the finished results, shaped
-        // exactly like the vulnerability scan above: it degrades to a warning
-        // rather than failing the check, because the version data is still
-        // correct and useful without a license column.
+        // exactly like the vulnerability scan above: a failure is a gap rather than
+        // an error, because the version data is still correct and useful without a
+        // license column.
         // A registry-less ecosystem publishes no metadata endpoint either, so this
         // would fail every time and say so in a warning about a feature the user
         // never asked this ecosystem for.
@@ -2209,7 +2231,12 @@ impl Checker {
                 .attach_licenses(ecosystem, &mut results, &no_license)
                 .await
         {
-            warnings.push(unread_licenses(&e));
+            let why = unread_licenses(&e);
+            coverage.record(
+                Gap::new(GapKind::RegistryUnavailable, &manifest_label, &why)
+                    .in_ecosystem(ecosystem),
+            );
+            warnings.push(why);
         }
 
         Ok(ManifestCheck {
@@ -2974,6 +3001,22 @@ fn currency_is_unknowable(
         "{name} publishes no package registry, so nothing here can be checked for a newer \
          version: {outcome}, and `fix` cannot apply to a {name} project."
     ))
+}
+
+/// The crates a `[patch]` replaced with local code, as far as `Cargo.lock` alone tells: a
+/// published crate cannot depend on a path, so one that depends on a package without a source
+/// had it put there.
+fn replaced_crates(lock: &ResolvedLockfile, ecosystem: Ecosystem) -> HashSet<usize> {
+    if ecosystem != Ecosystem::Rust {
+        return HashSet::new();
+    }
+    lock.packages
+        .iter()
+        .filter(|package| package.source.is_some())
+        .flat_map(|package| &package.dependencies)
+        .filter_map(|dependency| lock.resolve(dependency))
+        .filter(|&i| lock.packages[i].source.is_none())
+        .collect()
 }
 
 fn unread_licenses(error: &CheckError) -> String {
