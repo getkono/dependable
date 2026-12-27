@@ -34,7 +34,10 @@ Each run compares the registry, the tag and the release, and does what is missin
 | Published, files missing | Builds again and adds what is missing. Archives that have their checksum are kept. |
 | Complete, Homebrew behind | Nothing on a push. Naming the version updates the formula. |
 
-An older version finished this way does not become the latest, and leaves Homebrew alone.
+An older version finished this way does not become the latest, and leaves Homebrew alone. This
+is checked just before each of the two, so it also holds for "Re-run failed jobs" on an old run.
+
+Runs go one at a time. The others wait, up to 100, and none replaces another.
 
 These need a person:
 
