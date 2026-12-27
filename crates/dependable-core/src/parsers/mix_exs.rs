@@ -20,6 +20,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -124,6 +125,8 @@ impl Parser for MixExsParser {
             places: HashSet::new(),
             elsewhere: false,
             computed: false,
+            variables: HashMap::new(),
+            work: 0,
         };
         read.project();
         read.found.sort_by_key(|(at, _)| *at);
@@ -165,6 +168,17 @@ struct Source<'a> {
     clauses: Vec<(Range<usize>, Range<usize>)>,
     /// The values given to each module attribute.
     attributes: HashMap<&'a str, Vec<Range<usize>>>,
+    /// The parts of lines that are patterns, because of the `->`, `<-` or `when` at the end
+    /// of each, in order.
+    patterns: Vec<Range<usize>>,
+}
+
+/// What a variable of one function is given.
+struct Variable {
+    values: Vec<Range<usize>>,
+    /// It is also given a value that is only a part of something, as a parameter is, or one
+    /// that [`MAX_WORK`] left no room to look for.
+    is_part: bool,
 }
 
 impl<'a> Source<'a> {
@@ -192,6 +206,10 @@ impl<'a> Source<'a> {
         if !open.is_empty() {
             return Err(malformed("a bracket is not closed"));
         }
+        let patterns = regex!(r"[\w \t,]*(->|<-|\bwhen\b)")
+            .captures_iter(&shape)
+            .filter_map(|caps| Some(caps.get(0)?.start()..caps.get(1)?.start()))
+            .collect();
         let mut source = Self {
             text,
             code,
@@ -200,6 +218,7 @@ impl<'a> Source<'a> {
             functions: HashMap::new(),
             clauses: Vec::new(),
             attributes: HashMap::new(),
+            patterns,
         };
         source.find_functions();
         source.find_attributes();
@@ -451,24 +470,37 @@ impl<'a> Source<'a> {
         first.unwrap_or(start..start)
     }
 
-    /// The values the variable `name` is given in the function around `at`, and whether it is
-    /// also given one that is only a part of something, as a parameter is. `None` where there
-    /// is no such variable.
-    fn variable(&self, name: &str, at: usize) -> Option<(Vec<Range<usize>>, bool)> {
-        let around = self
-            .clauses
-            .iter()
-            .find(|(head, body)| head.start <= at && at < body.end);
-        let (from, body, end) = match around {
+    /// The parameters and the body of the function around `at`.
+    fn clause(&self, at: usize) -> Option<&(Range<usize>, Range<usize>)> {
+        let next = self.clauses.partition_point(|(_, body)| body.end <= at);
+        self.clauses.get(next).filter(|(head, _)| head.start <= at)
+    }
+
+    /// Whether what ends at `at` is in a pattern, by what follows it in its line.
+    fn is_pattern(&self, at: usize) -> bool {
+        let next = self.patterns.partition_point(|pattern| pattern.end < at);
+        let pattern = self.patterns.get(next);
+        pattern.is_some_and(|pattern| pattern.start <= at)
+    }
+
+    /// The variable `name` of the function `clause`, or of code that is in none. `None` where
+    /// there is no such variable. How much is looked at for it is added to `work`.
+    fn variable(
+        &self,
+        name: &str,
+        clause: Option<&(Range<usize>, Range<usize>)>,
+        work: &mut usize,
+    ) -> Option<Variable> {
+        let (from, body, end) = match clause {
             Some((head, body)) => (head.start, body.start, body.end),
             None => (0, 0, self.shape.len()),
         };
+        *work += end - from;
         let shape = &self.shape[..end];
         let bytes = shape.as_bytes();
         let is_match = |rest: &str| {
             rest.starts_with('=') && !["==", "=~", "=>"].iter().any(|op| rest.starts_with(op))
         };
-        let is_pattern = |rest: &str| regex!(r"^[\w \t,]*(?:->|<-|\bwhen\b)").is_match(rest);
         let (mut values, mut is_part) = (Vec::new(), false);
         // Where the brackets around a pattern end.
         let mut pattern = from;
@@ -476,7 +508,7 @@ impl<'a> Source<'a> {
             let (start, stop) = (from + token.start(), from + token.end());
             if let Some(close) = self.pairs.get(&start) {
                 let rest = shape.get(close + 1..).unwrap_or_default();
-                if is_match(rest.trim_start()) || is_pattern(rest) {
+                if is_match(rest.trim_start()) || self.is_pattern(close + 1) {
                     pattern = pattern.max(*close);
                 }
                 continue;
@@ -488,17 +520,19 @@ impl<'a> Source<'a> {
                 continue;
             }
             let rest = shape[stop..].trim_start();
-            if start < body || start < pattern || is_pattern(&shape[stop..]) {
+            if start < body || start < pattern || self.is_pattern(stop) {
                 is_part = true;
             } else if is_match(rest) {
-                values.extend(
-                    self.statements(end - rest.len() + 1..end)
-                        .into_iter()
-                        .next(),
-                );
+                *work += rest.len();
+                if *work > MAX_WORK {
+                    is_part = true;
+                    break;
+                }
+                let value = self.statements(end - rest.len() + 1..end);
+                values.extend(value.into_iter().next());
             }
         }
-        (is_part || !values.is_empty()).then_some((values, is_part))
+        (is_part || !values.is_empty()).then_some(Variable { values, is_part })
     }
 
     /// The name and the value of `name: value`.
@@ -706,9 +740,13 @@ struct Read<'a> {
     elsewhere: bool,
     /// Some of the list is built in a way that is not followed here.
     computed: bool,
+    /// The variables looked for so far, by where the function each is in starts.
+    variables: HashMap<(Option<usize>, &'a str), Option<Rc<Variable>>>,
+    /// How much of [`MAX_WORK`] has been done.
+    work: usize,
 }
 
-impl Read<'_> {
+impl<'a> Read<'a> {
     fn project(&mut self) {
         let source = self.source;
         let bodies = |name| source.functions.get(name).into_iter().flatten().cloned();
@@ -732,10 +770,9 @@ impl Read<'_> {
 
         let mut code: Vec<_> = lists.into_iter().map(|list| (list, Role::List)).collect();
         let (mut read, mut given) = (HashSet::new(), HashSet::new());
-        let mut work = 0usize;
         while let Some((range, role)) = code.pop() {
-            work += range.len();
-            if work > MAX_WORK {
+            self.work += range.len();
+            if self.work > MAX_WORK {
                 self.computed = true;
                 break;
             }
@@ -973,6 +1010,16 @@ impl Read<'_> {
         }
     }
 
+    /// The variable `name` of the function around `at`, looked for only the first time.
+    fn variable(&mut self, name: &'a str, at: usize) -> Option<Rc<Variable>> {
+        let source = self.source;
+        let clause = source.clause(at);
+        let key = (clause.map(|(head, _)| head.start), name);
+        let work = &mut self.work;
+        let look = || source.variable(name, clause, work).map(Rc::new);
+        self.variables.entry(key).or_insert_with(look).clone()
+    }
+
     /// Account for `code`, a name or a call, which is given what is before it when it is
     /// `piped`.
     fn call(&mut self, code: Range<usize>, piped: bool, next: &mut Vec<(Range<usize>, Role)>) {
@@ -1033,12 +1080,12 @@ impl Read<'_> {
             self.computed = true;
             return;
         }
-        let variable = is_bare.then(|| source.variable(name, code.start)).flatten();
+        let variable = is_bare.then(|| self.variable(name, code.start)).flatten();
         let function = source.functions.get(name);
         self.elsewhere |= variable.is_none() && function.is_none();
-        if let Some((values, is_part)) = variable {
-            self.computed |= is_part;
-            next.extend(values.into_iter().map(|at| (at, Role::List)));
+        if let Some(variable) = variable {
+            self.computed |= variable.is_part;
+            next.extend(variable.values.iter().map(|at| (at.clone(), Role::List)));
         }
         let bodies = function.into_iter().flatten().cloned();
         next.extend(bodies.map(|at| (at, Role::List)));
@@ -1598,6 +1645,28 @@ end
             assert_eq!(names(&content), ["a", "b"], "{deps}");
             assert!(parse(&content).gaps.is_empty(), "{deps}");
         }
+    }
+
+    #[test]
+    fn looking_for_variables_ends_quickly() {
+        let plug = "a = {:plug, \"1.0.0\"}\n";
+        let start = std::time::Instant::now();
+        // One name, however often it is there, is looked for once.
+        let list = format!("{plug}[{}]", "a,".repeat(50_000));
+        for content in [list.clone(), project(&list)] {
+            assert_eq!(names(&content), ["plug"]);
+            assert!(parse(&content).gaps.is_empty());
+        }
+        // Too many names, or too many values of one, are given up on.
+        let others: String = (0..20_000).map(|i| format!("a{i},")).collect();
+        for content in [
+            format!("{plug}[a,{others}]"),
+            format!("{}[a]", plug.repeat(20_000)),
+        ] {
+            assert!(!parse(&content).gaps.is_empty());
+        }
+        // Far more than it takes, and far less than a scan for each name would.
+        assert!(start.elapsed().as_secs() < 60, "{:?}", start.elapsed());
     }
 
     #[test]
