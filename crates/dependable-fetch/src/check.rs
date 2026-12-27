@@ -1104,7 +1104,8 @@ impl Checker {
     /// Goes by the source and by where this checker's configuration sends the name. It asks
     /// nothing. Where several repositories are configured, only the one that answered tells,
     /// so `versions` is what [`fetch_versions_for`](Self::fetch_versions_for) gave, or `None`
-    /// before that, when the answer is `false`.
+    /// before that, when the answer is `false`. It is also `false` for an empty list where any
+    /// repository is private: that one may have the version the others lack.
     #[must_use]
     pub fn has_public_page(
         &self,
@@ -1122,7 +1123,11 @@ impl Checker {
             Route::ByAnswer => {
                 let fetcher = self.registries.get(&ecosystem);
                 let repositories = fetcher.map_or(&[][..], |fetcher| fetcher.repositories());
-                versions.is_some_and(|v| matches!(place(repositories, Ok(v)), Place::Public))
+                versions.is_some_and(|v| {
+                    // Nobody asked has the version, so it may be a private repository's.
+                    let unplaced = v.versions.is_empty() && any_private(repositories);
+                    !unplaced && matches!(place(repositories, Ok(v)), Place::Public)
+                })
             }
         }
     }
