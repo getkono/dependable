@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use toml_edit::{ImDocument, Item as TomlItem};
+use toml_edit::{Document, Item as TomlItem};
 
 use crate::item::{DependencyKind, Item, PackageSource};
 
@@ -34,7 +34,7 @@ pub struct WorkspaceDecl {
 /// declares no workspace.
 #[must_use]
 pub fn parse_workspace(content: &str) -> Option<WorkspaceDecl> {
-    let doc = ImDocument::parse(content.to_owned()).ok()?;
+    let doc = Document::parse(content.to_owned()).ok()?;
     let ws = doc
         .as_table()
         .get("workspace")
@@ -63,7 +63,7 @@ fn string_table(item: Option<&TomlItem>) -> BTreeMap<String, String> {
 /// (a workspace root with no `[package]`).
 #[must_use]
 pub fn parse_package_name(content: &str) -> Option<String> {
-    let doc = ImDocument::parse(content.to_owned()).ok()?;
+    let doc = Document::parse(content.to_owned()).ok()?;
     doc.as_table()
         .get("package")
         .and_then(TomlItem::as_table_like)?
@@ -140,7 +140,7 @@ pub fn resolve_workspace_inheritance(items: &mut [Item], declarations: &[Item]) 
 /// not below it.
 #[must_use]
 pub fn workspace_pointer(content: &str) -> Option<String> {
-    let doc = ImDocument::parse(content.to_owned()).ok()?;
+    let doc = Document::parse(content.to_owned()).ok()?;
     let package = doc.as_table().get("package")?.as_table_like()?;
     package.get("workspace")?.as_str().map(str::to_owned)
 }

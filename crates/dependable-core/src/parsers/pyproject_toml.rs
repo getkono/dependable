@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 
 use regex::Regex;
-use toml_edit::{Array, ImDocument, Item as TomlItem, TableLike};
+use toml_edit::{Array, Document, Item as TomlItem, TableLike};
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
@@ -30,7 +30,7 @@ impl Parser for PyprojectTomlParser {
             "   ",
             usize::from(content.starts_with('\u{feff}')),
         );
-        let doc = ImDocument::parse(content.as_str())?;
+        let doc = Document::parse(content.as_str())?;
         let root = doc.as_table();
         let mut read = Read {
             starts: line_starts(&content),
@@ -632,7 +632,7 @@ fn nav<'a>(root: &'a dyn TableLike, path: &[&str]) -> Option<&'a TomlItem> {
 #[must_use]
 pub fn setup_declares_nothing(content: &str, pyproject: Option<&str>) -> bool {
     let is_static = pyproject
-        .and_then(|text| ImDocument::parse(text.to_owned()).ok())
+        .and_then(|text| Document::parse(text.to_owned()).ok())
         .is_some_and(|doc| {
             let Some(project) = doc.get("project").and_then(TomlItem::as_table_like) else {
                 return false;
