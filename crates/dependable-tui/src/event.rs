@@ -38,6 +38,10 @@ pub fn action_for(key: KeyEvent, mode: Mode) -> Option<Action> {
             KeyCode::Char('q') => Action::Quit,
             _ => Action::ToggleHelp,
         }),
+        Mode::Notices => Some(match browse_key(key) {
+            Some(action @ (Action::Quit | Action::Move(_) | Action::JumpTo(_))) => action,
+            _ => Action::ToggleNotices,
+        }),
         Mode::Browse => browse_key(key),
     }
 }
@@ -80,6 +84,7 @@ fn browse_key(key: KeyEvent) -> Option<Action> {
         KeyCode::Char('i') => Action::ToggleInvert,
         KeyCode::Char('r') => Action::Refresh,
         KeyCode::Char('o') => Action::OpenLink,
+        KeyCode::Char('w') => Action::ToggleNotices,
         KeyCode::Char('?') => Action::ToggleHelp,
         _ => return None,
     })
@@ -108,6 +113,15 @@ pub fn action_for_mouse(
     if mode == Mode::Help {
         return match event.kind {
             MouseEventKind::Down(MouseButton::Left) => Some(Action::ToggleHelp),
+            _ => None,
+        };
+    }
+
+    if mode == Mode::Notices {
+        return match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => Some(Action::ToggleNotices),
+            MouseEventKind::ScrollDown => Some(Action::Move(WHEEL_ROWS)),
+            MouseEventKind::ScrollUp => Some(Action::Move(-WHEEL_ROWS)),
             _ => None,
         };
     }
@@ -210,6 +224,24 @@ mod tests {
         assert_eq!(
             action_for(press(KeyCode::Char('q')), Mode::Help),
             Some(Action::Quit)
+        );
+    }
+
+    #[test]
+    fn the_notices_scroll_and_any_other_key_closes_them() {
+        for (code, action) in [
+            (KeyCode::Char('j'), Action::Move(1)),
+            (KeyCode::PageUp, Action::Move(-10)),
+            (KeyCode::Char('G'), Action::JumpTo(End::Bottom)),
+            (KeyCode::Char('q'), Action::Quit),
+            (KeyCode::Char('w'), Action::ToggleNotices),
+            (KeyCode::Esc, Action::ToggleNotices),
+        ] {
+            assert_eq!(action_for(press(code), Mode::Notices), Some(action));
+        }
+        assert_eq!(
+            action_for(press(KeyCode::Char('w')), Mode::Browse),
+            Some(Action::ToggleNotices)
         );
     }
 

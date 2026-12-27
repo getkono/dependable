@@ -13,9 +13,10 @@ dependable-fetch.workspace = true
 ratatui.workspace = true
 globset.workspace = true
 jiff.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 thiserror.workspace = true
 tracing.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 wiremock.workspace = true
