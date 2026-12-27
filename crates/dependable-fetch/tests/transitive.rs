@@ -153,6 +153,67 @@ source = "sparse+https://crates.corp.example/index/"
     );
 }
 
+/// `Cargo.lock` gives a crate a `[patch]` took from a path no source, as it gives a project
+/// here. A published crate depends only on published ones, so one it depends on was replaced.
+#[tokio::test]
+async fn a_transitive_crate_replaced_by_local_code_is_a_gap_and_is_never_sent() {
+    let lock = format!(
+        r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.1.0"
+dependencies = ["helper", "middle"]
+
+[[package]]
+name = "helper"
+version = "0.1.0"
+
+[[package]]
+name = "middle"
+version = "2.0.0"
+source = "{CRATES_IO}"
+dependencies = ["patched"]
+
+[[package]]
+name = "patched"
+version = "1.0.0"
+"#
+    );
+    let server = server().await;
+    let dir = tempfile::tempdir().unwrap();
+    let lockfile = dir.path().join("Cargo.lock");
+    std::fs::write(&lockfile, lock).unwrap();
+    let checked = check(&server, &lockfile).await;
+    // `helper` is a path dependency of the project itself, which is nothing to report.
+    let [gap] = checked.coverage.gaps() else {
+        panic!("{:?}", checked.coverage.gaps());
+    };
+    assert_eq!(gap.kind, GapKind::UnidentifiedSource);
+    let package = gap.package.as_ref().unwrap();
+    assert_eq!(package.name, "patched");
+    assert_eq!(package.version.as_deref(), Some("1.0.0"));
+    assert_eq!(checked.coverage.verified(), 1);
+    assert_eq!(checked.locked_packages, Some(2));
+    let sent = sent(&server).await;
+    assert!(
+        sent.contains("middle") && !sent.contains("patched"),
+        "{sent}"
+    );
+
+    // With scanning off nothing is claimed about it, but the packages are the same.
+    let unscanned = Checker::builder()
+        .vulnerabilities(false)
+        .disk_cache(false)
+        .build()
+        .unwrap()
+        .check_lockfile(&lockfile)
+        .await
+        .unwrap();
+    assert!(unscanned.coverage.is_complete());
+    assert_eq!(unscanned.locked_packages, Some(2));
+}
+
 #[tokio::test]
 async fn a_nested_npm_copy_is_scanned_at_its_own_version() {
     let lock = r#"{"name":"app","lockfileVersion":3,"packages":{

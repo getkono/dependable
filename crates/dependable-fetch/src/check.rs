@@ -1562,11 +1562,13 @@ impl Checker {
             }
         };
         let replaced = replaced_crates(&lock, ecosystem);
-        check.installed = lock
-            .packages
-            .iter()
-            .enumerate()
-            .filter(|(i, package)| package.source.is_some() || replaced.contains(i))
+        // Without a source it is a project in this repository, unless it was put in the
+        // place of a published crate.
+        let packages = || {
+            let all = lock.packages.iter().enumerate();
+            all.filter(|(i, package)| package.source.is_some() || replaced.contains(i))
+        };
+        check.installed = packages()
             .map(|(_, package)| InstalledPackage {
                 source: package.source.clone(),
                 ..InstalledPackage::new(&package.name, package.version.clone())
@@ -1586,8 +1588,7 @@ impl Checker {
             check.warnings.push(why);
         }
         let Some(osv) = &self.osv else {
-            check.locked_packages =
-                Some(lock.packages.iter().filter(|p| p.source.is_some()).count());
+            check.locked_packages = Some(packages().count());
             return Ok(check);
         };
         let place = label(path);
@@ -1597,26 +1598,26 @@ impl Checker {
             .and_then(|f| f.registry_root());
         let mut seen: HashSet<(&str, Option<&str>, Option<String>)> = HashSet::new();
         let mut at: Vec<usize> = Vec::new();
-        for (i, package) in lock.packages.iter().enumerate() {
-            // Without a source it is a project in this repository.
-            if package.source.is_none() {
-                continue;
-            }
+        for (i, package) in packages() {
             let version = package.version.as_deref();
             // One version installed in two places is one package, unless one of the two
             // came from somewhere else.
-            let why = unpublished(package.source.as_deref(), ecosystem, mirror).or_else(|| {
-                match self.route(ecosystem, &package.name) {
-                    Route::Public => None,
-                    Route::Private(why) => Some(why),
-                    // No registry is asked here, so nothing says which one it is from.
-                    Route::ByAnswer => self
-                        .registries
-                        .get(&ecosystem)
-                        .is_some_and(|fetcher| any_private(fetcher.repositories()))
-                        .then(|| "may come from a private repository".to_owned()),
-                }
-            });
+            let why = if replaced.contains(&i) {
+                Some(REPLACED.to_owned())
+            } else {
+                unpublished(package.source.as_deref(), ecosystem, mirror).or_else(|| {
+                    match self.route(ecosystem, &package.name) {
+                        Route::Public => None,
+                        Route::Private(why) => Some(why),
+                        // No registry is asked here, so nothing says which one it is from.
+                        Route::ByAnswer => self
+                            .registries
+                            .get(&ecosystem)
+                            .is_some_and(|fetcher| any_private(fetcher.repositories()))
+                            .then(|| "may come from a private repository".to_owned()),
+                    }
+                })
+            };
             if !seen.insert((&package.name, version, why.clone())) {
                 continue;
             }
@@ -1932,12 +1933,7 @@ impl Checker {
                             if ecosystem == Ecosystem::Rust =>
                         {
                             no_license.insert(i);
-                            standing.unpublished.insert(
-                                i,
-                                "is replaced by code in this repository, which advisories for \
-                                 the published version may not describe"
-                                    .to_owned(),
-                            );
+                            standing.unpublished.insert(i, REPLACED.to_owned());
                         }
                         Some(LockedPackage { source: None, .. }) => {
                             // A sibling project, whatever the constraint looks like.
@@ -3015,6 +3011,10 @@ fn currency_is_unknowable(
          version: {outcome}, and `fix` cannot apply to a {name} project."
     ))
 }
+
+/// Why a crate a `[patch]` replaced with local code is not looked up.
+const REPLACED: &str = "is replaced by code in this repository, which advisories for the \
+                        published version may not describe";
 
 /// The crates a `[patch]` replaced with local code, as far as `Cargo.lock` alone tells: a
 /// published crate cannot depend on a path, so one that depends on a package without a source
