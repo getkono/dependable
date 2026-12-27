@@ -49,6 +49,16 @@ fn config(name: &str, content: &str) -> (TempDir, PathBuf) {
     (tmp, path)
 }
 
+/// The binary, as run outside a GitHub Actions job. The suite itself runs in one in CI, where
+/// an inherited variable would turn annotations on or write to the job's own summary.
+fn dependable() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+    for key in ["GITHUB_ACTIONS", "GITHUB_WORKSPACE", "GITHUB_STEP_SUMMARY"] {
+        command.env_remove(key);
+    }
+    command
+}
+
 fn check(config: &Path, extra: &[&str], env: &[(&str, &str)]) -> Output {
     let fixture = fixture();
     let mut args = vec![
@@ -58,7 +68,7 @@ fn check(config: &Path, extra: &[&str], env: &[(&str, &str)]) -> Output {
         config.to_str().expect("config path"),
     ];
     args.extend_from_slice(extra);
-    let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+    let mut command = dependable();
     command.args(&args);
     // Inherited overrides would silently change what is under test.
     for key in [
@@ -398,7 +408,7 @@ fn the_document_tells_a_policy_that_passed_from_one_that_was_not_evaluated() {
             r#"{"dependencies": {"left-pad": "git+https://git.example/left-pad.git"}}"#,
         )
         .expect("write the manifest");
-        let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        let output = dependable()
             .args(["check", "--no-vuln", "--format", "json", "--config"])
             .arg(&config)
             .arg(&project)
@@ -444,28 +454,40 @@ fn a_policy_message_cannot_control_the_terminal_or_the_runner() {
         format!("{{\"dependencies\": {{\"{hostile}\": \"git+https://git.example/x.git\"}}}}"),
     )
     .expect("write the manifest");
-    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
-        .args(["check", "--no-vuln", "--config"])
-        .arg(&config)
-        .arg(&project)
-        .env_remove("DEPENDABLE_NO_POLICY")
-        .env_remove("DEPENDABLE_FAIL_ON")
-        .output()
-        .expect("run dependable");
-    let stderr = stderr(&output);
-    assert_eq!(code(&output), 1, "{stderr}");
-    assert!(
-        stderr.contains("policy violation: denied_packages"),
-        "{stderr}"
-    );
-    assert!(stderr.contains("policy not evaluated"), "{stderr}");
-    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
-    assert!(
-        !stderr
+    for annotations in ["never", "always"] {
+        let output = dependable()
+            .args([
+                "check",
+                "--no-vuln",
+                "--annotations",
+                annotations,
+                "--config",
+            ])
+            .arg(&config)
+            .arg(&project)
+            .env_remove("DEPENDABLE_NO_POLICY")
+            .env_remove("DEPENDABLE_FAIL_ON")
+            .output()
+            .expect("run dependable");
+        let stderr = stderr(&output);
+        assert_eq!(code(&output), 1, "{stderr}");
+        assert!(
+            stderr.contains("policy violation: denied_packages"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("policy not evaluated"), "{stderr}");
+        assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+        // The only commands the runner may see are the annotations asked for.
+        let commands: Vec<_> = stderr
             .lines()
-            .any(|line| line.trim_start().starts_with("::")),
-        "{stderr}"
-    );
+            .filter(|line| line.trim_start().starts_with("::"))
+            .collect();
+        assert_eq!(commands.is_empty(), annotations == "never", "{stderr}");
+        assert!(
+            commands.iter().all(|line| line.starts_with("::error ")),
+            "{stderr}"
+        );
+    }
 }
 
 /// Serve `documents`, given as `(path, body)`, and 404 for anything else. Returns the
@@ -553,7 +575,7 @@ fn check_licenses(direct: &str, transitive: &str, unknown: &str) -> (i32, String
         ),
     )
     .expect("write the lockfile");
-    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+    let output = dependable()
         .args(["check", "--no-vuln", "--config"])
         .arg(&config)
         .arg(&project)
@@ -631,7 +653,7 @@ fn a_real_advisory_trips_the_cvss_gate() {
     let (_tmp, config) = config("policy_live", "[policy]\nmax_cvss = 0.1\n");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample-rust");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+    let output = dependable()
         .args([
             "check",
             fixture.to_str().expect("fixture path"),
