@@ -507,12 +507,18 @@ impl Engine {
             manifests = included;
         }
         if self.lockfiles == Lockfiles::Ignore {
-            for report in &out.reports {
-                if let Some(path) =
-                    governing_lockfile(&report.path, |path| lockfiles.contains_key(&real(path)))
-                {
-                    lockfiles.entry(real(&path)).or_insert((path, Vec::new()));
-                }
+            // Each manifest names the one it would have had. They are recorded below, once each
+            // with the ones discovery found.
+            for ledger in &mut ledgers {
+                ledger.retain_gaps(|gap| {
+                    let path = base.locate(&gap.path);
+                    let ignored = gap.kind == GapKind::PartialTree
+                        && LockfileKind::detect(&path).is_some_and(|k| !k.is_dependency_source());
+                    if ignored {
+                        lockfiles.entry(real(&path)).or_insert((path, Vec::new()));
+                    }
+                    !ignored
+                });
             }
             for (path, _) in lockfiles.values().filter(|(path, _)| !is_list(path)) {
                 out.coverage.record(ignored_lockfile(path, base));
@@ -593,29 +599,6 @@ impl Engine {
 /// on one.
 fn is_list(path: &Path) -> bool {
     LockfileKind::detect(path).is_some_and(LockfileKind::is_dependency_source)
-}
-
-/// The lockfile that would govern `manifest`, for naming one that is not read. `None` when
-/// there is none, or when `known` says the nearest one is accounted for already, which
-/// saves parsing it once for every member of a workspace.
-fn governing_lockfile(manifest: &Path, known: impl Fn(&Path) -> bool) -> Option<PathBuf> {
-    let kind = ManifestKind::detect(manifest)?;
-    // Absolute, since the search goes up from it.
-    let dir = match manifest.parent()? {
-        dir if dir.as_os_str().is_empty() => Path::new("."),
-        dir => dir,
-    };
-    let absolute = std::fs::canonicalize(dir).ok()?.join(manifest.file_name()?);
-    let (nearest, _) = dependable_fetch::locate_lockfile(&absolute, kind)?;
-    if known(&nearest) {
-        return None;
-    }
-    let content = std::fs::read_to_string(manifest).ok()?;
-    match dependable_fetch::project_lock(manifest, kind, &content) {
-        Ok(found) => found.map(|found| found.path),
-        // It does not read, or leaves this project out, which no longer matters here.
-        Err(_) => Some(nearest),
-    }
 }
 
 /// The gap for a lockfile `--no-lock-file` or `[global] lock_file = false` leaves unread.

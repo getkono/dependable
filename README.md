@@ -124,9 +124,10 @@ path = "pom.xml"
 reason = "Transitive dependencies are scanned elsewhere"
 ```
 
-A project without a lockfile has no exact versions, so its ranges are reported as not
-verified. Commit a lockfile, or acknowledge it. A lockfile you switch off, with
-`--no-lock-file` or `lock_file = false`, is reported as not verified too.
+A Cargo, npm, Python, PHP, Dart or Elixir manifest without a lockfile is reported as not
+verified, since what its dependencies bring in is not known. So is each version range in it,
+which is not an exact version. Commit a lockfile, or acknowledge them. A lockfile you switch
+off, with `--no-lock-file` or `lock_file = false`, is reported as not verified too.
 
 Symlinks to folders are not followed. One that leads to a manifest or lockfile outside what is
 scanned is reported as not verified: scan its target separately, or acknowledge it.
