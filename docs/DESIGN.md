@@ -44,8 +44,8 @@ dependencies inside a `<profile>`, follow the same rule.
 .NET, Maven, Gradle, Deno and `requirements.txt` have no lockfile that is read here. A manifest
 of theirs that installs anything is a `partial-tree` gap, because its transitive dependencies
 were never seen, however exact its own versions are. A manifest that installs nothing is not,
-and neither is one whose unreadable lockfile is a gap already. The gap is about the scan, so
-`--no-vuln` leaves it out.
+and neither is one whose unreadable lockfile is a gap already. The gap is about what judges
+those dependencies, so `--no-vuln` leaves it out unless `allowed_licenses` is set.
 
 A .NET reference without a version takes the one in the nearest `Directory.Packages.props`
 above it, or each of them where that file has several. A `<PackageVersion Update>` in the
@@ -75,6 +75,23 @@ advisory requests and refuses packages it does not cover. Registry lookups still
 **No local order.** Maven, NuGet and Composer version order is not implemented here, so for
 those OSV's answer is used without a second opinion. That is one reason they are
 experimental.
+
+## Licenses
+
+Looked up only for `[policy] allowed_licenses` and `list --licenses`. Each package is asked
+about where its versions come from, and one its lockfile takes from elsewhere is not asked
+about at all, for the reasons under [Privacy](#privacy). Its license is then unknown, and so is
+that of a crate a `[patch]` replaced with local code, where the manifest declares it or a
+published crate depends on it. If only path dependencies depend on it, `Cargo.lock` shows it as
+one more of them, and it is exempt as they are. An answer is kept by registry, name and version,
+so two packages that share a name never share a license.
+
+The version in use is what counts, since a package can change its license. crates.io, npm and
+Packagist state one for each version, and PyPI on each release's own page. Hex keeps one for
+the package, which is that of the release published last, so any other version is unknown.
+
+Requests are retried like any other, and one that still fails is a gap. Those to the crates.io
+web API are at least a second apart, which its crawler policy asks for.
 
 ## Several Maven repositories
 

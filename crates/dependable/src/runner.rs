@@ -15,6 +15,7 @@ use dependable_fetch::core::{
     is_dotnet_project, lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project,
     parse_workspace, resolve_central_versions, resolve_workspace_inheritance,
 };
+use dependable_fetch::registries::publishes_metadata;
 use dependable_fetch::{
     CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
     Item, JsrFetcher, LockfileKind, ManifestCheck, ManifestKind, MavenCentralFetcher, NpmFetcher,
@@ -46,8 +47,8 @@ struct Settings {
     depth: usize,
     check_lockfile: bool,
     check_vuln: bool,
-    /// Whether to collect each dependency's registry-declared license. Only
-    /// `check` sets it, and only when `[policy] allowed_licenses` needs it.
+    /// Whether to collect each dependency's registry-declared license: for
+    /// `[policy] allowed_licenses`, or `list --licenses`.
     licenses: bool,
     /// Look up the versions each dependency could move to. Only `fix` writes them.
     vet_upgrades: bool,
@@ -205,8 +206,8 @@ impl Engine {
             .http_client(client.clone())
             .rust_registry(settings.registry.clone(), None)
             .vulnerabilities(settings.check_vuln)
-            // License collection costs one metadata request per dependency, so
-            // it rides on a `[policy] allowed_licenses` that will consume it.
+            // License collection costs at least a request per installed package, so it
+            // rides on what will consume it.
             .licenses(settings.licenses)
             .vet_upgrades(settings.vet_upgrades)
             .osv_url(settings.osv_url.clone())
@@ -1188,7 +1189,7 @@ fn require_manifest(named: Option<&Path>) -> anyhow::Result<()> {
 /// `dependable list`
 ///
 /// Offline by default: every manifest is parsed, its declared identity read, and any
-/// sibling lockfile applied. Only `--features` touches the network.
+/// sibling lockfile applied. Only `--features` and `--licenses` touch the network.
 pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
     require_manifest(args.manifest.as_deref())?;
     let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
@@ -1241,6 +1242,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         return Ok(inventory_code(incomplete));
     }
     let mut reports = Vec::new();
+    let mut paths = Vec::new();
     for manifest in &manifests {
         let Some(kind) = ManifestKind::detect(manifest) else {
             continue;
@@ -1309,6 +1311,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         let meta = parse_project(kind, &content);
         let (version, version_inherited) = resolve_version(manifest, kind, &content, &meta);
 
+        paths.push(manifest);
         reports.push(ProjectReport {
             relative: relative_to(&root, manifest),
             ecosystem: kind.ecosystem(),
@@ -1326,18 +1329,49 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         });
     }
 
-    // Second passes, so one HTTP client — and one request per distinct package —
-    // serves every manifest. Fetching inside the loop above asked the registry the
-    // same question once per member that declared the crate.
-    if args.features {
-        crate::features::fetch_all(&mut reports).await?;
-    }
-    if args.licenses {
-        crate::licenses::fetch_all(&mut reports).await?;
+    if args.features || args.licenses {
+        // One checker for every manifest, so a package several of them declare is asked
+        // about once.
+        let engine = Engine::new(&list_settings(&args, &cfg)?, &cfg, &project, false)?;
+        for (path, report) in paths.iter().zip(&mut reports) {
+            let features = args.features && report.ecosystem == Ecosystem::Rust;
+            let licenses = args.licenses && publishes_metadata(report.ecosystem);
+            if !features && !licenses {
+                continue;
+            }
+            // Already read above, so what fails here is an ecosystem that is switched off.
+            let Ok(check) = engine.checker.check_path(path).await else {
+                continue;
+            };
+            if features {
+                crate::features::fill(report, &check);
+            }
+            if licenses {
+                crate::licenses::fill(report, &check);
+            }
+        }
     }
 
     output::list::render(args.format, &reports, &root)?;
     Ok(inventory_code(incomplete))
+}
+
+/// Settings for what `list` looks up: versions and licenses, and no advisories.
+fn list_settings(args: &ListArgs, cfg: &Config) -> anyhow::Result<Settings> {
+    Ok(Settings {
+        concurrency: env_concurrency()?.unwrap_or(cfg.global.concurrency).max(1),
+        depth: args.depth,
+        check_lockfile: !args.no_lock_file,
+        check_vuln: false,
+        licenses: args.licenses,
+        vet_upgrades: false,
+        cache: !env_flag("DEPENDABLE_NO_CACHE"),
+        fail_on: FailOn::None,
+        unstable: cfg.global.unstable.into(),
+        registry: cfg.rust.registry.clone(),
+        osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: None,
+    })
 }
 
 /// `list` prints everything it could read, and exits 2 when something could not be.

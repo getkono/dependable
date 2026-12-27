@@ -7,6 +7,7 @@
 use std::path::PathBuf;
 
 use dependable_core::{CheckResult, Ecosystem};
+use dependable_fetch::InstalledPackage;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -95,9 +96,9 @@ pub struct ManifestResults {
     /// `false` from [`ManifestResults::new`]; set it with
     /// [`ManifestResults::with_dependencies_unread`].
     pub dependencies_unread: bool,
-    /// For a lockfile, every package it installs, by name and version.
+    /// For a lockfile, every package it installs.
     /// [`Self::results`] has only those worth a row.
-    pub installed: Vec<(String, Option<String>)>,
+    pub installed: Vec<InstalledPackage>,
 }
 
 impl ManifestResults {

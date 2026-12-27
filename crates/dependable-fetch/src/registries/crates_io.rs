@@ -1,11 +1,15 @@
 //! The crates.io sparse-index fetcher.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use ::semver::Version;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
+use tokio::sync::Mutex;
+use tokio::time::Instant;
 
 use super::{FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher};
 use crate::error::FetchError;
@@ -16,6 +20,10 @@ const DEFAULT_INDEX: &str = "https://index.crates.io";
 /// carry (repository, license, homepage, owners, downloads).
 const DEFAULT_API: &str = "https://crates.io/api/v1";
 
+/// The least time between two requests to the web API: its crawler policy allows one a
+/// second. The sparse index is a CDN and has no such limit.
+const API_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Fetches crate versions from a crates.io-compatible sparse index.
 #[derive(Clone)]
 pub struct CratesIoFetcher {
@@ -25,6 +33,9 @@ pub struct CratesIoFetcher {
     /// The crates.io web API base, or `None` for an alternate registry, which
     /// serves a sparse index but no such API.
     api_url: Option<String>,
+    /// When the next API request may be sent. Shared by clones, since the limit is on all
+    /// of them together.
+    api_turn: Arc<Mutex<Option<Instant>>>,
 }
 
 #[derive(Deserialize)]
@@ -65,6 +76,7 @@ impl CratesIoFetcher {
             base_url: DEFAULT_INDEX.to_string(),
             auth: None,
             api_url: Some(DEFAULT_API.to_string()),
+            api_turn: Arc::default(),
         }
     }
 
@@ -96,6 +108,7 @@ impl CratesIoFetcher {
             base_url,
             auth,
             api_url,
+            api_turn: Arc::default(),
         }
     }
 
@@ -112,6 +125,43 @@ impl CratesIoFetcher {
         self.api_url = Some(api_url.into().trim_end_matches('/').to_string());
         self
     }
+
+    /// Send one GET to the web API, once [`API_INTERVAL`] has passed since the last.
+    async fn api_get(&self, url: String) -> Result<reqwest::Response, FetchError> {
+        {
+            // Held while waiting, so requests go out in the order they were asked for.
+            let mut next = self.api_turn.lock().await;
+            if let Some(at) = *next {
+                tokio::time::sleep_until(at).await;
+            }
+            *next = Some(Instant::now() + API_INTERVAL);
+        }
+        Ok(self.client.get(url).send().await?)
+    }
+
+    /// What the web API says about `name`, or `None` for an alternate registry, which
+    /// serves an index but no such API.
+    async fn describe(&self, name: &str) -> Result<Option<CrateResponse>, FetchError> {
+        let Some(api) = self.api_url.as_deref() else {
+            return Ok(None);
+        };
+        let resp = self.api_get(format!("{api}/crates/{name}")).await?;
+        let status = resp.status();
+        if is_absent(status) {
+            return Err(FetchError::NotFound(name.to_string()));
+        }
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                code: status.as_u16(),
+                package: name.to_string(),
+            });
+        }
+        let body = resp.json().await.map_err(|e| FetchError::Decode {
+            package: name.to_string(),
+            detail: e.to_string(),
+        })?;
+        Ok(Some(body))
+    }
 }
 
 /// The `GET /api/v1/crates/{name}` response, narrowed to what we render.
@@ -121,6 +171,16 @@ struct CrateResponse {
     krate: CrateInfo,
     #[serde(default)]
     versions: Vec<VersionInfo>,
+}
+
+impl CrateResponse {
+    /// The license of every release that states one.
+    fn licenses(&self) -> BTreeMap<String, String> {
+        self.versions
+            .iter()
+            .filter_map(|v| Some((v.num.clone()?, v.license.clone()?)))
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
@@ -231,30 +291,11 @@ impl RegistryFetcher for CratesIoFetcher {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<PackageMetadata>, FetchError>> {
         async move {
-            // An alternate registry serves an index but no crates.io API.
-            let Some(api) = self.api_url.as_deref() else {
+            let (Some(api), Some(body)) = (self.api_url.as_deref(), self.describe(name).await?)
+            else {
                 return Ok(None);
             };
-
-            let resp = self
-                .client
-                .get(format!("{api}/crates/{name}"))
-                .send()
-                .await?;
-            let status = resp.status();
-            if is_absent(status) {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body: CrateResponse = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let licenses = body.licenses();
 
             // Every listed release is dated in this same response, so the whole
             // version -> date map costs nothing beyond what we already fetched.
@@ -272,6 +313,7 @@ impl RegistryFetcher for CratesIoFetcher {
                 homepage: body.krate.homepage,
                 documentation: body.krate.documentation,
                 license: newest.and_then(|v| v.license.clone()),
+                licenses,
                 owners: Vec::new(),
                 downloads: body.krate.downloads,
                 latest_published: newest.and_then(|v| v.created_at.clone()),
@@ -282,11 +324,7 @@ impl RegistryFetcher for CratesIoFetcher {
 
             // Owners are a second endpoint. They are enrichment, not the point:
             // a failure here must not cost the caller everything else.
-            if let Ok(resp) = self
-                .client
-                .get(format!("{api}/crates/{name}/owners"))
-                .send()
-                .await
+            if let Ok(resp) = self.api_get(format!("{api}/crates/{name}/owners")).await
                 && resp.status().is_success()
                 && let Ok(owners) = resp.json::<OwnersResponse>().await
             {
@@ -305,6 +343,19 @@ impl RegistryFetcher for CratesIoFetcher {
             }
 
             Ok(Some(meta))
+        }
+        .boxed()
+    }
+
+    /// Without the owners, which are a second request.
+    fn fetch_licenses<'a>(
+        &'a self,
+        name: &'a str,
+        _version: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, FetchError>> {
+        async move {
+            let body = self.describe(name).await?;
+            Ok(body.map(|body| body.licenses()).unwrap_or_default())
         }
         .boxed()
     }

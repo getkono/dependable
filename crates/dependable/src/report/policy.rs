@@ -79,14 +79,16 @@ pub struct Policy {
     /// rule is in force. Defaults to [`UnratedPolicy::Fail`].
     #[serde(skip_serializing_if = "UnratedPolicy::is_default")]
     pub unrated_advisories: UnratedPolicy,
-    /// SPDX license identifiers a dependency's declared license must lie within.
+    /// SPDX license identifiers the declared license of every package must lie within,
+    /// those only a lockfile names included. Judged on the version in use. Code in this
+    /// repository is exempt.
     ///
     /// **Empty is inert**: with no entry the license rule does not run at all,
     /// [`Self::unknown_licenses`] included, so a project that has never asked for
     /// license policy never sees a license finding.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub allowed_licenses: Vec<String>,
-    /// What to do about a dependency whose license is missing or unreadable while
+    /// What to do about a package whose license is missing or unreadable while
     /// [`Self::allowed_licenses`] is in force. Defaults to
     /// [`UnknownLicensePolicy::Fail`].
     #[serde(skip_serializing_if = "UnknownLicensePolicy::is_default")]
@@ -387,9 +389,11 @@ impl Rule {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LicenseVerdict {
-    /// No license reached the report — not collected, or the registry publishes
-    /// none. Never "unlicensed".
+    /// No license reached the report: the registry gives none for this version, or was
+    /// not asked. Never "unlicensed".
     Missing,
+    /// The package comes from a git repository, so no registry declares its license.
+    Git,
     /// A license was declared, but it is not an SPDX expression that can be read.
     Unparsed,
     /// The expression was read, and the allowlist does not cover it.
@@ -550,7 +554,10 @@ impl Finding {
                     "license `{}` is not a recognised SPDX expression",
                     declared.as_deref().unwrap_or("")
                 ),
-                _ => "no license declared by the registry".to_string(),
+                LicenseVerdict::Git => {
+                    "comes from a git repository, so no registry declares its license".to_string()
+                }
+                LicenseVerdict::Missing => "no license is known for the version in use".to_string(),
             },
             Detail::Unrated {
                 count, advisories, ..
@@ -604,9 +611,10 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
         Rule::FailOnSeverity
     };
 
-    // Whether *any* dependency carried license data, for the note below: a
-    // configured allowlist with nothing to measure needs explaining once, not a
-    // wall of unexplained warnings.
+    // How many packages the license rule applies to, and whether *any* carried license
+    // data, for the note below: a configured allowlist with nothing to measure needs
+    // explaining once, not a wall of unexplained warnings.
+    let mut licensable = 0;
     let mut any_license = false;
 
     let mut unmeasured = Vec::new();
@@ -614,7 +622,6 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
         let ecosystem = manifest.ecosystem;
         for result in &manifest.results {
             outcome.evaluated += 1;
-            any_license |= result.license.is_some();
             let name = result.item.name.as_str();
             let current = current_version(result);
             let mut push = |level: Level, rule: Rule, detail: Detail, reason: Option<String>| {
@@ -718,39 +725,15 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
 
             // 4. License allowlist. Skipped entirely when no allowlist is
             //    configured — `unknown_licenses` included — so nobody who has not
-            //    asked for license policy is told about licenses.
-            if !policy.allowed_licenses.is_empty() {
-                let verdict = match result.license.as_deref() {
-                    None => Some(LicenseVerdict::Missing),
-                    Some(declared) => match spdx::evaluate(declared, &policy.allowed_licenses) {
-                        spdx::Verdict::Allowed => None,
-                        spdx::Verdict::Denied => Some(LicenseVerdict::Denied),
-                        spdx::Verdict::Unparsed => Some(LicenseVerdict::Unparsed),
-                    },
-                };
-                // A license that was read and is not allowed always fails; one
-                // that could not be read is governed by the knob, which never
-                // silently passes it.
-                let level = match verdict {
-                    None => None,
-                    Some(LicenseVerdict::Denied) => Some(Level::Violation),
-                    Some(_) => match policy.unknown_licenses {
-                        UnknownLicensePolicy::Ignore => None,
-                        UnknownLicensePolicy::Warn => Some(Level::Warning),
-                        UnknownLicensePolicy::Fail => Some(Level::Violation),
-                    },
-                };
-                if let (Some(verdict), Some(level)) = (verdict, level) {
-                    push(
-                        level,
-                        Rule::License,
-                        Detail::License {
-                            declared: result.license.clone(),
-                            verdict,
-                            allowed: policy.allowed_licenses.clone(),
-                        },
-                        None,
-                    );
+            //    asked for license policy is told about licenses. Code in this
+            //    repository is the project's own, and no registry licenses it.
+            if !policy.allowed_licenses.is_empty() && result.item.source != PackageSource::Local {
+                licensable += 1;
+                any_license |= result.license.is_some();
+                let git = result.item.source == PackageSource::Git;
+                if let Some((level, detail)) = judge_license(policy, result.license.as_deref(), git)
+                {
+                    push(level, Rule::License, detail, None);
                 }
             }
 
@@ -876,7 +859,8 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
     // What a lockfile installs without anything declaring it. Its rows above are only the
     // packages worth one.
     for manifest in &report.manifests {
-        for (name, version) in &manifest.installed {
+        for package in &manifest.installed {
+            let (name, version) = (&package.name, &package.version);
             let named =
                 |entry_eco, entry: &str| matches(entry_eco, entry, manifest.ecosystem, name);
             let mut found = Vec::new();
@@ -885,7 +869,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 .iter()
                 .any(|e| named(e.ecosystem, &e.name))
             {
-                found.push((Rule::DeniedPackage, Detail::Denied, None));
+                found.push((Level::Violation, Rule::DeniedPackage, Detail::Denied, None));
             }
             for entry in &policy.minimum_versions {
                 if !named(entry.ecosystem, &entry.name) {
@@ -897,6 +881,7 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                 match below {
                     Some(false) => {}
                     Some(true) => found.push((
+                        Level::Violation,
                         Rule::MinimumVersion,
                         Detail::MinimumVersion {
                             required: entry.min_version.clone(),
@@ -910,16 +895,28 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
                     }),
                 }
             }
-            for (rule, detail, reason) in found {
+            if !policy.allowed_licenses.is_empty() && !package.is_from_directory() {
+                licensable += 1;
+                any_license |= package.license.is_some();
+                let license = package.license.as_deref();
+                if let Some((level, detail)) = judge_license(policy, license, package.is_from_git())
+                {
+                    found.push((level, Rule::License, detail, None));
+                }
+            }
+            for (level, rule, detail, reason) in found {
+                // The detail too: one version from two sources may be licensed twice over.
+                // A manifest states no version for a git dependency.
                 let reported = outcome.findings.iter().any(|f| {
                     f.rule == rule
                         && f.ecosystem == manifest.ecosystem
-                        && f.package == *name
-                        && f.current == *version
+                        && matches(None, &f.package, f.ecosystem, name)
+                        && (f.current == *version || f.current.is_none())
+                        && f.detail == detail
                 });
                 if !reported {
                     outcome.findings.push(Finding {
-                        level: Level::Violation,
+                        level,
                         rule,
                         manifest: manifest.path.clone(),
                         ecosystem: manifest.ecosystem,
@@ -937,16 +934,43 @@ pub fn evaluate(report: &Report, policy: &Policy) -> PolicyOutcome {
     // An allowlist with no license data behind it still emits its findings — a
     // `fail` setting has to fail — but the reason for all of them is one thing,
     // said once.
-    if !policy.allowed_licenses.is_empty() && outcome.evaluated > 0 && !any_license {
+    if licensable > 0 && !any_license {
         outcome.notes.push(
-            "`allowed_licenses` is set but no dependency carried license data; \
-             license collection was not enabled, so every dependency is reported \
-             under `unknown_licenses`"
+            "`allowed_licenses` is set but no dependency carried license data: no \
+             registry that was asked gave any, so every dependency is judged by \
+             `unknown_licenses`"
                 .to_string(),
         );
     }
 
     outcome
+}
+
+/// What the license rule says about one package, or `None` when it has nothing to say.
+///
+/// A license that was read and is not allowed always fails; one that could not be read is
+/// governed by [`Policy::unknown_licenses`], which never silently passes it.
+fn judge_license(policy: &Policy, declared: Option<&str>, git: bool) -> Option<(Level, Detail)> {
+    let verdict = match declared {
+        None if git => LicenseVerdict::Git,
+        None => LicenseVerdict::Missing,
+        Some(declared) => match spdx::evaluate(declared, &policy.allowed_licenses) {
+            spdx::Verdict::Allowed => return None,
+            spdx::Verdict::Denied => LicenseVerdict::Denied,
+            spdx::Verdict::Unparsed => LicenseVerdict::Unparsed,
+        },
+    };
+    let level = match (verdict, policy.unknown_licenses) {
+        (LicenseVerdict::Denied, _) | (_, UnknownLicensePolicy::Fail) => Level::Violation,
+        (_, UnknownLicensePolicy::Warn) => Level::Warning,
+        (_, UnknownLicensePolicy::Ignore) => return None,
+    };
+    let detail = Detail::License {
+        declared: declared.map(str::to_owned),
+        verdict,
+        allowed: policy.allowed_licenses.clone(),
+    };
+    Some((level, detail))
 }
 
 /// The version actually in force: the locked version, else the best version the
@@ -1155,6 +1179,7 @@ mod eco_opt {
 mod tests {
     use dependable_core::result::{Advisory, AdvisorySeverity};
     use dependable_core::{DependencyStatus, Item, ManifestKind, parse};
+    use dependable_fetch::InstalledPackage;
 
     use super::*;
     use crate::report::model::ManifestResults;
@@ -1869,7 +1894,7 @@ reason = "CVE-2023-xxxx fix"
         let outcome = evaluate(&report, &warn);
         assert_eq!(outcome.warnings().count(), 1);
         assert_eq!(outcome.violation_count(), 0);
-        assert!(messages(&outcome)[0].contains("no license declared by the registry"));
+        assert!(messages(&outcome)[0].contains("no license is known for the version in use"));
 
         let mut fail = allowlist();
         fail.unknown_licenses = UnknownLicensePolicy::Fail;
@@ -1878,6 +1903,75 @@ reason = "CVE-2023-xxxx fix"
         let mut ignore = allowlist();
         ignore.unknown_licenses = UnknownLicensePolicy::Ignore;
         assert!(evaluate(&report, &ignore).findings.is_empty());
+    }
+
+    #[test]
+    fn code_in_this_repository_needs_no_license() {
+        let report = rust(vec![checked("app = { path = \"../app\" }")]);
+        let outcome = evaluate(&report, &allowlist());
+        assert!(outcome.findings.is_empty(), "{:?}", messages(&outcome));
+        assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+    }
+
+    #[test]
+    fn one_version_from_two_sources_is_judged_for_each() {
+        let mut denied = InstalledPackage::new("shared", Some("1.0.0".to_string()));
+        denied.license = Some("GPL-3.0".to_string());
+        let mut report = rust(Vec::new());
+        report.manifests[0].installed = vec![
+            InstalledPackage::new("shared", Some("1.0.0".to_string())),
+            denied,
+        ];
+        let mut warn = allowlist();
+        warn.unknown_licenses = UnknownLicensePolicy::Warn;
+
+        let outcome = evaluate(&report, &warn);
+
+        assert_eq!(outcome.warnings().count(), 1);
+        assert_eq!(outcome.violation_count(), 1, "the warning must not hide it");
+    }
+
+    #[test]
+    fn a_lockfile_directory_needs_no_license_and_an_archive_does() {
+        let mut report = rust(Vec::new());
+        report.manifests[0].installed = ["file:../a", "link:b", "file:../c-1.0.0.tgz"]
+            .map(|source| {
+                let mut package = InstalledPackage::new(source, None);
+                package.source = Some(source.to_string());
+                package
+            })
+            .into();
+
+        let outcome = evaluate(&report, &allowlist());
+
+        let judged: Vec<_> = outcome
+            .findings
+            .iter()
+            .map(|f| f.package.as_str())
+            .collect();
+        assert_eq!(judged, ["file:../c-1.0.0.tgz"]);
+    }
+
+    #[test]
+    fn a_package_its_lockfile_spells_another_way_is_reported_once() {
+        let mut item = checked("placeholder = \"1\"");
+        item.item.name = "Typing_Extensions".to_string();
+        item.item.locked_version = Some("4.0.0".to_string());
+        let mut manifest = ManifestResults::new(
+            PathBuf::from("pyproject.toml"),
+            Ecosystem::Python,
+            vec![item],
+        );
+        manifest.installed = vec![InstalledPackage::new(
+            "typing-extensions",
+            Some("4.0.0".to_string()),
+        )];
+        let mut report = Report::new(PathBuf::from("/proj"));
+        report.push(manifest);
+
+        let outcome = evaluate(&report, &allowlist());
+
+        assert_eq!(outcome.violation_count(), 1, "{:?}", messages(&outcome));
     }
 
     #[test]
@@ -1907,7 +2001,7 @@ reason = "CVE-2023-xxxx fix"
         assert_eq!(outcome.violation_count(), 2, "one finding per dependency");
         assert_eq!(outcome.notes.len(), 1, "but one explanation");
         assert!(
-            outcome.notes[0].contains("license collection was not enabled"),
+            outcome.notes[0].contains("no dependency carried license data"),
             "{:?}",
             outcome.notes
         );

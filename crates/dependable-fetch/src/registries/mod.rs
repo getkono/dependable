@@ -129,8 +129,14 @@ pub struct PackageMetadata {
     pub homepage: Option<String>,
     /// Hosted API documentation URL.
     pub documentation: Option<String>,
-    /// SPDX license expression, as the registry reports it.
+    /// SPDX license expression of the *newest* version, as the registry reports it.
+    ///
+    /// Not whichever version a project has resolved, which may be licensed differently.
+    /// Use [`PackageMetadata::licenses`] for that.
     pub license: Option<String>,
+    /// License expressions keyed by version, for whichever versions this answer states one
+    /// for. A missing key means "not published to us", never "unlicensed".
+    pub licenses: BTreeMap<String, String>,
     /// Owners, maintainers, or authors, as the registry names them.
     pub owners: Vec<Owner>,
     /// All-time download count, where the registry publishes one.
@@ -334,6 +340,29 @@ pub trait RegistryFetcher: Send + Sync {
         futures::future::ready(Ok(None)).boxed()
     }
 
+    /// The license of `version` of `name`, keyed by version, with those of any other
+    /// versions the same answer happens to state.
+    ///
+    /// A version is left out when the registry gives no license for it, or gives only that
+    /// of another release: a package can change its license. The default reads
+    /// [`fetch_metadata`](Self::fetch_metadata). A registry with a smaller answer, or whose
+    /// metadata describes only the newest release, overrides it.
+    ///
+    /// # Errors
+    /// As [`fetch_metadata`](Self::fetch_metadata).
+    fn fetch_licenses<'a>(
+        &'a self,
+        name: &'a str,
+        version: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, FetchError>> {
+        let _ = version;
+        async move {
+            let metadata = self.fetch_metadata(name).await?;
+            Ok(metadata.map(|m| m.licenses).unwrap_or_default())
+        }
+        .boxed()
+    }
+
     /// Whether `version` of `name` exists although the version list does not have it.
     ///
     /// Asked before a version in use is reported as missing. Registries whose list is
@@ -418,43 +447,26 @@ pub trait RegistryFetcher: Send + Sync {
     }
 }
 
-/// Fetch the declared license of each of `names` from one registry, concurrently.
-///
-/// This lives here rather than in a frontend because the concurrency primitive
-/// does: a caller that fetched these one at a time would pay one HTTP round trip
-/// per package, in series. `concurrency` is clamped to at least 1.
-///
-/// Per-package failures are **swallowed**: license data is decoration for an
-/// inventory listing, and one unreachable package must not fail the listing. The
-/// returned map therefore carries only the packages whose registry both answered
-/// and declared a license — an absent key means "not published to us".
-pub async fn fetch_licenses(
-    fetcher: &dyn RegistryFetcher,
-    names: &[String],
-    concurrency: usize,
-) -> BTreeMap<String, String> {
-    futures::stream::iter(names)
-        .map(|name| async move {
-            let license = fetcher
-                .fetch_metadata(name)
-                .await
-                .ok()
-                .flatten()
-                .and_then(|meta| meta.license);
-            license.map(|license| (name.clone(), license))
-        })
-        .buffer_unordered(concurrency.max(1))
-        .filter_map(|entry| async move { entry })
-        .collect()
-        .await
+/// The license `licenses` holds for `version`, which may be spelled differently there.
+pub(crate) fn license_of<'a, L>(
+    ecosystem: Ecosystem,
+    licenses: &'a BTreeMap<String, L>,
+    version: &str,
+) -> Option<&'a L> {
+    licenses.get(version).or_else(|| {
+        licenses
+            .iter()
+            .find(|(held, _)| same_version(ecosystem, held, version))
+            .map(|(_, license)| license)
+    })
 }
 
 /// Fetch the feature flags each of `names` declares, from one registry, concurrently.
 ///
-/// The sibling of [`fetch_licenses`], and here for the same reason: the
-/// concurrency primitive belongs beside the fetchers, not in a frontend. Only
-/// registries whose version listing carries feature data — crates.io — return
-/// anything; everywhere else the flags are empty and the name is omitted.
+/// Only registries whose version listing carries feature data — crates.io — return
+/// anything; everywhere else the flags are empty and the name is omitted. Every name is
+/// sent to this one registry, so a caller must leave out those that come from another:
+/// [`Checker`](crate::Checker) does, and gives [`ManifestCheck::features`](crate::ManifestCheck::features).
 ///
 /// `names` is taken as given, so a caller that wants one request per distinct
 /// package must deduplicate before calling. Per-package failures are

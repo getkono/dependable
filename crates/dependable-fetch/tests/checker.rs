@@ -617,19 +617,27 @@ async fn an_unmaintained_package_is_reported_and_is_not_vulnerable() {
     assert_eq!(time.advisories.len(), 1);
 }
 
-/// PyPI's single JSON endpoint serves both the version list and the metadata, so
-/// the number of requests to it *is* the number of extra lookups a license
-/// collection costs.
+/// PyPI's page for the project, which lists its versions, and the one for a release, which
+/// states that release's license. The newest release has another.
 async fn pypi_server() -> MockServer {
     let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/flask/json"))
-        .respond_with(ResponseTemplate::new(200).set_body_string(
-            r#"{"info":{"license_expression":"BSD-3-Clause"},
-                "releases":{"2.0.0":[{"yanked":false}]}}"#,
-        ))
-        .mount(&server)
-        .await;
+    for (at, body) in [
+        (
+            "/flask/json",
+            r#"{"info":{"version":"3.0.0","license_expression":"MIT"},
+                "releases":{"2.0.0":[{"yanked":false}],"3.0.0":[{"yanked":false}]}}"#,
+        ),
+        (
+            "/flask/2.0.0/json",
+            r#"{"info":{"version":"2.0.0","license_expression":"BSD-3-Clause"}}"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&server)
+            .await;
+    }
     server
 }
 

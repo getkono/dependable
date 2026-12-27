@@ -197,6 +197,8 @@ pub fn parse_poetry_lock(content: &str) -> Result<ResolvedLockfile, ParseError> 
                 match text(source, "type") {
                     Some("legacy") => index_source(url),
                     Some("git") => format!("git+{url}"),
+                    // Unlike `file`, which is an archive someone built.
+                    Some("directory") => format!("file:{url}"),
                     _ => url.to_owned(),
                 }
             }

@@ -155,12 +155,23 @@ impl RegistryFetcher for HexFetcher {
                 detail: e.to_string(),
             })?;
 
+            let license = (!body.meta.licenses.is_empty()).then(|| body.meta.licenses.join(" OR "));
+            // Hex keeps one license for the package, which each publish replaces, so it is
+            // that of the release published last. A backport may not be the newest version.
+            let described = body
+                .releases
+                .iter()
+                .rev()
+                .max_by_key(|release| release.inserted_at.as_deref())
+                .and_then(|release| release.version.clone());
+
             Ok(Some(PackageMetadata {
                 description: body.meta.description,
                 repository: hex_repository(&body.meta.links),
                 homepage: body.meta.links.get("Homepage").cloned(),
                 documentation: body.docs_html_url,
-                license: (!body.meta.licenses.is_empty()).then(|| body.meta.licenses.join(" OR ")),
+                licenses: described.zip(license.clone()).into_iter().collect(),
+                license,
                 // Hex publishes maintainers as bare strings and nothing more.
                 owners: body
                     .meta

@@ -172,10 +172,10 @@ pub struct ListArgs {
     /// registers no fetcher that was not already there.
     #[arg(long, value_enum, conflicts_with = "manifest")]
     pub ecosystem: Vec<EcosystemArg>,
-    /// Config file path. `list` reads only the per-ecosystem `enabled` flags from
-    /// it, so that an ecosystem you have switched off is not warned about; it does
-    /// not read registry or network settings. Defaults to `.dependable.toml`,
-    /// skipped when absent; a file named here must exist.
+    /// Config file path. `list` reads the per-ecosystem `enabled` flags from it, so
+    /// that an ecosystem you have switched off is not warned about, and with
+    /// `--features` or `--licenses` the registries to ask. Defaults to
+    /// `.dependable.toml`, skipped when absent; a file named here must exist.
     #[arg(long)]
     pub config: Option<PathBuf>,
     /// Output format: `table` for reading, `json` for the full inventory, `text` for
@@ -194,10 +194,10 @@ pub struct ListArgs {
     /// crates.io sparse index, so this makes `list` hit the network).
     #[arg(long)]
     pub features: bool,
-    /// Show each dependency's registry-declared license (fetches package
-    /// metadata, so this makes `list` hit the network). Available for crates.io,
-    /// npm, PyPI, Packagist, and Hex; Go, JSR, NuGet, and pub.dev publish none.
-    /// Uses the default registry URLs — `list` reads no registry configuration.
+    /// Show the license each dependency's registry declares for the version in use
+    /// (fetches package metadata, so this makes `list` hit the network). Available
+    /// for crates.io, npm, PyPI, Packagist, and Hex; Go, JSR, NuGet, and pub.dev
+    /// publish none. crates.io allows one request a second.
     #[arg(long)]
     pub licenses: bool,
     #[arg(short, long)]

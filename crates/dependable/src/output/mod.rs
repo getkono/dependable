@@ -4,7 +4,9 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::{CheckResult, DependencyKind, DependencyStatus, Ecosystem};
+use dependable_fetch::{
+    CheckResult, DependencyKind, DependencyStatus, Ecosystem, InstalledPackage,
+};
 use owo_colors::{OwoColorize, Stream, Style};
 
 use crate::cli::CheckFormat;
@@ -42,9 +44,9 @@ pub struct ManifestReport {
     /// For a lockfile, how many packages it holds; [`Self::results`] has only the
     /// vulnerable ones no manifest already reports. `None` for a manifest.
     pub locked_packages: Option<usize>,
-    /// For a lockfile, every package it installs, by name and version.
+    /// For a lockfile, every package it installs.
     #[cfg_attr(not(feature = "report"), allow(dead_code))]
-    pub installed: Vec<(String, Option<String>)>,
+    pub installed: Vec<InstalledPackage>,
 }
 
 #[cfg(feature = "report")]

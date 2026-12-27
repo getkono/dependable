@@ -71,6 +71,26 @@ impl PyPiFetcher {
             base_url: registry_url.into().trim_end_matches('/').to_string(),
         }
     }
+
+    /// The document at `path`, which describes one release of `name`.
+    async fn describe(&self, name: &str, path: &str) -> Result<InfoResponse, FetchError> {
+        let url = format!("{}/{path}/json", self.base_url);
+        let resp = self.client.get(&url).send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(FetchError::NotFound(name.to_string()));
+        }
+        if !status.is_success() {
+            return Err(FetchError::Status {
+                code: status.as_u16(),
+                package: name.to_string(),
+            });
+        }
+        resp.json().await.map_err(|e| FetchError::Decode {
+            package: name.to_string(),
+            detail: e.to_string(),
+        })
+    }
 }
 
 /// The `info` block of a PyPI project response, narrowed to what we render.
@@ -389,27 +409,14 @@ impl RegistryFetcher for PyPiFetcher {
         name: &'a str,
     ) -> BoxFuture<'a, Result<Option<PackageMetadata>, FetchError>> {
         async move {
-            let url = format!("{}/{name}/json", self.base_url);
-            let resp = self.client.get(&url).send().await?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::NOT_FOUND {
-                return Err(FetchError::NotFound(name.to_string()));
-            }
-            if !status.is_success() {
-                return Err(FetchError::Status {
-                    code: status.as_u16(),
-                    package: name.to_string(),
-                });
-            }
-            let body: InfoResponse = resp.json().await.map_err(|e| FetchError::Decode {
-                package: name.to_string(),
-                detail: e.to_string(),
-            })?;
+            let body = self.describe(name, name).await?;
 
             // Computed before the struct literal moves the fields they read.
             let owners = pypi_owners(&body.info);
             let published = pypi_published(&body);
             let license = pypi_license(&body.info);
+            // Of the newest release only: `releases` states none.
+            let licenses = body.info.version.clone().zip(license.clone());
 
             Ok(Some(PackageMetadata {
                 description: body.info.summary,
@@ -417,6 +424,7 @@ impl RegistryFetcher for PyPiFetcher {
                 homepage: body.info.home_page,
                 documentation: body.info.project_urls.get("Documentation").cloned(),
                 license,
+                licenses: licenses.into_iter().collect(),
                 owners,
                 downloads: None,
                 latest_published: body
@@ -428,6 +436,22 @@ impl RegistryFetcher for PyPiFetcher {
                 yanked: body.info.yanked,
                 msrv: None,
             }))
+        }
+        .boxed()
+    }
+
+    /// From the release's own page. The project's describes only the newest one.
+    fn fetch_licenses<'a>(
+        &'a self,
+        name: &'a str,
+        version: &'a str,
+    ) -> BoxFuture<'a, Result<BTreeMap<String, String>, FetchError>> {
+        async move {
+            let body = self.describe(name, &format!("{name}/{version}")).await?;
+            Ok(pypi_license(&body.info)
+                .map(|license| (version.to_owned(), license))
+                .into_iter()
+                .collect())
         }
         .boxed()
     }
