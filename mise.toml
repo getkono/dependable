@@ -105,6 +105,12 @@ test -n "$msrv" || { echo "Cargo.toml declares no rust-version" >&2; exit 1; }
 rustup toolchain install "$msrv" --profile minimal --no-self-update
 cargo +"$msrv" check --locked --workspace --all-targets --all-features
 
+# An exempted release would make the fresh resolution fail, and with it the release it is for.
+if grep -qvE '^ *(#|$)' .github/release-age-exemptions; then
+  echo "NOT CHECKED: a fresh resolution, because .github/release-age-exemptions has an entry" >&2
+  exit 0
+fi
+
 lock="$(mktemp)"
 cp Cargo.lock "$lock"
 trap 'cp "$lock" Cargo.lock; rm -f "$lock"' EXIT

@@ -50,9 +50,11 @@ done <"$work/crates" >"$releases"
 
 # --- actions: the GitHub release that the pin's comment names, if it is the pinned commit ---
 # Every `uses` key counts. One that is not written `uses: owner/repo@<commit> # <tag>` has no date.
-find .github/workflows .github/actions -name '*.yml' -o -name '*.yaml' | sort >"$work/files"
-{ xargs grep -hE "^[^#]*\buses[\"']? *:" <"$work/files" || true; } | sed -E 's/^ *(- +)?//; s/ +$//' | sort -u >"$work/uses"
-{ grep -vE '^uses: \./[^ ]+$' "$work/uses" || true; } | sed -E 's/^uses: *//' >"$work/actions"
+# A local action counts as checked only where this looks for it.
+find .github/workflows .github/actions \( -name '*.yml' -o -name '*.yaml' \) -print0 |
+  xargs -0 awk 1 >"$work/yaml"
+{ grep -E "\buses[\"']? *:" "$work/yaml" || true; } | { grep -vE '^ *#' || true; } | sed -E 's/^ *(- +)?//; s/ +$//' | sort -u >"$work/uses"
+{ grep -vE '^uses: \./\.github/(actions|workflows)/[^ ]+$' "$work/uses" || true; } | sed -E 's/^uses: *//' >"$work/actions"
 test -s "$work/actions" || { echo "no actions found" >&2; exit 1; }
 
 action_release() {
@@ -75,7 +77,11 @@ tr '\n' '\0' <"$work/actions" | xargs -0 -P 8 -I{} bash -c 'set -f; action_relea
 mise ls --current --json |
   jq -r --arg file "$PWD/mise.toml" \
     'to_entries[] | .key as $name | .value[] | select(.source.path == $file) | "\($name) \(.version)"' >"$work/tools"
-test -s "$work/tools" || { echo "no tools found in mise.toml" >&2; exit 1; }
+declared="$(awk '/^\[/ { tools = /^\[tools\]/; next } tools && /^[^#]*=/ { n++ } END { print n + 0 }' mise.toml)"
+if [ "$declared" = 0 ] || [ "$(wc -l <"$work/tools")" -ne "$declared" ]; then
+  echo "mise does not report exactly the $declared tools in mise.toml" >&2
+  exit 1
+fi
 while read -r name version; do
   date="$(MISE_MINIMUM_RELEASE_AGE=0s mise ls-remote --json "$name" |
     jq -r --arg version "$version" '.[] | select(.version == $version) | .created_at // "-"')" || date=-
