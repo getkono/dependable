@@ -161,12 +161,20 @@ jobs:
   # After `release`, so the tag it compares against already exists.
   release-pr:
     name: Release PR
+    if: vars.RELEASE_APP_CLIENT_ID != ''
     needs: release
     runs-on: ubuntu-latest
     permissions:
-      contents: write
-      pull-requests: write
+      contents: read
     steps:
+      # The release app opens the pull request: one opened with GITHUB_TOKEN would not start CI.
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -177,7 +185,7 @@ jobs:
         with:
           command: release-pr
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
 
   # Linux builds are static, so they run on any distribution. This job runs the build scripts
   # of every dependency, so it holds no token that can write or sign.
