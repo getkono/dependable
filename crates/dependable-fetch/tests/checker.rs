@@ -412,6 +412,43 @@ async fn a_bare_composer_version_is_a_pin() {
     }
 }
 
+/// Packagist lists a release under the numbers of its tag, `6.7`, while a pin of it is
+/// looked up as `6.7.0`.
+#[tokio::test]
+async fn a_composer_pin_finds_the_license_of_a_release_tagged_with_two_numbers() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/p2/acme/mail.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"packages":{"acme/mail":[
+                {"version":"v6.7.1","license":["MIT"]},
+                {"version":"v6.7","license":["LGPL-2.1-only"]}]}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let client = build_client().unwrap();
+    let checker = Checker::builder()
+        .http_client(client.clone())
+        .registry(
+            Ecosystem::Php,
+            Arc::new(PackagistFetcher::with_registry(client, server.uri())),
+        )
+        .vulnerabilities(false)
+        .licenses(true)
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    for pin in ["6.7", "v6.7", "6.7.0", "6.7.0.0"] {
+        let manifest = format!(r#"{{"require": {{"acme/mail": "{pin}"}}}}"#);
+        let check = checker
+            .check_manifest(ManifestKind::ComposerJson, &manifest, None)
+            .await
+            .unwrap();
+        let license = check.results[0].license.as_deref();
+        assert_eq!(license, Some("LGPL-2.1-only"), "{pin}");
+    }
+}
+
 #[tokio::test]
 async fn vulnerabilities_disabled_skips_osv() {
     let server = MockServer::start().await;

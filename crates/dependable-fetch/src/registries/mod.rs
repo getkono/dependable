@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use ::semver::Version;
 use dependable_core::Ecosystem;
 use dependable_core::semver::compare_versions;
+use dependable_core::semver::composer::full_version;
 use dependable_core::semver::nuget::same_version as nuget_same_version;
 use dependable_core::semver::python::Constraint;
 use futures::FutureExt;
@@ -411,11 +412,15 @@ fn newest_first(ecosystem: Ecosystem, versions: &mut [String]) {
 }
 
 /// Whether two spellings name one release. A NuGet project may write `4.8` for what the
-/// registry lists as `4.8.0`. Maven publishes each spelling as its own artifact, so there
+/// registry lists as `4.8.0`, and Packagist may list `6.7` for what a run asks about as
+/// `6.7.0`. Maven publishes each spelling as its own artifact, so there
 /// only the same text is the same release.
 fn same_version(ecosystem: Ecosystem, a: &str, b: &str) -> bool {
     if ecosystem == Ecosystem::CSharp {
         return nuget_same_version(a, b);
+    }
+    if ecosystem == Ecosystem::Php {
+        return full_version(a).is_some_and(|a| full_version(b) == Some(a));
     }
     compare_versions(ecosystem, a, b) == Some(Ordering::Equal)
 }
