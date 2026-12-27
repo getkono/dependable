@@ -517,10 +517,7 @@ fn glob(pattern: &str) -> Option<Regex> {
                     Some(set) => ("^", set),
                     None => ("", set),
                 };
-                regex.push_str(&format!(
-                    "[{not}{}]",
-                    set.replace('\\', "").replace('[', "")
-                ));
+                regex.push_str(&format!("[{not}{}]", set.replace(['\\', '['], "")));
                 rest = after;
             }
             // Compared with a normalized name.
