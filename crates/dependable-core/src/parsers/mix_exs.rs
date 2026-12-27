@@ -1,50 +1,83 @@
 //! Parser for Elixir `mix.exs`.
 //!
-//! `mix.exs` is Elixir source, so a full parse is out of scope; instead a compiled
-//! regex extracts the registry dependency tuples `{:name, "requirement"}` from the
-//! `deps` list. A tuple whose second element is a keyword rather than a string
-//! (`{:name, path: ...}` / `git:` / `github:` / `in_umbrella:`) has no version
-//! string immediately after the comma and so is naturally skipped. The version
-//! string's byte range (quotes excluded) is recorded for `fix`.
+//! `mix.exs` is an Elixir program, which nothing here runs. Its dependencies are read from
+//! the text instead: from the `deps:` of `project`, and from each function and module
+//! attribute of the same file that leads to, whatever branch it is in. A tuple anywhere else
+//! is not a dependency, and neither is one in a comment or a string. Where the list is taken
+//! from code outside the file, that is a gap.
 //!
-//! Of the options after the version, `hex:` gives the published name where it differs from
-//! the app's, and `organization:` or `repo:` a repository other than the public one. Where
-//! the value of one is not a literal (`organization: @org`), which package it is cannot be
-//! read, so the dependency is [`PackageSource::Unidentified`] and its name is not looked up.
+//! An entry is `{:app, "requirement"}`, `{:app, options}` or `{:app, "requirement", options}`,
+//! or `app: …` in a keyword list. `git:` and `github:` make it [`PackageSource::Git`],
+//! `path:` and `in_umbrella:` [`PackageSource::Local`]. The byte range of a requirement that
+//! is one literal (quotes excluded) is recorded for `fix`.
+//!
+//! Of the other options, `hex:` gives the published name where it differs from the app's, and
+//! `organization:` or `repo:` a repository other than the public one. Where the value of one
+//! is not a literal (`organization: @org`), or the options are not written out, which package
+//! it is cannot be read, so the dependency is [`PackageSource::Unidentified`] and its name is
+//! not looked up.
 
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::OnceLock;
 
 use regex::Regex;
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
+use crate::coverage::{Gap, GapKind};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
-use crate::lockfiles::mix_lock::balanced;
 use crate::manifest::{ManifestKind, ParsedManifest};
 
 /// Parses `mix.exs`.
 pub struct MixExsParser;
 
-/// Matches `{:dep, "requirement"` — capturing the atom name and the (unquoted)
-/// version string. Keyword-form deps (`{:dep, git: ...}`) lack the quoted string
-/// after the comma and don't match. The `regex` crate has no backreferences, so
-/// only double-quoted requirements (the universal form for version reqs) match.
-fn dep_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r#"\{\s*:(\w+)\s*,\s*"([^"]+)""#).expect("valid dep regex"))
+/// How deep strings may nest in each other through `#{…}`.
+const MAX_DEPTH: usize = 64;
+
+/// The options Mix has for a dependency. A list with one of these describes a dependency, and
+/// is not a list of them.
+const OPTIONS: &[&str] = &[
+    "app",
+    "branch",
+    "compile",
+    "depth",
+    "env",
+    "git",
+    "github",
+    "hex",
+    "in_umbrella",
+    "manager",
+    "only",
+    "optional",
+    "organization",
+    "override",
+    "path",
+    "ref",
+    "repo",
+    "runtime",
+    "sparse",
+    "subdir",
+    "submodules",
+    "system_env",
+    "tag",
+    "targets",
+    "warn_if_outdated",
+];
+
+/// A regular expression compiled once.
+macro_rules! regex {
+    ($pattern:expr) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pattern).expect("a valid pattern"))
+    }};
 }
 
 /// Matches an option that says which package a dependency is, with its value where that is
 /// one whole literal: not `@org`, `"a" <> b` or an interpolated string.
 fn option_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r##"\b(hex|organization|repo):\s+(?:(?::(\w+)|:?"([^"#\\]+)")\s*(?:[,\]}#]|$))?"##,
-        )
-        .expect("valid option regex")
-    })
+    regex!(r##"\b(hex|organization|repo):\s+(?:(?::(\w+)|:?"([^"#\\]+)")\s*(?:[,\]}#]|$))?"##)
 }
 
 /// What the options of one dependency say about which package it is.
@@ -79,51 +112,702 @@ fn identity(options: &str) -> Identity {
 
 impl Parser for MixExsParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
-        let starts = line_starts(content);
-        let mut items = Vec::new();
-        for caps in dep_re().captures_iter(content) {
-            let app = caps.get(1).expect("group 1").as_str().to_string();
-            let version = caps.get(2).expect("group 2");
-            let (version_line, version_col_start) = offset_to_line_col(&starts, version.start());
-            let text = version.as_str();
-            let tuple = balanced(
-                content,
-                caps.get(0).expect("group 0").start() + 1,
-                b'{',
-                b'}',
-            );
-            let end = tuple.map_or(version.end(), |tuple| {
-                caps.get(0).expect("group 0").start() + 1 + tuple.len()
-            });
-            let Identity {
-                name: published,
-                repository: registry,
-                unread,
-            } = identity(content.get(version.end()..end).unwrap_or(""));
-            let alias = published
-                .as_ref()
-                .filter(|name| **name != app)
-                .map(|_| app.clone());
-            items.push(Item {
-                name: published.unwrap_or(app),
-                version_constraint: text.to_string(),
-                source: if unread {
-                    PackageSource::Unidentified
-                } else {
-                    PackageSource::Registry
-                },
-                version_line,
-                version_col_start,
-                version_col_end: version_col_start + text.len(),
-                registry,
-                alias,
-                locked_version: None,
-                // `only: :dev` / `only: :test` options live outside the matched tuple
-                // prefix, so the regex cannot tell a dev dependency from a runtime one.
-                kind: DependencyKind::Normal,
-            });
+        let source = Source::read(content)?;
+        let mut read = Read {
+            source: &source,
+            starts: line_starts(content),
+            found: Vec::new(),
+            elsewhere: false,
+        };
+        read.project();
+        read.found.sort_by_key(|(at, _)| *at);
+        let elsewhere = read.elsewhere;
+        let items = read.found.into_iter().map(|(_, item)| item).collect();
+        let mut parsed = ParsedManifest::new(ManifestKind::MixExs, items);
+        if elsewhere {
+            parsed.gaps.push(Gap::new(
+                GapKind::PartialTree,
+                "",
+                "takes dependencies from code outside this file, which this tool does not run",
+            ));
         }
-        Ok(ParsedManifest::new(ManifestKind::MixExs, items))
+        Ok(parsed)
+    }
+}
+
+/// The text of a `mix.exs`, and what is needed to find a way through it. Every offset is
+/// good for all three texts.
+struct Source<'a> {
+    text: &'a str,
+    /// The text with comments blanked out.
+    code: String,
+    /// The same in ASCII, with the inside of every string filled in too, so a bracket or a
+    /// word in it is one of the program's own.
+    shape: String,
+    /// The closing bracket of each opening one, and the other way around.
+    pairs: HashMap<usize, usize>,
+    /// How many brackets enclose each byte.
+    depth: Vec<usize>,
+    /// The bodies of each function, one per clause.
+    functions: HashMap<&'a str, Vec<Range<usize>>>,
+    /// The values given to each module attribute.
+    attributes: HashMap<&'a str, Vec<Range<usize>>>,
+}
+
+impl<'a> Source<'a> {
+    fn read(text: &'a str) -> Result<Self, ParseError> {
+        let malformed = |why: &str| ParseError::Structural(format!("mix.exs: {why}"));
+        let (code, shape) = masked(text).ok_or_else(|| malformed("a quote is not closed"))?;
+        let mut pairs = HashMap::new();
+        let mut depth = Vec::with_capacity(shape.len());
+        let mut open: Vec<(usize, u8)> = Vec::new();
+        for (at, byte) in shape.bytes().enumerate() {
+            if matches!(byte, b')' | b']' | b'}') {
+                let (from, _) = open
+                    .pop()
+                    .filter(|(_, wanted)| *wanted == byte)
+                    .ok_or_else(|| malformed("the brackets do not match"))?;
+                pairs.insert(from, at);
+                pairs.insert(at, from);
+            }
+            depth.push(open.len());
+            match byte {
+                b'(' => open.push((at, b')')),
+                b'[' => open.push((at, b']')),
+                b'{' => open.push((at, b'}')),
+                _ => {}
+            }
+        }
+        if !open.is_empty() {
+            return Err(malformed("a bracket is not closed"));
+        }
+        let mut source = Self {
+            text,
+            code,
+            shape,
+            pairs,
+            depth,
+            functions: HashMap::new(),
+            attributes: HashMap::new(),
+        };
+        source.find_functions();
+        source.find_attributes();
+        Ok(source)
+    }
+
+    fn find_functions(&mut self) {
+        let shape = &self.shape;
+        let headers: Vec<_> = regex!(r"(?m)(?:^|[;\s])defp?\s+([a-z_]\w*[?!]?)")
+            .captures_iter(shape)
+            .filter_map(|caps| Some((caps.get(0)?.start(), caps.get(1)?.range())))
+            .collect();
+        for (i, (_, name)) in headers.iter().enumerate() {
+            let limit = headers.get(i + 1).map_or(shape.len(), |(next, _)| *next);
+            // `do … end`, or `do: …` up to the end of whatever encloses it.
+            let mut body = None;
+            let mut blocks = 0usize;
+            let mut end = limit;
+            for word in regex!(r"\b(?:do|fn|end)\b").find_iter(&shape[name.end..limit]) {
+                let (from, to) = (name.end + word.start(), name.end + word.end());
+                let is_key = shape[to..].starts_with(':');
+                if matches!(shape.as_bytes()[from - 1], b'.' | b':' | b'@' | b'_') {
+                    continue;
+                }
+                match (word.as_str(), body) {
+                    ("do", None) => body = Some(to + usize::from(is_key)),
+                    (_, None) => {}
+                    _ if is_key => {}
+                    ("end", _) if blocks == 0 => {
+                        end = from;
+                        break;
+                    }
+                    ("end", _) => blocks -= 1,
+                    _ => blocks += 1,
+                }
+            }
+            if let Some(start) = body {
+                let bodies = self.functions.entry(&self.text[name.clone()]).or_default();
+                bodies.push(start..end);
+            }
+        }
+    }
+
+    fn find_attributes(&mut self) {
+        for caps in regex!(r"(?m)^[ \t]*@(\w+)[ \t]+\S").captures_iter(&self.shape) {
+            let (Some(whole), Some(name)) = (caps.get(0), caps.get(1)) else {
+                continue;
+            };
+            let start = whole.end() - 1;
+            let value = start..self.end_of_line(start);
+            let values = self.attributes.entry(&self.text[name.range()]);
+            values.or_default().push(value);
+        }
+    }
+
+    /// Where the expression at `start` ends: at the end of its line, unless a bracket or an
+    /// operator carries it on.
+    fn end_of_line(&self, start: usize) -> usize {
+        let bytes = self.shape.as_bytes();
+        let mut at = start;
+        while at < bytes.len() {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => at = self.pairs[&at],
+                b')' | b']' | b'}' => break,
+                b'\n' if !self.shape[start..at].trim_end().ends_with(['+', ',', '=']) => break,
+                _ => {}
+            }
+            at += 1;
+        }
+        at
+    }
+
+    /// `range` without the blanks around it.
+    fn trimmed(&self, range: Range<usize>) -> Range<usize> {
+        let text = &self.shape[range.clone()];
+        let start = range.start + (text.len() - text.trim_start().len());
+        start..start + text.trim().len()
+    }
+
+    /// The parts of `range` between its own commas, without the blanks around each.
+    fn split(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let bytes = self.shape.as_bytes();
+        let mut parts = Vec::new();
+        let mut from = range.start;
+        let mut at = range.start;
+        while at < range.end {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => at = self.pairs[&at],
+                b',' => {
+                    parts.push(self.trimmed(from..at));
+                    from = at + 1;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        parts.push(self.trimmed(from..range.end));
+        parts.retain(|part| !part.is_empty());
+        parts
+    }
+
+    /// The name and the value of `name: value`.
+    fn keyword(&self, part: &Range<usize>) -> Option<(&'a str, Range<usize>)> {
+        let caps =
+            regex!(r#"^(?:(\w+[?!]?)|"([^"]*)"):(?:\s|$)"#).captures(&self.shape[part.clone()])?;
+        let name = caps.get(1).or_else(|| caps.get(2))?;
+        let name = &self.text[part.start + name.start()..part.start + name.end()];
+        Some((name, self.trimmed(part.start + caps[0].len()..part.end)))
+    }
+
+    /// Where the text of the string at `part` is, when it is all there is and says what it
+    /// means: it has no escape in it and nothing is put into it.
+    fn literal(&self, part: &Range<usize>) -> Option<Range<usize>> {
+        let whole = regex!(r#"^"[^"]*"$"#).is_match(&self.shape[part.clone()]);
+        let inside = part.start + 1..part.end.saturating_sub(1);
+        (whole && !self.text[inside.clone()].contains(['\\', '#'])).then_some(inside)
+    }
+}
+
+/// `text` with its comments blanked out, and that with its strings filled in as well. `None`
+/// where a string does not end.
+fn masked(text: &str) -> Option<(String, String)> {
+    let bytes = text.as_bytes();
+    let mut code = bytes.to_vec();
+    let mut shape: Vec<u8> = bytes
+        .iter()
+        .map(|b| if b.is_ascii() { *b } else { b'x' })
+        .collect();
+    let mut at = 0;
+    while at < bytes.len() {
+        let next = match bytes[at] {
+            b'#' => {
+                let line = bytes[at..].iter().position(|b| *b == b'\n');
+                let end = line.map_or(bytes.len(), |line| at + line);
+                code[at..end].fill(b' ');
+                shape[at..end].fill(b' ');
+                end
+            }
+            b'"' | b'\'' => {
+                let (inside, end) = quoted(bytes, at, true, 0)?;
+                shape[inside].fill(b'x');
+                end
+            }
+            b'~' => match sigil(bytes, at, 0)? {
+                Some(end) => {
+                    shape[at + 1..end].fill(b'x');
+                    end
+                }
+                None => at + 1,
+            },
+            b'?' => {
+                let end = character(bytes, at);
+                shape[at + 1..end].fill(b'x');
+                end
+            }
+            _ => at + 1,
+        };
+        at = next;
+    }
+    // Only whole comments and the insides of strings were replaced, by ASCII.
+    Some((
+        String::from_utf8(code).ok()?,
+        String::from_utf8(shape).ok()?,
+    ))
+}
+
+/// The end of `?x`, a character, at `at`. A `?` that ends a name is only itself.
+fn character(bytes: &[u8], at: usize) -> usize {
+    let in_name = at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+    let length = match bytes.get(at + 1) {
+        _ if in_name => 1,
+        Some(b'\\') => 3,
+        Some(_) => 2,
+        None => 1,
+    };
+    (at + length).min(bytes.len())
+}
+
+/// The inside and the end of what the quote at `at` opens.
+fn quoted(
+    bytes: &[u8],
+    at: usize,
+    interpolates: bool,
+    depth: usize,
+) -> Option<(Range<usize>, usize)> {
+    let quote = bytes[at];
+    let triple = [quote; 3];
+    let close = if bytes[at..].starts_with(&triple) {
+        &triple[..]
+    } else {
+        &triple[..1]
+    };
+    let from = at + close.len();
+    let end = closed_by(bytes, from, close, interpolates, depth)?;
+    Some((from..end, end + close.len()))
+}
+
+/// The end of the sigil at `at`, and `Some(None)` where the `~` is not one.
+fn sigil(bytes: &[u8], at: usize, depth: usize) -> Option<Option<usize>> {
+    let letters = bytes[at + 1..]
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric())
+        .count();
+    let open = at + 1 + letters;
+    let interpolates = bytes.get(at + 1).is_some_and(u8::is_ascii_lowercase);
+    let close = match bytes.get(open) {
+        _ if letters == 0 => return Some(None),
+        Some(b'"' | b'\'') => {
+            let (_, end) = quoted(bytes, open, interpolates, depth)?;
+            return Some(Some(end));
+        }
+        Some(b'(') => b')',
+        Some(b'[') => b']',
+        Some(b'{') => b'}',
+        Some(b'<') => b'>',
+        Some(same @ (b'/' | b'|')) => *same,
+        _ => return Some(None),
+    };
+    let end = closed_by(bytes, open + 1, &[close], interpolates, depth)?;
+    Some(Some(end + 1))
+}
+
+/// Where `close` ends what starts at `at`.
+fn closed_by(
+    bytes: &[u8],
+    mut at: usize,
+    close: &[u8],
+    interpolates: bool,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_DEPTH {
+        return None;
+    }
+    while at < bytes.len() {
+        if bytes[at..].starts_with(close) {
+            return Some(at);
+        }
+        at = match bytes[at] {
+            b'\\' => at + 2,
+            b'#' if interpolates && bytes.get(at + 1) == Some(&b'{') => {
+                interpolated(bytes, at + 2, depth + 1)?
+            }
+            _ => at + 1,
+        };
+    }
+    None
+}
+
+/// The end of the code in `#{…}`, given where it starts.
+fn interpolated(bytes: &[u8], mut at: usize, depth: usize) -> Option<usize> {
+    let mut open = 1usize;
+    while at < bytes.len() {
+        at = match bytes[at] {
+            b'"' | b'\'' => quoted(bytes, at, true, depth)?.1,
+            b'~' => sigil(bytes, at, depth)?.unwrap_or(at + 1),
+            b'?' => character(bytes, at),
+            b'{' => {
+                open += 1;
+                at + 1
+            }
+            b'}' => {
+                open -= 1;
+                at + 1
+            }
+            _ => at + 1,
+        };
+        if open == 0 {
+            return Some(at);
+        }
+    }
+    None
+}
+
+/// The way from `project` to every dependency.
+struct Read<'a> {
+    source: &'a Source<'a>,
+    starts: Vec<usize>,
+    /// Each dependency, with where it is.
+    found: Vec<(usize, Item)>,
+    /// Some of the list comes from code that is not in this file.
+    elsewhere: bool,
+}
+
+impl Read<'_> {
+    fn project(&mut self) {
+        let source = self.source;
+        let bodies = |name| source.functions.get(name).into_iter().flatten().cloned();
+        let project: Vec<Range<usize>> = bodies("project").collect();
+        // `docs: [deps: …]` is another option of the same name, further in.
+        let keys: Vec<usize> = project
+            .iter()
+            .flat_map(|body| {
+                regex!(r"\bdeps:\s")
+                    .find_iter(&source.shape[body.clone()])
+                    .map(|key| body.start + key.end())
+            })
+            .collect();
+        let outermost = keys.iter().map(|key| source.depth[key - 1]).min();
+        let mut lists: Vec<Range<usize>> = keys
+            .into_iter()
+            .filter(|key| Some(source.depth[key - 1]) == outermost)
+            .map(|key| source.trimmed(key..self.end_of_value(key)))
+            .collect();
+        if lists.is_empty() {
+            lists.extend(bodies("deps"));
+            if lists.is_empty() {
+                self.elsewhere |= project.iter().any(|body| self.leads_elsewhere(body));
+            }
+        }
+        // Not a project, but a piece of one.
+        if lists.is_empty() && source.functions.is_empty() {
+            lists.push(0..source.shape.len());
+        }
+        // Each piece of code, and whether it gives a part of the list or is only named in
+        // code that does, as a condition is.
+        let mut code: Vec<_> = lists.into_iter().map(|list| (list, true)).collect();
+        let (mut read, mut checked) = (HashSet::new(), HashSet::new());
+        while let Some((range, is_list)) = code.pop() {
+            let mut next = Vec::new();
+            if is_list && checked.insert(range.start) {
+                self.elsewhere |= self.leads_elsewhere(&range);
+                for operand in self.operands(&range) {
+                    let Some(name) = self.name(&operand) else {
+                        continue;
+                    };
+                    next.extend(self.mentioned(name, &[]).into_iter().map(|at| (at, true)));
+                }
+            }
+            if read.insert(range.start) {
+                let entries = self.entries(range.clone());
+                let named = self.mentioned(range, &entries);
+                next.extend(named.into_iter().map(|at| (at, false)));
+            }
+            code.extend(next);
+        }
+    }
+
+    /// Where the value at `start` ends: at the comma or the bracket after it.
+    fn end_of_value(&self, start: usize) -> usize {
+        let bytes = self.source.shape.as_bytes();
+        let mut at = start;
+        while at < bytes.len() && !matches!(bytes[at], b',' | b')' | b']' | b'}') {
+            if matches!(bytes[at], b'(' | b'[' | b'{') {
+                at = self.source.pairs[&at];
+            }
+            at += 1;
+        }
+        at.min(bytes.len())
+    }
+
+    /// The functions and attributes of this file that `code` names outside `entries`, which
+    /// are in order.
+    fn mentioned(&self, code: Range<usize>, entries: &[Range<usize>]) -> Vec<Range<usize>> {
+        let source = self.source;
+        let bytes = source.shape.as_bytes();
+        let mut found = Vec::new();
+        let mut entries = entries.iter().peekable();
+        for word in regex!(r"@?\b[a-z_]\w*[?!]?").find_iter(&source.shape[code.clone()]) {
+            let start = code.start + word.start();
+            while entries.next_if(|entry| entry.end <= start).is_some() {}
+            if entries.peek().is_some_and(|entry| entry.start <= start) {
+                continue;
+            }
+            let before = start.checked_sub(1);
+            let after = bytes.get(code.start + word.end());
+            // `:deps`, `Other.deps` and `deps:` are something else.
+            if before.is_some_and(|at| matches!(bytes[at], b'.' | b':')) || after == Some(&b':') {
+                continue;
+            }
+            let named = match word.as_str().strip_prefix('@') {
+                Some(attribute) => source.attributes.get(attribute),
+                None => source.functions.get(word.as_str()),
+            };
+            found.extend(named.into_iter().flatten().cloned());
+        }
+        found
+    }
+
+    /// Whether a part of the list `code` gives comes from other code.
+    fn leads_elsewhere(&self, code: &Range<usize>) -> bool {
+        // Named for what it gives, wherever it is called.
+        let source = self.source;
+        let others = regex!(r"\b([A-Z]\w*)\.(?:[A-Z]\w*\.)*\w*dep\w*");
+        let mut others = others.captures_iter(&source.shape[code.clone()]);
+        if others.any(|caps| &caps[1] != "Mix") {
+            return true;
+        }
+        // What each variable is set to.
+        let mut set: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
+        for caps in regex!(r"\b(\w+)\s*=\s*([^=~>\s])").captures_iter(&source.shape[code.clone()]) {
+            if let (Some(name), Some(value)) = (caps.get(1), caps.get(2)) {
+                let start = code.start + value.start();
+                let value = start..source.end_of_line(start).min(code.end);
+                set.entry(name.as_str()).or_default().push(value);
+            }
+        }
+        self.operands(code).iter().any(|operand| {
+            let variable = self
+                .name(operand)
+                .and_then(|name| set.get(&source.shape[name]));
+            match variable {
+                Some(values) => values.iter().any(|value| self.is_elsewhere(value)),
+                None => self.is_elsewhere(operand),
+            }
+        })
+    }
+
+    /// The name `operand` starts with.
+    fn name(&self, operand: &Range<usize>) -> Option<Range<usize>> {
+        let operand = self.source.trimmed(operand.clone());
+        let name = regex!(r"^@?[A-Za-z_][\w.]*[?!]?").find(&self.source.shape[operand.clone()])?;
+        Some(operand.start..operand.start + name.end())
+    }
+
+    /// What `code` ends in, and each side of every `++` in it, as far as the call or name
+    /// next to the operator goes.
+    fn operands(&self, code: &Range<usize>) -> Vec<Range<usize>> {
+        let source = self.source;
+        let shape = &source.shape[code.clone()];
+        let last = shape.trim_end();
+        let last = code.start + last.rfind('\n').map_or(0, |at| at + 1)..code.start + last.len();
+        let mut operands = vec![last.clone()];
+        for sum in regex!(r"\+\+").find_iter(shape) {
+            let (from, to) = (code.start + sum.start(), code.start + sum.end());
+            let left = source.trimmed(code.start..from);
+            let name = match source.shape.as_bytes()[left.clone()].last() {
+                Some(b')') => source.pairs[&(left.end - 1)],
+                _ => left.end,
+            };
+            let word = source.shape[code.start..name.max(code.start)]
+                .bytes()
+                .rev()
+                .take_while(|b| b.is_ascii_alphanumeric() || b"_.@?!".contains(b))
+                .count();
+            operands.push(name - word..left.end);
+            let right = source.trimmed(to..code.end);
+            let call = regex!(r"^@?[\w.]+[?!]?").find(&source.shape[right.clone()]);
+            let end = call.map_or(right.start, |call| right.start + call.end());
+            let end = match source.shape.as_bytes().get(end) {
+                Some(b'(') => source.pairs[&end] + 1,
+                _ => end,
+            };
+            operands.push(right.start..end);
+        }
+        operands
+    }
+
+    /// Whether `operand` is one call or name that this file does not say the value of.
+    fn is_elsewhere(&self, operand: &Range<usize>) -> bool {
+        let source = self.source;
+        let Some(name) = self.name(operand) else {
+            return false;
+        };
+        let end = source.trimmed(operand.clone()).end;
+        let is_call = source.pairs.get(&name.end) == Some(&(end - 1));
+        if name.end != end && !is_call {
+            return false;
+        }
+        let name = &source.shape[name];
+        if let Some(attribute) = name.strip_prefix('@') {
+            return !source.attributes.contains_key(attribute);
+        }
+        if let Some((module, _)) = name.split_once('.') {
+            // These only rearrange what they are given, which is read where it is.
+            return !matches!(module, "Enum" | "Keyword" | "List" | "Kernel") || !is_call;
+        }
+        !matches!(name, "end" | "nil" | "if" | "unless" | "case" | "cond")
+            && !source.functions.contains_key(name)
+    }
+
+    /// Read every dependency written in `code`, and return where the tuples are.
+    fn entries(&mut self, code: Range<usize>) -> Vec<Range<usize>> {
+        let source = self.source;
+        let bytes = source.shape.as_bytes();
+        let mut tuples = Vec::new();
+        let mut at = code.start;
+        while at < code.end {
+            let open = at;
+            at += 1;
+            match bytes[open] {
+                b'{' if self.tuple(open) => {
+                    at = source.pairs[&open];
+                    tuples.push(open..at);
+                }
+                b'[' => self.keywords(open),
+                _ => {}
+            }
+        }
+        tuples
+    }
+
+    /// Read the tuple that opens at `open`. False when it is not a dependency.
+    fn tuple(&mut self, open: usize) -> bool {
+        let source = self.source;
+        let close = source.pairs[&open];
+        let Some(caps) =
+            regex!(r#"^\{\s*:(?:(\w+)|"([^"]*)")\s*,"#).captures(&source.shape[open..])
+        else {
+            return false;
+        };
+        // `{:ok, x} -> …`, `{:ok, x} <- …` and `{:ok, x} = …` take a value apart.
+        let after = source.shape[close + 1..].trim_start();
+        if ["->", "<-", "when "]
+            .iter()
+            .any(|word| after.starts_with(word))
+            || (after.starts_with('=') && !after.starts_with("=="))
+        {
+            return false;
+        }
+        let Some(name) = caps.get(1).or_else(|| caps.get(2)) else {
+            return false;
+        };
+        let name = &source.text[open + name.start()..open + name.end()];
+        let values = source.split(open + caps[0].len()..close);
+        self.dependency(open, name, &values)
+    }
+
+    /// Read the `name: value` entries of the list that opens at `open`, unless they are the
+    /// options of a dependency.
+    fn keywords(&mut self, open: usize) {
+        let source = self.source;
+        let entries: Vec<_> = source
+            .split(open + 1..source.pairs[&open])
+            .into_iter()
+            .filter_map(|part| Some((part.start, source.keyword(&part)?)))
+            .collect();
+        if entries.iter().any(|(_, (name, _))| OPTIONS.contains(name)) {
+            return;
+        }
+        for (at, (name, value)) in entries {
+            // As a requirement or a list of options. `[debug: true]` is neither.
+            if source.shape[value.clone()].starts_with(['"', '[']) {
+                self.dependency(at, name, &[value]);
+            }
+        }
+    }
+
+    /// Read the dependency at `at` on `app`, given what follows its name: a requirement,
+    /// options, or both. False when that is neither.
+    fn dependency(&mut self, at: usize, app: &str, values: &[Range<usize>]) -> bool {
+        let source = self.source;
+        let Some(first) = values.first() else {
+            return false;
+        };
+        let shape = &source.shape[first.clone()];
+        let mut unread = false;
+        let mut requirement = None;
+        let mut options = &values[1..];
+        if shape.starts_with('[') || source.keyword(first).is_some() {
+            options = values;
+        } else if shape.starts_with('"') {
+            requirement = source.literal(first).map(|at| (at, true));
+        } else if shape.starts_with([':', '{', '%', '_']) || shape.as_bytes()[0].is_ascii_digit() {
+            return false;
+        } else if let Some([value]) = shape
+            .strip_prefix('@')
+            .and_then(|name| source.attributes.get(name).map(Vec::as_slice))
+            && let Some(literal) = source.literal(&source.trimmed(value.clone()))
+        {
+            // Written elsewhere, where it may not be this dependency's alone.
+            requirement = Some((literal, false));
+        } else if shape != "nil" && !shape.starts_with('~') {
+            // It may as well be the options.
+            unread = true;
+        }
+
+        let mut keys = Vec::new();
+        for part in options {
+            let listed = source.shape[part.clone()].starts_with('[')
+                && source.pairs[&part.start] == part.end - 1;
+            let parts = match listed {
+                true => source.split(part.start + 1..part.end - 1),
+                false => vec![part.clone()],
+            };
+            for part in parts {
+                match source.keyword(&part) {
+                    Some((key, _)) => keys.push(key),
+                    None => unread = true,
+                }
+            }
+        }
+        let has = |names: &[&str]| keys.iter().any(|key| names.contains(key));
+        let text = match (options.first(), options.last()) {
+            (Some(first), Some(last)) => &source.code[first.start..last.end],
+            _ => "",
+        };
+        let identity = identity(text);
+        let is_git = has(&["git", "github"]);
+        let is_local = has(&["path", "in_umbrella"]);
+
+        let mut item = Item::locked(app, None);
+        item.kind = DependencyKind::Normal;
+        item.source = if is_git {
+            PackageSource::Git
+        } else if is_local {
+            PackageSource::Local
+        } else if unread || identity.unread {
+            PackageSource::Unidentified
+        } else {
+            PackageSource::Registry
+        };
+        item.registry = identity.repository;
+        if let Some(name) = identity.name.filter(|name| name != app) {
+            item.name = name;
+            item.alias = Some(app.to_owned());
+        }
+        let (place, length) = match &requirement {
+            Some((text, true)) => (text.start, text.len()),
+            _ => (at, 0),
+        };
+        let (line, start) = offset_to_line_col(&self.starts, place);
+        item.version_line = line;
+        item.version_col_start = start;
+        item.version_col_end = start + length;
+        if let Some((text, _)) = requirement {
+            item.version_constraint = source.text[text].to_owned();
+        }
+        self.found.push((at, item));
+        true
     }
 }
 
@@ -215,11 +899,200 @@ mod tests {
         }
     }
 
+    /// `(declared name, requirement, source)` of each dependency.
+    fn read(content: &str) -> Vec<(String, String, PackageSource)> {
+        let row = |i: Item| (i.declared_name().to_owned(), i.version_constraint, i.source);
+        parse(content).items.into_iter().map(row).collect()
+    }
+
+    fn names(content: &str) -> Vec<String> {
+        read(content).into_iter().map(|(name, ..)| name).collect()
+    }
+
+    fn project(deps: &str) -> String {
+        format!(
+            "defmodule A.MixProject do\n  use Mix.Project\n\n  def project do\n    [app: :a, \
+             version: \"0.1.0\", deps: deps()]\n  end\n\n  defp deps do\n    {deps}\n  end\nend\n"
+        )
+    }
+
     #[test]
-    fn skips_path_git_and_umbrella_deps() {
-        let content = "[\n  {:phoenix, \"~> 1.7\"},\n  {:local, path: \"../local\"},\n  {:remote, git: \"https://example.com/r.git\"},\n  {:forked, github: \"org/repo\"},\n  {:sibling, in_umbrella: true}\n]\n";
+    fn every_form_of_entry_gives_an_item() {
+        let content = project(
+            r#"[
+      {:phoenix, "~> 1.7"},
+      {:local, path: "../local"},
+      {:remote, git: "https://example.com/r.git", tag: "v1"},
+      {:forked, github: "org/repo"},
+      {:both, "~> 1.0", github: "org/both"},
+      {:listed, [github: "org/listed"]},
+      {:sibling, in_umbrella: true},
+      {:any, only: :dev},
+      {:"quoted-app", ">= 0.0.0"},
+      {:nested, "~> 2.0", system_env: [{"path", "x"}, {:git, "y"}]},
+      {:computed, "~> " <> minor()},
+      {:interpolated, "~> #{minor()}.0"},
+      {:sigil, ~s(~> 1.0)},
+      {:unknown, options()},
+      {:unknown_options, "~> 1.0", options()}
+    ]"#,
+        );
+        use PackageSource::{Git, Local, Registry, Unidentified};
+        let row = |name: &str, version: &str, source| (name.to_owned(), version.to_owned(), source);
+        assert_eq!(
+            read(&content),
+            [
+                row("phoenix", "~> 1.7", Registry),
+                row("local", "", Local),
+                row("remote", "", Git),
+                row("forked", "", Git),
+                row("both", "~> 1.0", Git),
+                row("listed", "", Git),
+                row("sibling", "", Local),
+                row("any", "", Registry),
+                row("quoted-app", ">= 0.0.0", Registry),
+                row("nested", "~> 2.0", Registry),
+                row("computed", "", Registry),
+                row("interpolated", "", Registry),
+                row("sigil", "", Registry),
+                row("unknown", "", Unidentified),
+                row("unknown_options", "~> 1.0", Unidentified),
+            ]
+        );
+        for item in &parse(&content).items {
+            if item.is_rewritable() {
+                assert_eq!(sliced(&content, item), item.version_constraint);
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_or_an_unrelated_tuple_is_not_a_dependency() {
+        let content = r##"
+defmodule A.MixProject do
+  use Mix.Project
+  @moduledoc """
+  Add `{:documented, "~> 1.0"}` to your deps. # {:heredoc, "1.0"}
+  """
+
+  def project do
+    [
+      app: :a,
+      deps: deps(),
+      docs: [deps: [ecto: "https://hexdocs.pm/ecto"], extras: [{:"README.md", [title: "A"]}]],
+      description: "say \"{:described, \"1.0\"}\" # not a comment",
+      aliases: [setup: ["deps.get"]]
+    ]
+  end
+
+  defp check(?"), do: {:error, "message"}
+  defp check(_), do: {:warning, "text"}
+
+  defp deps do
+    # {:commented, "~> 1.0"},
+    case :os.type() do
+      {:unix, "x"} -> []
+      {:win32, _} -> []
+    end ++
+      [
+        {:kept, "~> 1.0"}, # {:trailing, "~> 1.0"}
+        {:hash, "~> 1.0", path: "a#b"}
+      ]
+  end
+end
+"##;
+        assert_eq!(names(content), ["kept", "hash"]);
+        assert!(parse(content).gaps.is_empty());
+    }
+
+    #[test]
+    fn the_list_is_followed_through_functions_attributes_and_branches() {
+        let content = r#"
+defmodule A.MixProject do
+  @version "~> 1.5"
+  @shared [
+    {:attribute, "~> 1.0"}
+  ]
+  def project, do: [app: :a, deps: dependencies(Mix.env()) ++ @shared]
+  defp dependencies(:test), do: [{:clause, "~> 1.0"}]
+  defp dependencies(_) do
+    extra = if ci?(), do: [{:branch, "~> 1.0"}], else: []
+    [{:versioned, @version}] ++ extra ++ dev_deps()
+  end
+  defp dev_deps, do: [keyword: "~> 1.0", options: [github: "a/b"]]
+  defp ci?, do: System.get_env("CI") != nil
+  defp unused, do: [{:unused, "~> 1.0"}]
+end
+"#;
         let m = parse(content);
-        let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["phoenix"]);
+        let read: Vec<_> = m
+            .items
+            .iter()
+            .map(|i| (i.name.as_str(), i.version_constraint.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("attribute", "~> 1.0"),
+                ("clause", "~> 1.0"),
+                ("branch", "~> 1.0"),
+                ("versioned", "~> 1.5"),
+                ("keyword", "~> 1.0"),
+                ("options", ""),
+            ]
+        );
+        assert!(m.gaps.is_empty(), "{:?}", m.gaps);
+        assert!(!m.items[3].is_rewritable(), "the attribute may be shared");
+    }
+
+    #[test]
+    fn a_list_from_other_code_is_a_gap() {
+        for deps in [
+            "Shared.deps()",
+            "Shared.deps() ++ [{:a, \"1.0.0\"}]",
+            "[{:a, \"1.0.0\"}] ++ Shared.deps(:dev)",
+            "[{:a, \"1.0.0\"}] ++ @undefined",
+            "if ci?(), do: Shared.deps(), else: []",
+            "Enum.concat([{:a, \"1.0.0\"}], Shared.deps())",
+            "imported()",
+            "base = Shared.deps()\n    base ++ [{:a, \"1.0.0\"}]",
+        ] {
+            assert_eq!(parse(&project(deps)).gaps.len(), 1, "{deps}");
+        }
+        for deps in [
+            "[]",
+            "Enum.reject([{:a, \"1.0.0\"}], &is_nil/1)",
+            "[{:a, \"1.0.0\"}] ++ if(x(), do: [], else: [])",
+            "[{:a, path: root()}]\n  end\n  defp root do\n    Path.expand(\"..\")",
+            "if env() == :dev, do: [], else: []\n  end\n  defp env do\n    Mix.env()",
+        ] {
+            assert!(parse(&project(deps)).gaps.is_empty(), "{deps}");
+        }
+        let whole = "defmodule A do\n  def project, do: Shared.project()\nend\n";
+        assert_eq!(parse(whole).gaps.len(), 1);
+        let none = "defmodule A do\n  def project, do: [app: :a]\nend\n";
+        assert!(parse(none).gaps.is_empty());
+    }
+
+    #[test]
+    fn text_that_is_not_elixir_is_an_error() {
+        for bad in [
+            "[{:a, \"1.0.0\"}",
+            "[{:a, \"1.0.0\"]}",
+            "[{:a, \"1.0.0}]",
+            "~r/[",
+        ] {
+            assert!(MixExsParser.parse(bad).is_err(), "accepted {bad:?}");
+        }
+        // Neither a stack nor an index gives out.
+        assert!(MixExsParser.parse(&"\"#{".repeat(100_000)).is_err());
+        assert!(MixExsParser.parse(&"{:a,".repeat(100_000)).is_err());
+        for end in [
+            "?", "~", "?\\", "é ?é", "~a", "#", "deps:", "@a ", "def a do",
+        ] {
+            let _ = MixExsParser.parse(end);
+        }
+        let deep = format!("{}{}", "{:a,".repeat(20_000), "}".repeat(20_000));
+        assert!(parse(&deep).items.is_empty());
     }
 }
