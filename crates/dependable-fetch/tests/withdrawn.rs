@@ -481,7 +481,7 @@ async fn an_abandoned_composer_package_is_named_with_its_replacement() {
         ),
     ])
     .await;
-    let manifest = r#"{"require":{"a/moved":"1.0.0","a/left":"1.0.0","a/kept":"1.0.0"}}"#;
+    let manifest = r#"{"require":{"a/moved":"=1.0.0","a/left":"=1.0.0","a/kept":"=1.0.0"}}"#;
     let found = check(&server, &[("composer.json", manifest)]).await;
     let why = |name| find(&found, name).withdrawn.as_deref();
     assert_eq!(why("a/moved"), Some("abandoned: use b/new"));
