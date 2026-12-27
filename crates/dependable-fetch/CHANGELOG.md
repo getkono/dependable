@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0](https://github.com/getkono/dependable/compare/dependable-fetch-v0.1.3...dependable-fetch-v0.2.0) - 2026-12-25
+## [0.2.0](https://github.com/getkono/dependable/compare/v0.1.3...v0.2.0) - 2026-12-25
 
 ### Added
 
@@ -102,7 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - document license visibility and the allowlist policy
 - record the vulnerability scan's extra OSV requests
 
-## [0.1.3](https://github.com/getkono/dependable/compare/dependable-fetch-v0.1.2...dependable-fetch-v0.1.3) - 2026-08-29
+## [0.1.3](https://github.com/getkono/dependable/compare/v0.1.2...v0.1.3) - 2026-08-29
 
 ### Added
 

@@ -21,9 +21,12 @@
 
 [workspace]
 # Maintain changelogs and publish every crate, but tag only the CLI (the
-# user-facing product) so there's a single `v{version}` tag.
+# user-facing product) so there's a single `v{version}` tag. `git_tag_name` is set for all of
+# them because the changelogs link to it, and the crates share one version. The CLI is
+# published last, so the tag never exists before the others are published.
 changelog_update = true
 git_tag_enable = false
+git_tag_name = "v{{ version }}"
 git_release_enable = false
 publish = true
 # The release commit is created by release-plz; dependency-update churn is noise
@@ -36,4 +39,3 @@ dependencies_update = false
 [[package]]
 name = "dependable"
 git_tag_enable = true
-git_tag_name = "v{{ version }}"

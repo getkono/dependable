@@ -133,7 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(core)* expand the dependency forest through one shared walk
 - *(fetch)* move manifest discovery into the library
 
-## [0.1.2](https://github.com/getkono/dependable/compare/v0.1.1...v0.1.2) - 2026-07-02
+## [0.1.2](https://github.com/getkono/dependable/releases/tag/v0.1.2) - 2026-07-02
 
 ### Other
 
