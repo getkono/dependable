@@ -211,9 +211,10 @@ runs:
         INPUT_ANNOTATIONS: ${{ inputs.annotations }}
         INPUT_ARGS: ${{ inputs.args }}
       run: |
-        # No `set -e`: exit 1 is a legitimate result here, and the code has to be
-        # published as an output before the step re-exits with it.
-        set -uo pipefail
+        # Exit 1 is a legitimate result here, and the code has to be published as an
+        # output before the step re-exits with it. `shell: bash` runs this with `-e`
+        # already on, so it has to be turned off and not just left out.
+        set +e -uo pipefail
 
         argv=(check)
         if [ -n "${INPUT_PATH}" ]; then argv+=("${INPUT_PATH}"); fi
