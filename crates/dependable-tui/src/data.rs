@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use dependable_fetch::core::{Gap, GapKind, parse};
+use dependable_fetch::core::{Gap, parse};
 use dependable_fetch::{
     Checker, Ecosystem, Evaluation, FetchedVersions, LockfileKind, ManifestKind, UnstableFilter,
     WorkspaceGraphOptions, build_project_graph, evaluate_versions, locate_lockfile,
@@ -140,22 +140,20 @@ fn left_out(manifest: &Path, kind: ManifestKind) -> Vec<String> {
         Ok(parsed) => parsed,
         Err(error) => return vec![format!("{path}: could not be parsed: {error}")],
     };
+    // A package that is in the tree is not left out, and one a notice names was said.
+    let said = |name: &str| {
+        parsed.items.iter().any(|item| item.name == name)
+            || parsed.notices.iter().any(|notice| notice.contains(name))
+    };
+    let gaps = parsed
+        .gaps
+        .iter()
+        .filter(|gap| gap.package.as_ref().is_none_or(|p| !said(&p.name)))
+        .map(|gap| described(&path, gap));
     let notices = parsed
         .notices
         .iter()
         .map(|notice| format!("{path}: {notice}"));
-    // A package with no exact version, or from no public registry, is in the tree, and
-    // its own pane says what is not known about it.
-    let gaps = parsed
-        .gaps
-        .iter()
-        .filter(|gap| {
-            !matches!(
-                gap.kind,
-                GapKind::NoExactVersion | GapKind::UnidentifiedSource
-            )
-        })
-        .map(|gap| described(&path, gap));
     notices.chain(gaps).collect()
 }
 
@@ -330,8 +328,7 @@ mod tests {
         assert_eq!(projects.len(), 1);
         let about = |file: &str| notices.iter().filter(|n| n.contains(file)).count();
         assert_eq!(about("bun.lockb"), 1, "{notices:?}");
-        assert_eq!(about("er"), 1, "{notices:?}");
-        assert!(notices.iter().any(|n| n.contains("deeper than --depth 1")));
+        assert_eq!(about("deeper than --depth 1"), 1, "{notices:?}");
 
         let (projects, notices) = discover_projects(&dir.path().join("gone"), 1);
         assert!(projects.is_empty());
@@ -358,6 +355,28 @@ mod tests {
         let (_, notices) = discover_projects(dir.path(), 9);
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert!(notices[0].contains("could not be parsed"), "{notices:?}");
+    }
+
+    #[test]
+    fn what_a_parser_leaves_out_of_the_tree_is_said_once() {
+        let dir = tree(&[
+            (
+                "jvm/gradle/libs.versions.toml",
+                "[libraries]\nlib = \"g:a:1.0\"\nbom = { module = \"g:b\" }\n\
+                 [plugins]\np = \"the.plugin:1.0\"\n",
+            ),
+            (
+                "py/pyproject.toml",
+                "[project]\nname = \"p\"\ndynamic = [\"dependencies\"]\n",
+            ),
+        ]);
+        let (projects, notices) = discover_projects(dir.path(), 9);
+        assert_eq!(projects.len(), 2);
+        let about = |text: &str| notices.iter().filter(|n| n.contains(text)).count();
+        assert_eq!(about("the.plugin"), 1, "{notices:?}");
+        assert_eq!(about("g:b"), 1, "{notices:?}");
+        // This parser reports what it left out as a gap, and in no notice.
+        assert_eq!(about("pyproject.toml"), 1, "{notices:?}");
     }
 
     #[test]
