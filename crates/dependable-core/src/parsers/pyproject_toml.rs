@@ -1,17 +1,18 @@
 //! Parser for Python `pyproject.toml` (and pixi's `pixi.toml`).
 //!
 //! Reads the standard tables (`[project]`, `[dependency-groups]`, `[build-system]`) and
-//! those of Poetry, uv, PDM, Hatch and pixi. A dependency that does not come from PyPI is
+//! those of Poetry, uv, PDM, Rye, Hatch and pixi. A dependency that does not come from PyPI is
 //! kept, marked with where the project's settings say it comes from.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
+use regex::Regex;
 use toml_edit::{Array, ImDocument, Item as TomlItem, TableLike};
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
-use super::requirements_txt::{parse_pep508_spec, private_index};
+use super::requirements_txt::{editable, parse_pep508_spec, private_index};
 use crate::coverage::{Gap, GapKind};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
@@ -48,10 +49,15 @@ impl Parser for PyprojectTomlParser {
                 format!("names {conda} conda packages, which no advisory source here covers"),
             ));
         }
-        // PDM's and Hatch's development dependencies.
-        for (_, group) in entries(root, &["tool", "pdm", "dev-dependencies"]) {
+        for (_, group) in groups(root, &["tool", "pdm", "dev-dependencies"])? {
             read.array(group, DependencyKind::Dev)?;
         }
+        if let Some(list) = nav(root, &["tool", "rye", "dev-dependencies"]) {
+            read.array(list, DependencyKind::Dev)?;
+        }
+        read.sources(root, &["tool", "pdm", "source"], "pypi")?;
+        read.sources(root, &["tool", "rye", "sources"], "default")?;
+        // Hatch installs these with pip, which reads no setting here.
         for (_, environment) in entries(root, &["tool", "hatch", "envs"]) {
             for table in ["dependencies", "extra-dependencies"] {
                 if let Some(list) = environment.as_table_like().and_then(|e| e.get(table)) {
@@ -136,11 +142,11 @@ impl Read {
             self.array(list, DependencyKind::Normal)?;
         }
         // An extra is installed only when the consumer asks for it.
-        for (_, extra) in entries(root, &["project", "optional-dependencies"]) {
+        for (_, extra) in groups(root, &["project", "optional-dependencies"])? {
             self.array(extra, DependencyKind::Optional)?;
         }
         // Groups are for development, and never part of an install.
-        for (_, group) in entries(root, &["dependency-groups"]) {
+        for (_, group) in groups(root, &["dependency-groups"])? {
             self.array(group, DependencyKind::Dev)?;
         }
         // Real packages, resolved and installed to build with.
@@ -262,6 +268,49 @@ impl Read {
         Ok(())
     }
 
+    /// PDM's and Rye's list of indexes at `path`. Every one is asked for every package, and
+    /// PyPI beside them unless one is named `public` in its place, so with a private one a
+    /// package may come from there. PDM's `include_packages` and `exclude_packages` narrow
+    /// that down.
+    fn sources(
+        &mut self,
+        root: &dyn TableLike,
+        path: &[&str],
+        public: &str,
+    ) -> Result<(), ParseError> {
+        let list = nav(root, path);
+        let written = match list {
+            None => return Ok(()),
+            Some(TomlItem::ArrayOfTables(list)) => list.len(),
+            Some(list) => list
+                .as_array()
+                .ok_or_else(|| not_a_list(&path.join(".")))?
+                .len(),
+        };
+        let sources: Vec<IndexSource> = tables(list)
+            .map(|table| IndexSource::read(table, public))
+            .collect::<Result<_, _>>()?;
+        if sources.len() != written {
+            return Err(not_a_list(&path.join(".")));
+        }
+        for item in &mut self.items {
+            if item.source != PackageSource::Registry || item.registry.is_some() {
+                continue;
+            }
+            let name = python_name(&item.name);
+            let listed = |patterns: &[Regex]| patterns.iter().any(|p| p.is_match(&name));
+            let only: Vec<_> = sources.iter().filter(|s| listed(&s.include)).collect();
+            let asked = if only.is_empty() {
+                let rest = sources.iter().filter(|s| !listed(&s.exclude));
+                rest.collect()
+            } else {
+                only
+            };
+            item.registry = asked.into_iter().find_map(|s| s.private.clone());
+        }
+        Ok(())
+    }
+
     /// pixi's tables, returning how many conda packages they name. Those come from a conda
     /// channel, so asking PyPI about the same name would answer for something else.
     fn pixi(&mut self, root: &dyn TableLike) -> Result<usize, ParseError> {
@@ -300,9 +349,12 @@ impl Read {
 
     /// A `name = "constraint"` table, as Poetry and pixi write them.
     fn table(&mut self, table: Option<&TomlItem>, kind: DependencyKind) -> Result<(), ParseError> {
-        let Some(table) = table.and_then(TomlItem::as_table_like) else {
+        let Some(table) = table else {
             return Ok(());
         };
+        let table = table
+            .as_table_like()
+            .ok_or_else(|| ParseError::Structural("a dependency table is not one".to_owned()))?;
         for (name, value) in table.iter() {
             if name == "python" {
                 continue;
@@ -353,18 +405,29 @@ impl Read {
 
     /// An array of PEP 508 requirements.
     fn array(&mut self, list: &TomlItem, kind: DependencyKind) -> Result<(), ParseError> {
-        let Some(list) = list.as_array() else {
-            return Ok(());
-        };
+        let list = list
+            .as_array()
+            .ok_or_else(|| not_a_list(list.to_string().trim()))?;
         self.requirements(list, kind)
     }
 
     fn requirements(&mut self, list: &Array, kind: DependencyKind) -> Result<(), ParseError> {
         for value in list.iter() {
-            // `{ include-group = … }` names a group that is read on its own. PDM's
-            // editable entries and Hatch's `{root:uri}` are paths in this project.
-            let Some(spec) = value.as_str() else { continue };
-            if spec.starts_with("-e") {
+            // `{ include-group = … }` names a group that is read on its own.
+            if value.is_inline_table() {
+                continue;
+            }
+            let spec = value
+                .as_str()
+                .ok_or_else(|| not_a_dependency(value.to_string().trim()))?;
+            // PDM's `-e ./sub` is a path in this project, and only a URL is not.
+            let option = ["--editable", "-e"]
+                .iter()
+                .find_map(|o| spec.strip_prefix(o));
+            if let Some(target) = option {
+                let target = target.trim_start_matches([' ', '=']).trim_end();
+                self.items
+                    .extend(editable(target).map(|item| Item { kind, ..item }));
                 continue;
             }
             let Some(found) = parse_pep508_spec(spec) else {
@@ -397,6 +460,80 @@ impl Read {
         item.kind = kind;
         item
     }
+}
+
+/// One index of PDM's or Rye's.
+struct IndexSource {
+    /// Its host, when it is not PyPI.
+    private: Option<String>,
+    /// The packages that come from here and nowhere else.
+    include: Vec<Regex>,
+    /// The packages that do not come from here.
+    exclude: Vec<Regex>,
+}
+
+impl IndexSource {
+    fn read(table: &dyn TableLike, public: &str) -> Result<Self, ParseError> {
+        let text = |key| table.get(key).and_then(TomlItem::as_str);
+        let name = text("name").unwrap_or("an unnamed index");
+        let private = match text("url") {
+            Some(url) => private_index(url).map(|host| match host.as_str() {
+                "" => "a local directory".to_owned(),
+                _ => host,
+            }),
+            // Settings for the default index, or one whose address is in the user's own.
+            None => (name != public).then(|| name.to_owned()),
+        };
+        let patterns = |key: &str| -> Result<Vec<Regex>, ParseError> {
+            let Some(list) = table.get(key) else {
+                return Ok(Vec::new());
+            };
+            let list = list.as_array().ok_or_else(|| not_a_list(key))?;
+            list.iter()
+                .map(|pattern| pattern.as_str().and_then(glob))
+                .collect::<Option<_>>()
+                .ok_or_else(|| not_a_list(key))
+        };
+        Ok(Self {
+            private,
+            include: patterns("include_packages")?,
+            exclude: patterns("exclude_packages")?,
+        })
+    }
+}
+
+/// A shell pattern for a package name, as Python's `fnmatch` reads it.
+fn glob(pattern: &str) -> Option<Regex> {
+    let mut regex = String::from("^");
+    let mut rest = pattern;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '*' => regex.push_str(".*"),
+            '?' => regex.push('.'),
+            '[' if rest.contains(']') => {
+                let (set, after) = rest.split_once(']')?;
+                let (not, set) = match set.strip_prefix('!') {
+                    Some(set) => ("^", set),
+                    None => ("", set),
+                };
+                regex.push_str(&format!(
+                    "[{not}{}]",
+                    set.replace('\\', "").replace('[', "")
+                ));
+                rest = after;
+            }
+            // Compared with a normalized name.
+            '_' | '.' => regex.push('-'),
+            c => regex.push_str(&regex::escape(&c.to_lowercase().to_string())),
+        }
+    }
+    regex.push('$');
+    Regex::new(&regex).ok()
+}
+
+fn not_a_list(name: &str) -> ParseError {
+    ParseError::Structural(format!("`{name}` is not a list this tool can read"))
 }
 
 fn not_a_dependency(text: &str) -> ParseError {
@@ -466,6 +603,18 @@ fn entries<'a>(
         .and_then(TomlItem::as_table_like)
         .into_iter()
         .flat_map(|table| table.iter())
+}
+
+/// The entries of a table of dependency lists at `path`, or none where there is no such
+/// table.
+fn groups<'a>(
+    root: &'a dyn TableLike,
+    path: &[&str],
+) -> Result<impl Iterator<Item = (&'a str, &'a TomlItem)>, ParseError> {
+    match nav(root, path) {
+        Some(item) if !item.is_table_like() => Err(not_a_list(&path.join("."))),
+        _ => Ok(entries(root, path)),
+    }
 }
 
 /// Navigate nested tables along `path`, returning the final item.
@@ -701,11 +850,17 @@ mod tests {
     fn a_pdm_editable_entry_is_not_a_registry_package() {
         let content = concat!(
             "[tool.pdm.dev-dependencies]\n",
-            "dev = [\"-e ./sub\", \"-e file:///${PROJECT_ROOT}/lib#egg=lib\", \"pytest>=8\"]\n",
+            "dev = [\"-e ./sub\", \"-e file:///${PROJECT_ROOT}/lib#egg=lib\", \"pytest>=8\",\n",
+            "  \"-e git+https://example.com/x.git@main#egg=x\"]\n",
         );
-        let m = PyprojectTomlParser.parse(content).expect("valid TOML");
-        let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, ["pytest"]);
+        assert_eq!(
+            read(content),
+            [
+                row("pytest", ">=8", PackageSource::Registry, None),
+                row("x", "", PackageSource::Git, None),
+            ]
+        );
+        assert_eq!(parse(content).items[1].kind, DependencyKind::Dev);
     }
 
     #[test]
@@ -785,6 +940,39 @@ url = "https://user:pw@pypi.corp.example/simple"
         assert_eq!(read(content)[0].3.as_deref(), Some("m.example"));
     }
 
+    /// These went to PyPI and OSV as public names.
+    #[test]
+    fn pdm_and_rye_sources_say_where_a_package_may_come_from() {
+        let project = "[project]\ndependencies = [\"a==1\", \"Corp_Lib==2\"]\n";
+        let hosts = |settings: &str| -> Vec<Option<String>> {
+            let rows = read(&format!("{project}{settings}"));
+            rows.into_iter().map(|(.., registry)| registry).collect()
+        };
+        let corp = Some("pypi.corp.example".to_owned());
+        let source = "[[tool.pdm.source]]\nname = \"corp\"\nurl = \"https://u:p@pypi.corp.example/simple\"\n";
+        // PDM asks every index for every package.
+        assert_eq!(hosts(source), [corp.clone(), corp.clone()]);
+        let excluded = format!("{source}exclude_packages = [\"[a-b]\"]\n");
+        assert_eq!(hosts(&excluded), [None, corp.clone()]);
+        let public = "[[tool.pdm.source]]\nname = \"pypi\"\nurl = \"https://pypi.org/simple\"\ninclude_packages = [\"?\"]\n";
+        assert_eq!(hosts(&format!("{source}{public}")), [None, corp.clone()]);
+        let included = format!("{source}include_packages = [\"corp_*\"]\n{public}");
+        assert_eq!(hosts(&included), [None, corp.clone()]);
+        assert_eq!(hosts(public), [None, None]);
+        let settings = "[[tool.pdm.source]]\nname = \"pypi\"\nverify_ssl = false\n";
+        assert_eq!(hosts(settings), [None, None]);
+        let elsewhere = "[[tool.pdm.source]]\nname = \"corp\"\n";
+        assert_eq!(hosts(elsewhere)[0].as_deref(), Some("corp"));
+
+        let rye = "[[tool.rye.sources]]\nname = \"default\"\nurl = \"https://pypi.corp.example/simple\"\n";
+        assert_eq!(hosts(rye), [corp.clone(), corp]);
+        let rye = "[tool.rye]\ndev-dependencies = [\"ruff==1\"]\n";
+        assert_eq!(
+            read(rye),
+            [row("ruff", "==1", PackageSource::Registry, None)]
+        );
+    }
+
     #[test]
     fn poetry_sources_and_project_entries_are_combined() {
         let content = r#"
@@ -843,6 +1031,17 @@ priority = "explicit"
         for content in [
             "[project]\ndependencies = [\"flask 2.0\"]\n",
             "[tool.poetry.dependencies]\nflask = 2\n",
+            "[project]\ndependencies = \"flask\"\n",
+            "[project]\ndependencies = [1]\n",
+            "[project]\noptional-dependencies = [\"flask\"]\n",
+            "[dependency-groups]\ndev = { flask = \"2\" }\n",
+            "[build-system]\nrequires = \"setuptools\"\n",
+            "[tool.uv]\ndev-dependencies = \"flask\"\n",
+            "[tool.rye]\ndev-dependencies = \"flask\"\n",
+            "[tool.poetry]\ndependencies = [\"flask\"]\n",
+            "[tool.pdm.source]\nurl = \"https://pypi.corp.example/simple\"\n",
+            "[tool.pdm]\nsource = [\"https://pypi.corp.example/simple\"]\n",
+            "[[tool.pdm.source]]\nurl = \"https://a.example\"\ninclude_packages = \"a\"\n",
         ] {
             assert!(PyprojectTomlParser.parse(content).is_err(), "{content}");
         }

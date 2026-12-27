@@ -119,13 +119,7 @@ fn option(line: &str, parsed: &mut ParsedManifest, index: &mut Option<String>) -
         "-c" | "--constraint" => parsed.constraints.push(value.to_owned()),
         "-i" | "--index-url" | "--pypi-url" => *index = private_index(value),
         "--no-index" => *index = Some("a local directory".to_owned()),
-        "-e" | "--editable" => {
-            let source = url_source(value);
-            // Without a URL it is a directory: this project, or one beside it.
-            if source != PackageSource::Local {
-                parsed.items.push(skip(url_name(value), source));
-            }
-        }
+        "-e" | "--editable" => parsed.items.extend(editable(value)),
         _ if VALUED.contains(&name) => {}
         _ if FLAGS.contains(&name) && value.is_empty() => {}
         _ => return None,
@@ -187,14 +181,18 @@ fn url_name(url: &str) -> String {
     last.unwrap_or(url).to_owned()
 }
 
-fn skip(name: String, source: PackageSource) -> Item {
-    Requirement {
+/// The dependency `--editable value` installs. `None` when `value` is a directory: this
+/// project, or one beside it.
+pub(crate) fn editable(value: &str) -> Option<Item> {
+    let source = url_source(value);
+    let name = url_name(value);
+    let requirement = Requirement {
         name,
         constraint: "",
         offset: 0,
         source,
-    }
-    .item(0, 0, false, DependencyKind::Normal)
+    };
+    (source != PackageSource::Local).then(|| requirement.item(0, 0, false, DependencyKind::Normal))
 }
 
 /// Find the byte index of a line comment (`#` at start or after whitespace).
