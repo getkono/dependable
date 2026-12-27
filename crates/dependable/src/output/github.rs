@@ -679,10 +679,23 @@ fn policy_annotations(
             escape_data(&body)
         )
     };
-    groups
+    // First, because it is about the whole project and there are at most two.
+    let incomplete = policy
+        .incomplete
+        .iter()
+        .filter(|_| level == Level::Error)
+        .map(|entry| {
+            format!(
+                "::{} title={}::{}",
+                level.token(),
+                escape_property("dependable: policy not evaluated in full"),
+                escape_data(&format!("{}: {}", entry.rule, entry.message))
+            )
+        });
+    let findings = groups
         .into_iter()
-        .flat_map(|(entries, title)| entries.iter().map(move |entry| one(entry, title)))
-        .collect()
+        .flat_map(|(entries, title)| entries.iter().map(move |entry| one(entry, title)));
+    incomplete.chain(findings).collect()
 }
 
 /// `package 1.2.3`, or the name alone where no version is known.
@@ -783,6 +796,28 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
+/// The tally of `reports` under the statuses the tables below it give them, and how many
+/// dependencies are current but have accepted advisories. As [`group`] has it, a dependency
+/// whose advisories are all accepted is not vulnerable, and may be outdated.
+fn judged(reports: &[ManifestReport], verdict: &Verdict) -> (Summary, usize) {
+    let mut summary = Summary::of(reports);
+    let mut accepted = 0;
+    for report in reports {
+        for result in &report.results {
+            if result.status != DependencyStatus::Vulnerable || verdict.is_vulnerable(result) {
+                continue;
+            }
+            summary.vulnerable -= 1;
+            match verdict.accepted_but_behind(result, report.ecosystem) {
+                Some(DependencyStatus::Outdated) => summary.outdated += 1,
+                Some(_) => summary.update_available += 1,
+                None => accepted += 1,
+            }
+        }
+    }
+    (summary, accepted)
+}
+
 /// The totals line, from the same [`Summary`] the table renderer uses.
 ///
 /// `undetermined` is carried here for the same reason [`crate::output::table`]
@@ -795,7 +830,14 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
 /// The clause appears only when the count is non-zero. A run with no
 /// undetermined row has nothing to disclaim, and leaving its line exactly as it
 /// was keeps every such run's job summary byte-identical to before.
-fn totals(summary: &Summary, scan_off: bool) -> String {
+///
+/// So does the clause for accepted advisories, which [`judged`] counts.
+fn totals(summary: &Summary, accepted: usize, scan_off: bool) -> String {
+    let accepted = if accepted == 0 {
+        String::new()
+    } else {
+        format!(", {accepted} with accepted advisories")
+    };
     let undetermined = if summary.undetermined == 0 {
         String::new()
     } else {
@@ -808,7 +850,7 @@ fn totals(summary: &Summary, scan_off: bool) -> String {
         format!("{} vulnerable", summary.vulnerable)
     };
     format!(
-        "{} checked — {vulnerable}, {} outdated, {}{undetermined}, {} up to date.",
+        "{} checked — {vulnerable}{accepted}, {} outdated, {}{undetermined}, {} up to date.",
         counted(summary.total, "dependency", "dependencies"),
         summary.outdated + summary.update_available,
         counted(summary.error, "error", "errors"),
@@ -931,7 +973,14 @@ fn policy_table(
     workspace: Option<&Path>,
     cwd: Option<&Path>,
 ) -> Option<Table> {
-    let rows: Vec<String> = [
+    let incomplete = policy.incomplete.iter().map(|entry| {
+        format!(
+            "| not evaluated in full | {} | — | — | {} |",
+            code_cell(entry.rule),
+            code_cell(entry.message)
+        )
+    });
+    let findings = [
         ("violation", &policy.violations),
         ("not evaluated", &policy.not_evaluated),
         ("warning", &policy.warnings),
@@ -948,8 +997,9 @@ fn policy_table(
             code_cell(&manifest),
             code_cell(&entry.message)
         )
-    })
-    .collect();
+    });
+    // The most general first, so that the row cap cannot drop it.
+    let rows: Vec<String> = incomplete.chain(findings).collect();
     let total = rows.len();
     (total > 0).then(|| Table {
         heading: format!("### Policy ({total})"),
@@ -1093,7 +1143,7 @@ pub fn summary_markdown(
     cwd: Option<&Path>,
 ) -> String {
     let grouped = group(reports, verdict, workspace, cwd);
-    let summary = Summary::of(reports);
+    let (summary, accepted) = judged(reports, verdict);
     let scanning = if verdict.scan_off {
         "**Vulnerability scanning was off for this run.** Nothing below says whether a \
          dependency has a known vulnerability.\n\n"
@@ -1102,7 +1152,7 @@ pub fn summary_markdown(
     };
     let head = format!(
         "## dependable\n\n{}\n\n{scanning}{}{}",
-        totals(&summary, verdict.scan_off),
+        totals(&summary, accepted, verdict.scan_off),
         verdict_block(verdict),
         caveats(reports, &summary, workspace, cwd)
     );
@@ -1556,7 +1606,7 @@ mod tests {
             vec![CheckResult::new(item("a", 1), DependencyStatus::UpToDate)],
         )];
         assert_eq!(
-            totals(&Summary::of(&clean), false),
+            totals(&Summary::of(&clean), 0, false),
             "1 dependency checked — 0 vulnerable, 0 outdated, 0 errors, 1 up to date."
         );
 
@@ -1568,7 +1618,7 @@ mod tests {
             ],
         )];
         assert_eq!(
-            totals(&Summary::of(&unknown), false),
+            totals(&Summary::of(&unknown), 0, false),
             "2 dependencies checked — 0 vulnerable, 0 outdated, 0 errors, 1 undetermined, \
              1 up to date."
         );
@@ -1585,7 +1635,7 @@ mod tests {
                 CheckResult::new(item("b", 2), DependencyStatus::UpToDate),
             ],
         )];
-        let line = totals(&Summary::of(&reports), false);
+        let line = totals(&Summary::of(&reports), 0, false);
         assert!(line.contains("1 undetermined"), "{line}");
         assert!(line.contains("0 errors"), "{line}");
     }

@@ -46,7 +46,8 @@
 //! - **No `uriBaseId` / `originalUriBaseIds`.** Defining `%SRCROOT%` properly
 //!   writes the developer's absolute repository path into the artifact, and
 //!   GitHub code scanning wants plain repository-relative URIs anyway.
-//! - **No `invocations[]`, except to say that vulnerability scanning was off**, which is a
+//! - **No `invocations[]`, except to say that vulnerability scanning was off or that a
+//!   policy rule was applied to only part of the project**, each of which is a
 //!   `toolConfigurationNotification`. It carries no times: this is *why*
 //!   [`Report::generated_at`] is not serialized, and the payoff is byte-determinism.
 //! - **No `toolExecutionNotifications`.** Skipped and unparseable manifests are
@@ -142,7 +143,7 @@ const UNKNOWN_VERSION: &str = "unknown";
 pub fn render(report: &Report) -> Result<String, ReportError> {
     Ok(serde_json::to_string_pretty(&build(
         &findings(report),
-        report.scan_off,
+        notifications(report),
     ))?)
 }
 
@@ -832,8 +833,32 @@ fn encode_uri(path: &str) -> String {
 // The SARIF document
 // ---------------------------------------------------------------------------
 
+/// What there is to say about the run as a whole, which no result could be pinned to a file
+/// for.
+fn notifications(report: &Report) -> Vec<Notification> {
+    let mut out = Vec::new();
+    if report.scan_off {
+        out.push(Notification {
+            level: Level::Warning,
+            message: Text::new(
+                "Vulnerability scanning was off for this run. The absence of vulnerability \
+                 results does not mean that there are none.",
+            ),
+        });
+    }
+    let incomplete = report.policy.iter().flat_map(|policy| &policy.incomplete);
+    out.extend(incomplete.map(|entry| Notification {
+        level: Level::Error,
+        message: Text::new(&format!(
+            "Policy not evaluated in full: {}: {}.",
+            entry.rule, entry.message
+        )),
+    }));
+    out
+}
+
 /// Assemble the log envelope around `findings`.
-fn build(findings: &[Finding], scan_off: bool) -> SarifLog {
+fn build(findings: &[Finding], notifications: Vec<Notification>) -> SarifLog {
     SarifLog {
         schema: SCHEMA,
         version: SARIF_VERSION,
@@ -848,18 +873,10 @@ fn build(findings: &[Finding], scan_off: bool) -> SarifLog {
                 },
             },
             automation_details: AutomationDetails { id: AUTOMATION_ID },
-            invocations: scan_off.then(|| {
-                [Invocation {
-                    execution_successful: true,
-                    tool_configuration_notifications: [Notification {
-                        level: Level::Warning,
-                        message: Text::new(
-                            "Vulnerability scanning was off for this run. The absence of \
-                             vulnerability results does not mean that there are none.",
-                        ),
-                    }],
-                }]
-            }),
+            invocations: (!notifications.is_empty()).then_some([Invocation {
+                execution_successful: true,
+                tool_configuration_notifications: notifications,
+            }]),
             results: findings.iter().map(SarifResult::from_finding).collect(),
         }],
     }
@@ -1015,7 +1032,7 @@ struct SarifLog {
 struct Run {
     tool: Tool,
     automation_details: AutomationDetails,
-    /// Only to say that vulnerability scanning was off.
+    /// Only to say that vulnerability scanning was off, or a policy not evaluated in full.
     #[serde(skip_serializing_if = "Option::is_none")]
     invocations: Option<[Invocation; 1]>,
     /// **Never** skipped when empty: an absent `results` means the run produced
@@ -1029,7 +1046,7 @@ struct Run {
 struct Invocation {
     /// Required by the schema.
     execution_successful: bool,
-    tool_configuration_notifications: [Notification; 1],
+    tool_configuration_notifications: Vec<Notification>,
 }
 
 /// Something about the run rather than about the code.

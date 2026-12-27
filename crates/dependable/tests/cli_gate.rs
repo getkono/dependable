@@ -220,6 +220,23 @@ fn check(dir: &Path, config: &Path, args: &[&str]) -> Output {
 }
 
 fn run(subcommand: &str, dir: &Path, config: &Path, args: &[&str]) -> Output {
+    command(subcommand, dir, config, args).output().unwrap()
+}
+
+/// What `check` writes to the job summary and to stderr with annotations on.
+fn check_in_a_job(dir: &Path, config: &Path, args: &[&str]) -> (String, String) {
+    let summary = dir.join("summary.md");
+    let args = [&["--annotations", "always"], args].concat();
+    let output = command("check", dir, config, &args)
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .output()
+        .unwrap();
+    let markdown = fs::read_to_string(&summary).unwrap();
+    fs::remove_file(&summary).unwrap();
+    (markdown, outcome(&output).1)
+}
+
+fn command(subcommand: &str, dir: &Path, config: &Path, args: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
     command
         .arg(subcommand)
@@ -234,7 +251,7 @@ fn run(subcommand: &str, dir: &Path, config: &Path, args: &[&str]) -> Output {
     // real npm.
     command.env("HOME", dir);
     command.current_dir(dir);
-    command.output().expect("run dependable check")
+    command
 }
 
 /// `(stdout, stderr, exit code)`.
@@ -1150,6 +1167,57 @@ fn a_severity_policy_refuses_a_run_whose_registry_never_answered() {
         stderr.contains("gates on advisory severity") && stderr.contains("did not answer"),
         "stderr: {stderr}"
     );
+
+    // No package broke the rule, so each output has to say why it is not met all the same.
+    let none = ["--fail-on", "none"];
+    let (stdout, _, code) = outcome(&check(
+        &dir,
+        &config,
+        &[&none[..], &["--format", "json"]].concat(),
+    ));
+    assert_eq!(code, 2, "{stdout}");
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let policy = &document["policy"];
+    assert_eq!(policy["passed"], false, "{policy}");
+    assert_eq!(policy["violations"], serde_json::json!([]), "{policy}");
+    assert_eq!(policy["incomplete"][0]["rule"], "max_cvss", "{policy}");
+    let why = policy["incomplete"][0]["message"].as_str().unwrap();
+    assert!(why.contains("was not verified"), "{policy}");
+
+    let (stdout, _, _) = outcome(&check(
+        &dir,
+        &config,
+        &[&none[..], &["--format", "text"]].concat(),
+    ));
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "POLICY-NOT-EVALUATED max_cvss - -"),
+        "{stdout}"
+    );
+    let (stdout, _, _) = outcome(&check(&dir, &config, &none));
+    assert!(stdout.contains("policy NOT evaluated in full"), "{stdout}");
+    let (stdout, _, _) = outcome(&check(
+        &dir,
+        &config,
+        &[&none[..], &["--format", "sarif"]].concat(),
+    ));
+    let log: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let said = &log["runs"][0]["invocations"][0]["toolConfigurationNotifications"];
+    assert_eq!(said.as_array().map(Vec::len), Some(1), "{said}");
+    assert_eq!(said[0]["level"], "error");
+    let text = said[0]["message"]["text"].as_str().unwrap();
+    assert!(text.contains("max_cvss") && text.contains(why), "{said}");
+
+    let (markdown, stderr) = check_in_a_job(&dir, &config, &none);
+    assert!(
+        markdown.contains("| not evaluated in full | `max_cvss` | — | — | `part of this project"),
+        "{markdown}"
+    );
+    assert!(
+        stderr.contains("::error title=dependable%3A policy not evaluated in full::max_cvss: "),
+        "{stderr}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,10 +1324,54 @@ fn an_accepted_advisory_does_not_excuse_being_outdated() {
             && stderr.contains("latest is 3.0.0 (its advisories are accepted)"),
         "{stderr}"
     );
+    // The line above the tables counts what they list.
+    let (markdown, _) = check_in_a_job(&dir, &config, &[]);
+    assert!(markdown.contains("### Outdated (1)"), "{markdown}");
+    assert!(
+        markdown.contains("1 dependency checked — 0 vulnerable, 1 outdated, 0 errors, 0 up to"),
+        "{markdown}"
+    );
+    #[cfg(feature = "report")]
+    {
+        let outdated = sarif_results(&dir, &config, &[], |r| r["ruleId"] == "DEP001");
+        assert_eq!(outdated.len(), 1, "{outdated:?}");
+        assert_eq!(outdated[0]["level"], "note");
+        assert_eq!(outdated[0]["properties"]["package"], "deep");
+        assert_eq!(outdated[0]["properties"]["latestVersion"], "3.0.0");
+        assert!(outdated[0].get("suppressions").is_none(), "{outdated:?}");
+    }
 
     let (_tmp, dir, config) = accepted_project("gate_accepted_current", "1.0.0");
     let (stdout, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "outdated"]));
     assert_eq!(code, 0, "{stdout}{stderr}");
+    let (markdown, _) = check_in_a_job(&dir, &config, &[]);
+    assert!(
+        markdown.contains("0 vulnerable, 1 with accepted advisories, 0 outdated"),
+        "{markdown}"
+    );
+    #[cfg(feature = "report")]
+    assert!(sarif_results(&dir, &config, &[], |r| r["ruleId"] == "DEP001").is_empty());
+}
+
+/// The SARIF results of `check` that `wanted` picks, each checked to point at its own rule.
+#[cfg(feature = "report")]
+fn sarif_results(
+    dir: &Path,
+    config: &Path,
+    args: &[&str],
+    wanted: impl Fn(&serde_json::Value) -> bool,
+) -> Vec<serde_json::Value> {
+    let args = [&["--format", "sarif"], args].concat();
+    let (stdout, _, _) = outcome(&check(dir, config, &args));
+    let log: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let run = &log["runs"][0];
+    let results = run["results"].as_array().unwrap();
+    for result in results {
+        let index = usize::try_from(result["ruleIndex"].as_u64().unwrap()).unwrap();
+        let rule = &run["tool"]["driver"]["rules"][index]["id"];
+        assert_eq!(*rule, result["ruleId"], "{result}");
+    }
+    results.iter().filter(|r| wanted(r)).cloned().collect()
 }
 
 /// Switching the scan off is a choice, so it fails nothing, but no output may then read as
@@ -1746,6 +1858,29 @@ fn a_policy_without_its_data_fails_until_the_gap_is_acknowledged() {
     let (_, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "none"]));
     assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("policy not evaluated: gone"), "{stderr}");
+
+    let unapplied = sarif_results(&dir, &config, &[], |r| {
+        r["properties"]["policyRule"] == "max_major_behind"
+    });
+    assert_eq!(unapplied.len(), 1, "{unapplied:?}");
+    assert_eq!(unapplied[0]["ruleId"], "DEP003");
+    assert_eq!(unapplied[0]["level"], "error");
+    let text = unapplied[0]["message"]["text"].as_str().unwrap();
+    assert!(text.starts_with("Policy not evaluated: `gone`"), "{text}");
+    let (stdout, _, _) = outcome(&check(&dir, &config, &["--format", "text"]));
+    assert!(
+        stdout.contains("POLICY-NOT-EVALUATED max_major_behind gone "),
+        "{stdout}"
+    );
+    let (markdown, stderr) = check_in_a_job(&dir, &config, &[]);
+    assert!(
+        markdown.contains("| not evaluated | `max_major_behind` | `gone"),
+        "{markdown}"
+    );
+    assert!(
+        stderr.contains("title=dependable%3A policy not evaluated::max_major_behind: gone"),
+        "{stderr}"
+    );
 
     append(
         &config,

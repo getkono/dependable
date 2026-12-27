@@ -7,7 +7,8 @@ use crate::gate::Verdict;
 
 /// Render each dependency as `STATUS name current latest manifest [ids]`, then each thing
 /// that was not verified as `UNVERIFIED reason package path`, then each policy finding as
-/// `POLICY-VIOLATION rule package path`.
+/// `POLICY-VIOLATION rule package path`. A `-` stands for a package or a path where the line
+/// is about no single one.
 ///
 /// # Errors
 /// When stdout cannot be written.
@@ -75,6 +76,9 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                     path_text(&finding.manifest)
                 )?;
             }
+        }
+        for incomplete in &policy.incomplete {
+            outln!("POLICY-NOT-EVALUATED {} - -", incomplete.rule)?;
         }
     }
     Ok(())

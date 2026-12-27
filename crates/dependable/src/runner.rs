@@ -39,7 +39,7 @@ use crate::config::{PolicySource, load_policy};
 use crate::fix;
 use crate::gate::{AdvisoryData, Base, Exceptions, Verdict};
 #[cfg(feature = "report")]
-use crate::gate::{PolicyFinding, PolicyReport};
+use crate::gate::{IncompleteRule, PolicyFinding, PolicyReport};
 use crate::output::list::ProjectReport;
 use crate::output::{self, ManifestReport, errln, outln, paint, path_text, printable};
 
@@ -899,12 +899,9 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         // An empty advisory list from a package nobody could look up reads the same as
         // one from a clean package.
         let unscored = policy.requires_cvss() && !verdict.coverage.is_complete();
+        verdict.policy = Some(policy_report(&policy, &outcome, unscored));
         (outcome, unscored)
     });
-    #[cfg(feature = "report")]
-    if let Some((outcome, unscored)) = &policy {
-        verdict.policy = Some(policy_report(outcome, *unscored));
-    }
 
     // An empty selection still owes a machine-readable format a document. A person
     // wants the line `report_no_manifests` just printed instead.
@@ -997,12 +994,29 @@ fn evaluate_policy(
 /// `outcome` as the outputs report it. `unscored` is a severity rule applied to a project
 /// that was not verified in full, which is not a pass.
 #[cfg(feature = "report")]
-fn policy_report(outcome: &crate::report::policy::PolicyOutcome, unscored: bool) -> PolicyReport {
-    use crate::report::policy::Level;
+fn policy_report(
+    policy: &crate::report::policy::Policy,
+    outcome: &crate::report::policy::PolicyOutcome,
+    unscored: bool,
+) -> PolicyReport {
+    use crate::report::policy::{Level, Rule};
 
+    let severity_rules = [
+        (Rule::MaxCvss, policy.max_cvss.is_some()),
+        (Rule::FailOnSeverity, policy.fail_on_severity.is_some()),
+    ];
     let mut out = PolicyReport {
         passed: !unscored && !outcome.has_violations() && outcome.unmeasured.is_empty(),
         evaluated: outcome.evaluated,
+        incomplete: severity_rules
+            .into_iter()
+            .filter(|(_, set)| unscored && *set)
+            .map(|(rule, _)| IncompleteRule {
+                rule: rule.token(),
+                message: "part of this project was not verified, so an advisory that breaks \
+                          this rule may have been missed",
+            })
+            .collect(),
         ..PolicyReport::default()
     };
     for finding in &outcome.findings {

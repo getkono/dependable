@@ -144,7 +144,18 @@ pub struct PolicyReport {
     pub violations: Vec<PolicyFinding>,
     /// Rules that could not be applied for want of data, which fails the run too.
     pub not_evaluated: Vec<PolicyFinding>,
+    /// Rules applied to only part of the project, which fails the run too. What was not
+    /// verified is in [`Verdict::coverage`].
+    pub incomplete: Vec<IncompleteRule>,
     pub warnings: Vec<PolicyFinding>,
+}
+
+/// One rule that nobody could say is met, and no one package is the reason.
+#[derive(Debug, Clone, Serialize)]
+pub struct IncompleteRule {
+    /// The `[policy]` key.
+    pub rule: &'static str,
+    pub message: &'static str,
 }
 
 /// One rule, and the package it is about.
