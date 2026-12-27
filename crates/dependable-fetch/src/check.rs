@@ -2894,16 +2894,8 @@ fn locked_for_the_project(manifest: &str, items: &[Item], item: &Item) -> bool {
 /// as in a multi-line string or one with an escape.
 fn extras<'a>(manifest: &'a str, item: &Item) -> Option<&'a str> {
     let line = manifest.lines().nth(item.version_line)?;
-    let (before, after) = line.split_at_checked(item.version_col_start)?;
-    let start = if item.version_constraint.is_empty() {
-        // Without a version, the position is where the string ends.
-        let quote = after.chars().next().filter(|c| ['"', '\''].contains(c))?;
-        before.rfind(quote)?
-    } else if item.version_col_end - item.version_col_start == item.version_constraint.len() {
-        before.rfind(['"', '\''])?
-    } else {
-        return None;
-    };
+    let (before, _) = line.split_at_checked(item.version_col_start)?;
+    let start = opening_quote(line, item.version_col_start)?;
     let rest = before[start + 1..].trim_start();
     let rest = rest.strip_prefix(item.name.as_str())?.trim_start();
     let (extras, rest) = match rest.strip_prefix('[') {
@@ -2912,6 +2904,26 @@ fn extras<'a>(manifest: &'a str, item: &Item) -> Option<&'a str> {
     };
     let rest = rest.trim_start();
     (rest.is_empty() || rest.starts_with(['(', ';', '@'])).then(|| extras.trim())
+}
+
+/// Where the TOML string that `column` is in, or closes, opens on `line`. The string must open
+/// on this line. `None` when the line has an escape or a multi-line string, since a position in
+/// one is not where it seems.
+fn opening_quote(line: &str, column: usize) -> Option<usize> {
+    if ["\\", "\"\"\"", "'''"].iter().any(|s| line.contains(s)) {
+        return None;
+    }
+    // Without those, every quote opens a string or closes the one it matches.
+    let mut at = 0;
+    loop {
+        let open = at + line[at..].find(['"', '\''])?;
+        let quote = &line[open..=open];
+        let close = open + 1 + line[open + 1..].find(quote)?;
+        if column <= close {
+            return (open < column).then_some(open);
+        }
+        at = close + 1;
+    }
 }
 
 /// Whether any of `items` is a package from elsewhere that this manifest installs, and not
