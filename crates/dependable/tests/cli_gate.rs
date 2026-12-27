@@ -478,7 +478,8 @@ fn a_dependency_whose_version_could_not_be_read_is_noted() {
     );
     assert!(stdout.contains("2 undetermined"), "stdout: {stdout}");
     assert!(
-        stderr.contains("express, lodash, minimist"),
+        stderr.contains("express: `^4.19.0` is not an exact version")
+            && stderr.contains("lodash, minimist (2 packages): states no version"),
         "stderr: {stderr}"
     );
 }
@@ -737,6 +738,28 @@ fn an_exact_manifest_without_a_transitive_list_has_one_gap() {
         assert!(stderr.contains("bring in"), "{path} {stderr}");
         assert_eq!(after.2, 0, "{path} {}{}", after.0, after.1);
     }
+}
+
+/// A `<parent>` supplies these versions. The line blamed a lockfile, which Maven has not.
+#[test]
+fn packages_with_one_reason_share_a_line_that_gives_it() {
+    let entry = |name: &str| {
+        format!(
+            "<dependency><groupId>com.acme</groupId><artifactId>{name}</artifactId></dependency>"
+        )
+    };
+    let pom = format!(
+        "<project><dependencies>{}{}</dependencies></project>",
+        entry("one"),
+        entry("two")
+    );
+    let [(stdout, stderr, code), _] = check_and_acknowledge(&[("pom.xml", &pom)], "pom.xml", None);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    assert!(
+        stderr.contains("pom.xml: com.acme:one, com.acme:two (2 packages): states no version"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("no lockfile resolves"), "{stderr}");
 }
 
 /// Nothing is installed by a manifest that declares nothing, or only versions.

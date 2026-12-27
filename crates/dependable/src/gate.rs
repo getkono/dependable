@@ -368,6 +368,9 @@ impl Verdict {
 const NAMED: usize = 8;
 
 /// One `(file, what)` per file and reason, naming the packages it covers.
+///
+/// Packages of one file and kind that each have a reason of their own share a line too. It
+/// says only what the kind does, because no one reason holds for all of them.
 fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<(String, String)> {
     let mut packages: BTreeMap<(&str, GapKind), Vec<&Gap>> = BTreeMap::new();
     let mut out = Vec::new();
@@ -379,37 +382,63 @@ fn grouped<'a>(gaps: impl Iterator<Item = &'a Gap>) -> Vec<(String, String)> {
         }
     }
     for ((path, kind), gaps) in packages {
-        let names: Vec<String> = gaps
-            .iter()
-            .filter_map(|gap| gap.package.as_ref())
-            .map(|package| printable(&package.name))
+        let mut reasons: BTreeMap<&str, Vec<&Gap>> = BTreeMap::new();
+        for gap in &gaps {
+            reasons.entry(&gap.detail).or_default().push(gap);
+        }
+        let alone: Vec<&Gap> = gaps
+            .into_iter()
+            .filter(|gap| reasons[gap.detail.as_str()].len() == 1)
             .collect();
-        if let ([gap], [name]) = (gaps.as_slice(), names.as_slice()) {
+        for (reason, gaps) in &reasons {
+            let count = match gaps.len() {
+                1 if alone.len() > 1 => continue,
+                1 => String::new(),
+                n => format!(" ({n} packages)"),
+            };
             out.push((
                 printable(path),
-                format!("{name}: {}", printable(&gap.detail)),
+                format!("{}{count}: {}", names(gaps), printable(reason)),
             ));
-            continue;
         }
-        let shown = names[..names.len().min(NAMED)].join(", ");
-        let more = match names.len().saturating_sub(NAMED) {
-            0 => String::new(),
-            n => format!(" and {n} more"),
-        };
-        out.push((
-            printable(path),
-            format!("{} packages {}: {shown}{more}", names.len(), describe(kind)),
-        ));
+        if alone.len() > 1 {
+            out.push((
+                printable(path),
+                format!(
+                    "{} packages {}: {}",
+                    alone.len(),
+                    describe(kind),
+                    names(&alone)
+                ),
+            ));
+        }
     }
     out
 }
 
-/// Why a group of packages was not verified, as the end of a sentence.
+/// The packages `gaps` are about: the first [`NAMED`], and how many more there are.
+fn names(gaps: &[&Gap]) -> String {
+    let shown: Vec<String> = gaps
+        .iter()
+        .take(NAMED)
+        .filter_map(|gap| gap.package.as_ref())
+        .map(|package| printable(&package.name))
+        .collect();
+    let more = match gaps.len().saturating_sub(NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    format!("{}{more}", shown.join(", "))
+}
+
+/// What is true of every package with a gap of this kind, as the end of a sentence.
+///
+/// Never a cause: gaps of one kind have several.
 fn describe(kind: GapKind) -> &'static str {
     match kind {
-        GapKind::NoExactVersion => "have no exact version, because no lockfile resolves them",
-        GapKind::UnidentifiedSource => "come from a source advisories are not published against",
-        GapKind::NotInRegistry => "are not in their registry",
+        GapKind::NoExactVersion => "have no exact version",
+        GapKind::UnidentifiedSource => "were not matched to a public package",
+        GapKind::NotInRegistry => "are not in their registry, or their version is not",
         GapKind::NotInSnapshot => "are not covered by the snapshot",
         GapKind::AdvisoryDisagreement => "got a different answer from the advisory source",
         _ => "were not verified",
@@ -614,8 +643,40 @@ mod tests {
             .collect();
         let lines = grouped(gaps.iter());
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].1.contains("20 packages"), "{lines:?}");
-        assert!(lines[0].1.ends_with("and 12 more"), "{lines:?}");
+        assert!(
+            lines[0].1.ends_with("p7 and 12 more (20 packages): x"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_reason_is_given_only_for_the_packages_it_was_recorded_for() {
+        let gap = |name: &str, detail: &str| {
+            Gap::new(GapKind::NoExactVersion, "pom.xml", detail).for_package(name, None)
+        };
+        let whats = |gaps: &[Gap]| -> Vec<String> {
+            grouped(gaps.iter())
+                .into_iter()
+                .map(|line| line.1)
+                .collect()
+        };
+        let shared = [
+            gap("a", "states no version"),
+            gap("b", "`1+` is not exact"),
+            gap("c", "states no version"),
+        ];
+        assert_eq!(
+            whats(&shared),
+            [
+                "b: `1+` is not exact",
+                "a, c (2 packages): states no version"
+            ]
+        );
+        // The reasons differ, so the line says only what holds for both.
+        assert_eq!(
+            whats(&shared[..2]),
+            ["2 packages have no exact version: a, b"]
+        );
     }
 
     #[test]
