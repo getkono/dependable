@@ -670,7 +670,32 @@ fn asking_for_notices_when_there_are_none_says_so() {
     let mut app = sample();
     app.apply(Action::ToggleNotices);
     assert_eq!(app.mode, Mode::Browse);
-    assert!(app.message.is_some());
+    assert_eq!(
+        app.message.as_deref(),
+        Some("no notices: everything found was read")
+    );
+}
+
+#[test]
+fn asking_for_notices_during_discovery_says_the_search_is_unfinished() {
+    let unfinished = Some("no notices yet: the search is not finished");
+    let mut app = App::new(Vec::new());
+    app.scanning = true;
+    app.apply(Action::ToggleNotices);
+    assert_eq!(app.mode, Mode::Browse);
+    assert_eq!(app.message.as_deref(), unfinished);
+
+    // Once the search ends the message is no longer true, and it would cover the count
+    // of notices in the status bar.
+    app.notices.push("unread".to_owned());
+    app.set_projects(sample().projects);
+    assert_eq!(app.message, None);
+
+    // Any other message is still the user's to dismiss.
+    app.scanning = true;
+    app.message = Some("could not open".to_owned());
+    app.set_projects(sample().projects);
+    assert_eq!(app.message.as_deref(), Some("could not open"));
 }
 
 #[test]
