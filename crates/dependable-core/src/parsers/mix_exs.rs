@@ -104,10 +104,10 @@ macro_rules! regex {
     }};
 }
 
-/// Matches an option that says which package a dependency is, with its value where that is
-/// one whole literal: not `@org`, `"a" <> b` or an interpolated string.
-fn option_re() -> &'static Regex {
-    regex!(r##"\b(hex|organization|repo):\s+(?:(?::(\w+)|:?"([^"#\\]+)")\s*(?:[,\]}#]|$))?"##)
+/// Matches the value of an option where that is one whole literal: not `@org`, `"a" <> b` or
+/// an interpolated string.
+fn literal_re() -> &'static Regex {
+    regex!(r##"^(?::(\w+)|:?"([^"#\\]+)")$"##)
 }
 
 /// What the options of one dependency say about which package it is.
@@ -117,19 +117,28 @@ struct Identity {
     name: Option<String>,
     /// The repository it comes from, where that is not the public one.
     repository: Option<String>,
-    /// One of them has a value that cannot be read, so the package is not known.
+    /// One of them has a name or a value that cannot be read, so the package is not known.
     unread: bool,
 }
 
-fn identity(options: &str) -> Identity {
+/// Read `options`, the name and the value of each.
+fn identity(options: &[(&str, &str)]) -> Identity {
     let mut identity = Identity::default();
-    for caps in option_re().captures_iter(options) {
-        let Some(value) = caps.get(2).or_else(|| caps.get(3)) else {
+    for (key, value) in options {
+        // `"#{key}": value`, which can be any option.
+        if key.contains(['\\', '#']) {
+            identity.unread = true;
+        }
+        if !["hex", "organization", "repo"].contains(key) {
+            continue;
+        }
+        let caps = literal_re().captures(value);
+        let Some(value) = caps.and_then(|caps| caps.get(1).or_else(|| caps.get(2))) else {
             identity.unread = true;
             continue;
         };
         let value = value.as_str();
-        match &caps[1] {
+        match *key {
             "hex" => identity.name = Some(value.to_owned()),
             // As `mix.lock` spells an organization's repository.
             "organization" => identity.repository = Some(format!("hexpm:{value}")),
@@ -1629,7 +1638,7 @@ impl<'a> Read<'a> {
             unread = true;
         }
 
-        let mut keys = Vec::new();
+        let mut written = Vec::new();
         for part in options {
             let listed = source.shape[part.clone()].starts_with('[')
                 && source.pairs[&part.start] == part.end - 1;
@@ -1639,17 +1648,13 @@ impl<'a> Read<'a> {
             };
             for part in parts {
                 match source.keyword(&part) {
-                    Some((key, _)) => keys.push(key),
+                    Some((key, value)) => written.push((key, &source.code[value])),
                     None => unread = true,
                 }
             }
         }
-        let has = |names: &[&str]| keys.iter().any(|key| names.contains(key));
-        let text = match (options.first(), options.last()) {
-            (Some(first), Some(last)) => &source.code[first.start..last.end],
-            _ => "",
-        };
-        let identity = identity(text);
+        let has = |names: &[&str]| written.iter().any(|(key, _)| names.contains(key));
+        let identity = identity(&written);
         let is_git = has(&["git", "github"]);
         let is_local = has(&["path", "in_umbrella"]);
 
@@ -1722,6 +1727,7 @@ mod tests {
   {:secret, "1.0.0",
     organization: "acme"},
   {:own, "1.0.0", repo: "acme"},
+  {:key, "1.0.0", "organization": "acme"},
   {:plain, "1.0.0", repo: "hexpm", hex: :plain},
   {:last, "1.0.0"}
 ]
@@ -1739,6 +1745,7 @@ mod tests {
                 ("published", Some("quoted"), None),
                 ("secret", None, Some("hexpm:acme")),
                 ("own", None, Some("acme")),
+                ("key", None, Some("hexpm:acme")),
                 ("plain", None, None),
                 ("last", None, None),
             ]
@@ -1755,6 +1762,16 @@ mod tests {
             r##"hex: "#{@prefix}_secret""##,
             r#"hex: "acme_" <> @name"#,
             "organization:\n      @org",
+            r#""organization": @org"#,
+            r##""#{@key}": "acme""##,
+            // The options as a whole are not a literal, so the key may be hidden in them.
+            "@opts",
+            "opts",
+            "dep_opts()",
+            "@opts ++ [only: :test]",
+            "[only: :dev] ++ @opts",
+            "[{:only, :dev} | @opts]",
+            "Keyword.merge([only: :dev], @opts)",
         ] {
             let m = parse(&format!(
                 r#"[{{:secret, "1.0.0", {option}}}, {{:open, "1.0.0"}}]"#
@@ -1772,6 +1789,23 @@ mod tests {
                 ],
                 "{option}"
             );
+        }
+    }
+
+    #[test]
+    fn literal_options_that_do_not_name_the_package_leave_it_public() {
+        for options in [
+            "",
+            ", only: :test",
+            ", [only: [:dev, :test], runtime: false]",
+            r#", "only": :test"#,
+            r#", system_env: [repo: @repo]"#,
+        ] {
+            let m = parse(&format!(r#"[{{:open, "1.0.0"{options}}}]"#));
+            assert_eq!(m.items.len(), 1, "{options}");
+            assert_eq!(m.items[0].source, PackageSource::Registry, "{options}");
+            assert_eq!(m.items[0].registry, None, "{options}");
+            assert!(m.items[0].is_checkable(), "{options}");
         }
     }
 

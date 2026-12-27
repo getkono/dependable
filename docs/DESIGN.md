@@ -149,8 +149,8 @@ scanned project's own `.npmrc` cannot read your environment unless you run from 
 
 A dependency that its lockfile takes from a private registry or a git repository is not looked
 up on the default registry either, so no updates are shown for it. The same goes for a
-`mix.exs` dependency whose `organization:`, `repo:` or `hex:` is not a literal, since which
-package it is cannot be read.
+`mix.exs` dependency whose `organization:`, `repo:` or `hex:` is not a literal, or whose
+options as a whole are not (`@opts`), since which package it is cannot be read.
 
 PDM and Rye ask every index for every package, so with a private one in `pyproject.toml` any
 package may come from there, and none is looked up as a public one. PDM's `include_packages`

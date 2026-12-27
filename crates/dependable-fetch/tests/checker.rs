@@ -1682,6 +1682,13 @@ async fn a_dependency_locked_to_a_private_source_is_sent_neither_to_osv_nor_the_
         "organization: @org",
         "repo: @repo",
         "hex: @name",
+        r#""organization": "acme""#,
+        r#""organization": @org"#,
+        "@opts",
+        "opts",
+        "dep_opts()",
+        "@opts ++ [only: :test]",
+        "[only: :dev] ++ @opts",
     ] {
         let own = format!(r#"[{{:secret, "1.0.0", {option}}}]"#);
         let check = checker
