@@ -74,7 +74,8 @@ const OPTIONS: &[&str] = &[
 /// The modules of Elixir's own whose functions are followed.
 const LIST_MODULES: &[&str] = &["Enum", "Keyword", "Kernel", "List", "Stream"];
 
-/// The functions of those that give the first thing they are given, or less of it.
+/// The functions of those that give the first thing they are given, or less of it. `reverse`
+/// can be given a second, which it puts behind the first.
 const SIFTS: &[&str] = &[
     "dedup",
     "dedup_by",
@@ -1122,7 +1123,11 @@ impl<'a> Read<'a> {
                 if operands.get(i + 1).is_some_and(|(next, _)| *next == "--") {
                     // All that follows is taken from this operand, and gives nothing itself.
                     let left = self.origin(operand, arguments, depth).sifted();
-                    return origin.before(left);
+                    return match i {
+                        // Nothing is before it, which is not the same as [`Origin::NOTHING`].
+                        0 => left,
+                        _ => origin.before(left),
+                    };
                 }
                 origin = match *sign {
                     "|>" => self.origin_of_call(operand, Some(origin), arguments, depth),
@@ -1228,7 +1233,7 @@ impl<'a> Read<'a> {
             };
             return match (function, second) {
                 ("merge" | "concat" | "flatten", None) => first,
-                ("merge" | "concat" | "flatten", Some(second)) => {
+                ("merge" | "concat" | "flatten" | "reverse", Some(second)) => {
                     // `merge(project, name: value, …)`.
                     let last = given.next_back();
                     let is_keyword = source.keyword(second).is_some();
@@ -1242,6 +1247,8 @@ impl<'a> Read<'a> {
                         // No `deps:` of the first is left.
                         "merge" if second.first == First::Here => second,
                         "merge" => second.before(first),
+                        // Only the first is in another order.
+                        "reverse" => first.sifted().before(second),
                         _ => first.before(second),
                     }
                 }
@@ -1500,7 +1507,7 @@ impl<'a> Read<'a> {
             }
             // These give what they are given, or less of it.
             let taken = match function {
-                "concat" | "merge" | "flatten" => arguments.len(),
+                "concat" | "merge" | "flatten" | "reverse" => arguments.len(),
                 _ if SIFTS.contains(&function) => usize::from(!piped),
                 _ => {
                     self.computed = true;
@@ -1993,6 +2000,8 @@ end
             "[{:a, \"1.0.0\"}] ++ @undefined",
             "if ci?(), do: Shared.deps(), else: []",
             "Enum.concat([{:a, \"1.0.0\"}], Shared.deps())",
+            "Enum.reverse([{:a, \"1.0.0\"}], Shared.options())",
+            "[{:a, \"1.0.0\"}] |> Enum.reverse(Shared.options())",
             "imported()",
             "base = Shared.deps()\n    base ++ [{:a, \"1.0.0\"}]",
         ] {
@@ -2107,6 +2116,8 @@ end
         for deps in [
             "deps = [{:a, \"1.0.0\"}]\n    deps = if ci?(), do: deps ++ [{:b, nil}], else: deps\n    deps",
             "[{:a, \"1.0.0\"}, if(ci?(), do: {:b, nil})]\n    |> Enum.reject(&is_nil/1)",
+            "Enum.reverse([{:a, \"1.0.0\"}], [{:b, \"1.0.0\"}])",
+            "[{:a, \"1.0.0\"}] |> Enum.reverse(b())\n  end\n  defp b do\n    [{:b, nil}]",
             "[{:a, \"1.0.0\"}, b()] |> List.flatten()\n  end\n  defp b do\n    [{:b, nil}]",
             "[\n      {:a, \"1.0.0\"}\n      | @more\n    ]\n  end\n  @more [b: \"1.0.0\"]\n  def c do\n    []",
             "case ci?() do\n      true -> [{:a, \"1.0.0\"}]\n      _ ->\n        x = Shared.any()\n        [{:b, x}]\n    end",
@@ -2136,6 +2147,9 @@ end
             "Enum.reject(LIST ++ Shared.options(), &is_nil/1)",
             "(LIST ++ Shared.options()) -- [app: :a]",
             "(LIST -- [app: :a]) ++ Shared.options()",
+            "Enum.reverse([app: :a], Shared.options()) ++ LIST",
+            "[app: :a] |> Enum.reverse(Shared.options()) |> Enum.concat(LIST)",
+            "Enum.reverse(LIST ++ Shared.options(), app: :a)",
             "Enum.reverse([{:deps, [{:plug, \"1.0.0\"}]}, Shared.option()])",
             "Enum.reverse([deps: [{:plug, \"1.0.0\"}]] ++ [app: :a | Shared.options()])",
             "Enum.reverse(if(ci?(), do: LIST ++ Shared.options(), else: [app: :a]))",
@@ -2179,6 +2193,9 @@ end
             "LIST -- Shared.options()",
             "LIST -- [docs: []] ++ Shared.options()",
             "Enum.uniq(LIST ++ Shared.options())",
+            "Enum.reverse([app: :a], LIST) ++ Shared.options()",
+            "[app: :a] |> Enum.reverse(LIST) |> Enum.concat(Shared.options())",
+            "Enum.reverse(LIST, version: \"1\", docs: [])",
             "Keyword.merge(Shared.options(), LIST) |> Enum.reverse()",
             "with nil <- Shared.options() do\n    LIST\n  else\n    _ -> [app: :b]\n  end",
             "with nil <- Shared.options(), do: LIST, else: (_ -> [app: :b])",
@@ -2204,6 +2221,13 @@ end
             let parsed = parse(&content);
             assert_eq!(names(&content), ["plug"], "{project}");
             assert!(parsed.gaps.is_empty(), "{project}: {:?}", parsed.gaps);
+        }
+        // What a `--` leaves of its first operand may have no `deps:`, in one branch of two.
+        for first in ["[app: :a]", LIST] {
+            let project =
+                format!("if(ci?(), do: {first} -- [docs: []], else: {LIST}) ++ Shared.options()");
+            let parsed = parse(&module(&format!("  def project, do: {project}")));
+            assert_eq!(parsed.gaps.len(), 1, "{project}: {:?}", parsed.gaps);
         }
         // However deep it is, there is an end to it.
         let deep = format!("{}{LIST}{}", "(".repeat(20_000), ")".repeat(20_000));
