@@ -391,8 +391,9 @@ pub enum FailOn {
     Outdated,
     /// A known advisory.
     Vulnerable,
-    /// Any dependency that is not current, or has a notice such as "unmaintained" or
-    /// "withdrawn" against it, or whose version could not be read.
+    /// A known advisory, even an accepted one, or a dependency that is not current, or has
+    /// a notice such as "unmaintained" or "withdrawn" against it, or whose version could not
+    /// be read.
     Any,
 }
 

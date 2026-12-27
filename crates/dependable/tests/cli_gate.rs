@@ -1996,6 +1996,14 @@ fn the_fail_on_help_says_what_the_gate_does() {
         assert_eq!(code(&args), expected, "{level}");
     }
 
+    // The one package is at its latest release, and its advisory is accepted.
+    says("A known advisory, even an accepted one, or a dependency that is not current");
+    let (_accepted, current, accepting) = accepted_project("gate_help_accepted", "1.0.0");
+    for (level, expected) in [("vulnerable", 0), ("outdated", 0), ("any", 1)] {
+        let run = check(&current, &accepting, &["--fail-on", level]);
+        assert_eq!(outcome(&run).2, expected, "{level}");
+    }
+
     #[cfg(feature = "report")]
     {
         says("`[policy]` rules apply whatever this says, so `none` can still exit 1 or 2");
