@@ -51,3 +51,7 @@ time.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+
+# A pseudo-terminal for the UI's own tests.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix.workspace = true

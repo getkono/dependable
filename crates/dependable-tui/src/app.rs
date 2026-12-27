@@ -23,12 +23,15 @@ pub enum Mode {
     Search,
     /// Reading the help overlay.
     Help,
+    /// Reading [`App::notices`].
+    Notices,
 }
 
 /// One thing the user asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Move the selection by a number of rows (negative moves up).
+    /// Move the selection by a number of rows (negative moves up), or scroll the
+    /// notices while they are open.
     Move(isize),
     /// Jump to the first or last row.
     JumpTo(End),
@@ -56,6 +59,8 @@ pub enum Action {
     Refresh,
     /// Show or hide the help overlay.
     ToggleHelp,
+    /// Show or hide the notices.
+    ToggleNotices,
     /// Open the selected package's primary URL in a browser.
     OpenLink,
     /// Select the row at this index, as a click does.
@@ -127,6 +132,14 @@ pub struct App {
     pub quit: bool,
     /// A transient message shown in the status bar.
     pub message: Option<String>,
+    /// What discovery did not read, or not in full, one line each.
+    ///
+    /// Unlike [`Self::message`] these outlive the next key press: a project that is
+    /// missing from the tree is missing for as long as the tree is on screen.
+    pub notices: Vec<String>,
+    /// First line of the notices shown. The renderer clamps it, since only that knows
+    /// how many lines they wrap to.
+    pub notices_offset: usize,
     /// The directory that was scanned, shown in the header.
     ///
     /// `None` in tests and before discovery reports back; the header simply
@@ -202,6 +215,8 @@ impl App {
             checker: None,
             quit: false,
             message: None,
+            notices: Vec::new(),
+            notices_offset: 0,
             root: None,
             hover: None,
             hover_since: None,
@@ -213,6 +228,19 @@ impl App {
         };
         app.rebuild();
         app
+    }
+
+    /// Show the projects discovery found, keeping everything else the UI holds.
+    pub fn set_projects(&mut self, projects: Vec<Project>) {
+        self.projects = projects;
+        if self.inverted {
+            for project in &mut self.projects {
+                project.graph = project.graph.inverted();
+            }
+        }
+        self.expanded = (0..self.projects.len()).map(|i| vec![i]).collect();
+        self.scanning = false;
+        self.rebuild();
     }
 
     /// The visible rows.
@@ -301,8 +329,19 @@ impl App {
 
     /// Apply an action.
     pub fn apply(&mut self, action: Action) {
-        self.message = None;
+        // Moving the pointer is not an answer to a message, and happens before anyone
+        // could have read one.
+        if !matches!(action, Action::Hover(_)) {
+            self.message = None;
+        }
         match action {
+            Action::Move(delta) if self.mode == Mode::Notices => {
+                self.notices_offset = self.notices_offset.saturating_add_signed(delta);
+            }
+            Action::JumpTo(End::Top) if self.mode == Mode::Notices => self.notices_offset = 0,
+            Action::JumpTo(End::Bottom) if self.mode == Mode::Notices => {
+                self.notices_offset = usize::MAX;
+            }
             Action::Move(delta) => self.move_selection(delta),
             Action::JumpTo(End::Top) => self.select(0),
             Action::JumpTo(End::Bottom) => self.select(self.rows.len().saturating_sub(1)),
@@ -332,6 +371,17 @@ impl App {
                     Mode::Browse
                 } else {
                     Mode::Help
+                };
+            }
+            Action::ToggleNotices => {
+                self.notices_offset = 0;
+                self.mode = match self.mode {
+                    Mode::Notices => Mode::Browse,
+                    _ if self.notices.is_empty() => {
+                        self.message = Some("no notices: everything found was read".to_owned());
+                        Mode::Browse
+                    }
+                    _ => Mode::Notices,
                 };
             }
             Action::OpenLink => match self.selected_url() {

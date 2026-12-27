@@ -8,6 +8,7 @@ use std::borrow::Cow;
 
 use dependable_fetch::{DependencyStatus, Ecosystem, NodeKind, Owner, OwnerKind, PackageMetadata};
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
@@ -375,24 +376,40 @@ fn url_field(content: &mut Content, name: &str, url: Option<&str>) {
     }
 }
 
-/// Greedily wrap `text` to `width` columns, breaking on whitespace.
+/// Greedily wrap `text` to `width` columns, breaking on whitespace, and inside a word
+/// only where it is wider than a whole line, as a long path can be.
 ///
 /// The pane renders without ratatui's `Wrap` so that every line's position is
 /// known before it is drawn — which is what lets a link be written at an exact
 /// cell. Only free prose needs wrapping, and it needs it here instead.
-fn wrap(text: &str, width: u16) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: u16) -> Vec<String> {
     let width = usize::from(width).max(1);
     let mut lines = Vec::new();
     let mut current = String::new();
+    // The columns `current` covers.
+    let mut used = 0;
     for word in text.split_whitespace() {
-        if current.is_empty() {
-            current.push_str(word);
-        } else if current.chars().count() + 1 + word.chars().count() <= width {
-            current.push(' ');
-            current.push_str(word);
-        } else {
+        // Never drawn, so they take no room.
+        let word: String = word.chars().filter(|c| !c.is_control()).collect();
+        let columns = usize::from(word.as_str().cell_width());
+        if !current.is_empty() {
+            if used + 1 + columns <= width {
+                current.push(' ');
+                current.push_str(&word);
+                used += 1 + columns;
+                continue;
+            }
             lines.push(std::mem::take(&mut current));
-            current.push_str(word);
+            used = 0;
+        }
+        for ch in word.chars() {
+            let columns = usize::from(ch.encode_utf8(&mut [0; 4]).cell_width());
+            if !current.is_empty() && used + columns > width {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used += columns;
         }
     }
     if !current.is_empty() {

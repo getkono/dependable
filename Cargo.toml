@@ -58,6 +58,7 @@ anyhow = "1"
 ratatui = "0.30"
 globset = "0.4"
 jiff = "0.2"
+url = "2"
 # --- dependable: the `report` feature (HTML, SARIF, policy) ---
 time = { version = "0.3", features = ["formatting"] }
 # Default features only. `loader` is deliberately NOT enabled: it is the feature
@@ -67,6 +68,7 @@ minijinja = "2"
 # dev
 wiremock = "0.6"
 tempfile = "3"
+rustix = { version = "1", features = ["pty", "termios"] }
 
 # Dev and test builds give workspace crates line tables only and dependencies
 # no debuginfo, so target/ stays small under fast iteration. Workspace

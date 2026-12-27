@@ -24,7 +24,8 @@ pub type Tui = Terminal<CrosstermBackend<Stdout>>;
 /// hook that undoes all three first.
 ///
 /// # Errors
-/// Returns the underlying IO error if the terminal cannot be configured.
+/// Returns the underlying IO error if the terminal cannot be configured, after putting
+/// back whatever had already changed.
 pub fn enter() -> io::Result<Tui> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -35,9 +36,25 @@ pub fn enter() -> io::Result<Tui> {
     }));
 
     enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    Terminal::new(CrosstermBackend::new(stdout))
+    or_undo(
+        || {
+            let mut stdout = io::stdout();
+            execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+            Terminal::new(CrosstermBackend::new(stdout))
+        },
+        restore,
+    )
+}
+
+/// Run `steps`, and `undo` when they fail. The error is the one from `steps`: it is why
+/// the UI did not start.
+fn or_undo<T>(
+    steps: impl FnOnce() -> io::Result<T>,
+    undo: impl FnOnce() -> io::Result<()>,
+) -> io::Result<T> {
+    steps().inspect_err(|_| {
+        let _ = undo();
+    })
 }
 
 /// Leave mouse reporting, the alternate screen, and raw mode.
@@ -59,9 +76,33 @@ pub fn restore() -> io::Result<()> {
     mouse.and(screen).and(raw).and(flushed)
 }
 
+/// [`restore`] for when the UI can no longer do it itself. Raw mode goes first, because
+/// it needs no writing, and a terminal that has stalled may never accept the rest.
+pub(crate) fn restore_from_outside() {
+    let _ = disable_raw_mode();
+    let _ = restore();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_start_that_fails_is_undone_and_says_why() {
+        let mut undone = 0;
+        let failed: io::Result<()> = or_undo(
+            || Err(io::Error::other("no size")),
+            || {
+                undone += 1;
+                Err(io::Error::other("not this one"))
+            },
+        );
+        assert_eq!(failed.expect_err("it failed").to_string(), "no size");
+        assert_eq!(undone, 1);
+
+        let started = or_undo(|| Ok(7), || unreachable!("nothing failed"));
+        assert_eq!(started.expect("it started"), 7);
+    }
 
     #[test]
     fn restoring_twice_is_safe() {

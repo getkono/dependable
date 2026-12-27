@@ -1279,3 +1279,60 @@ fn a_nested_workspaces_crate_is_not_presented_as_a_member() {
         "and does not call it a member of this one: {screen}"
     );
 }
+
+#[test]
+fn every_notice_can_be_read_in_full() {
+    let mut app = App::new(vec![project(GraphSource::Manifests)]);
+    // Wider than the screen, with a word that is too, and more of them than it is tall.
+    let long = "d".repeat(150);
+    app.notices = (0..40)
+        .map(|i| format!("n{i}: {long} was not read, end{i}."))
+        .collect();
+    app.apply(Action::Move(1));
+
+    let status = render(&mut app).lines().last().expect("a row").to_owned();
+    assert!(status.contains("40 notices — press w to read"), "{status}");
+
+    app.apply(Action::ToggleNotices);
+    let mut seen = String::new();
+    for _ in 0..200 {
+        seen.push_str(&render(&mut app));
+        app.apply(Action::Move(1));
+    }
+    for i in 0..40 {
+        assert!(seen.contains(&format!("n{i}: ")), "the start of {i}");
+        assert!(seen.contains(&format!("end{i}.")), "the end of {i}");
+    }
+
+    // Scrolling stops at the last line rather than running off it.
+    app.apply(Action::JumpTo(dependable_tui::app::End::Bottom));
+    let screen = render(&mut app);
+    assert!(screen.contains("end39."), "{screen}");
+    app.apply(Action::Move(-1));
+    assert_ne!(render(&mut app), screen);
+
+    for (w, h) in [(1, 1), (4, 3), (20, 5)] {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).expect("terminal");
+        terminal
+            .draw(|frame| {
+                ui::draw(frame, &mut app);
+            })
+            .unwrap_or_else(|e| panic!("{w}x{h} failed: {e}"));
+    }
+}
+
+#[test]
+fn an_escape_in_a_notice_or_a_name_does_not_reach_the_screen() {
+    let mut hostile = project(GraphSource::Lockfile);
+    hostile.label = "a\u{1b}]52;c;eA==\u{7}\u{9b}b".to_owned();
+    let mut app = App::new(vec![hostile]);
+    app.notices = vec!["\u{1b}[2J x \u{9b}2J\u{7}".to_owned()];
+    for _ in 0..2 {
+        let screen = render(&mut app);
+        assert!(
+            !screen.contains(|c: char| c.is_control() && c != '\n'),
+            "{screen:?}"
+        );
+        app.apply(Action::ToggleNotices);
+    }
+}

@@ -22,14 +22,15 @@ use dependable_fetch::{
     PyPiFetcher, ScopedRegistry, Snapshot, TreeOptions, UnstableFilter, WorkspaceGraphOptions,
     build_client, build_workspace_graph, workspace_root_of, workspace_source,
 };
-use dependable_tui::TuiOptions;
+use dependable_tui::{TuiError, TuiOptions};
 use futures::{StreamExt, stream};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indicatif::{ProgressBar, ProgressStyle};
 use owo_colors::Style;
 
 use crate::cli::{
-    CheckArgs, CheckFormat, EcosystemArg, FailOn, FixArgs, Format, ListArgs, TreeArgs, TuiArgs,
+    CheckArgs, CheckFormat, DEFAULT_DEPTH, EcosystemArg, FailOn, FixArgs, Format, ListArgs,
+    TreeArgs, TuiArgs,
 };
 use crate::config::{Config, GoConfig, load_config};
 #[cfg(feature = "report")]
@@ -1481,14 +1482,27 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
     // No progress bar: the UI draws its own screen.
     let engine = Engine::new(&settings, &cfg, &project, false)?;
 
-    let options = TuiOptions {
+    match dependable_tui::run(tui_options(args, &cfg), Arc::new(engine.checker)).await {
+        // Whoever sent the signal knows why it stopped, and reads the code.
+        Err(TuiError::Terminated(signal)) => {
+            Ok(ExitCode::from(u8::try_from(128 + signal).unwrap_or(2)))
+        }
+        outcome => outcome
+            .context("running the interactive UI")
+            .map(|()| ExitCode::SUCCESS),
+    }
+}
+
+/// What the UI explores: only the ecosystems the config leaves on, as every command does.
+fn tui_options(args: TuiArgs, cfg: &Config) -> TuiOptions {
+    TuiOptions {
         path: args.path.unwrap_or_else(|| PathBuf::from(".")),
         depth: args.depth,
-    };
-    dependable_tui::run(options, Arc::new(engine.checker))
-        .await
-        .context("running the interactive UI")?;
-    Ok(ExitCode::SUCCESS)
+        ecosystems: Ecosystem::ALL
+            .into_iter()
+            .filter(|ecosystem| cfg.ecosystem_enabled(*ecosystem))
+            .collect(),
+    }
 }
 
 /// Settings for the UI: the config file's choices, with none of the check-only
@@ -1496,7 +1510,7 @@ pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
 fn tui_settings(cfg: &Config) -> Settings {
     Settings {
         concurrency: cfg.global.concurrency.max(1),
-        depth: 64,
+        depth: DEFAULT_DEPTH,
         check_lockfile: cfg.global.lock_file,
         check_vuln: cfg.vulnerability.enabled,
         licenses: false,
@@ -2603,6 +2617,16 @@ fn expand_env(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ui_shows_only_what_the_config_leaves_on() {
+        let mut cfg = Config::default();
+        cfg.npm.enabled = false;
+        let options = tui_options(TuiArgs::default(), &cfg);
+        assert!(!options.ecosystems.contains(&Ecosystem::Npm));
+        assert_eq!(options.ecosystems.len(), Ecosystem::ALL.len() - 1);
+        assert_eq!(options.depth, DEFAULT_DEPTH);
+    }
 
     /// A `DEPENDABLE_*` switch is read by its value. Presence alone let
     /// `DEPENDABLE_NO_VULN: ${{ inputs.no-vuln }}` — an expression that expands to the

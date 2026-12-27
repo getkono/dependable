@@ -6,6 +6,8 @@
 
 use std::process::{Command, Stdio};
 
+use url::Url;
+
 /// Ask the desktop to open `url`.
 ///
 /// The child is spawned and never waited on: the browser outlives this process,
@@ -14,37 +16,43 @@ use std::process::{Command, Stdio};
 /// screen and corrupt the display.
 ///
 /// # Errors
-/// Returns the spawn error when no launcher could be started, so the caller can
-/// tell the user rather than appearing to do nothing.
+/// Returns an error when `url` is not a web address, and the spawn error when no
+/// launcher could be started, so the caller can tell the user rather than
+/// appearing to do nothing.
 pub fn browser(url: &str) -> std::io::Result<()> {
-    // Refuse anything that is not plainly a web URL. The value reaches us from
-    // a registry response, and handing an arbitrary string to a shell-adjacent
-    // launcher is how a `file://` or a command substitution gets run.
-    if !url.starts_with("http://") && !url.starts_with("https://") {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "only http and https links can be opened",
-        ));
-    }
-
-    let (program, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
-        ("open", &[])
-    } else if cfg!(target_os = "windows") {
-        // `start` is a shell builtin, so it needs the shell, and the empty
-        // string is the window title `start` would otherwise take the URL as.
-        ("cmd", &["/C", "start", ""])
-    } else {
-        ("xdg-open", &[])
-    };
-
-    Command::new(program)
-        .args(args)
-        .arg(url)
+    launcher(std::env::consts::OS, url)?
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
+}
+
+/// The command that opens `url` on `os`, one of [`std::env::consts::OS`].
+///
+/// `url` comes from a registry response, so it is parsed rather than recognised by
+/// its first characters, and what is launched is the parsed form: a quote or a space
+/// in it is percent-encoded. It is one argument of a program that is not a command
+/// interpreter, so `&`, `|`, `^` and `%` are only characters in an address.
+fn launcher(os: &str, url: &str) -> std::io::Result<Command> {
+    let parsed = Url::parse(url)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "only http and https links can be opened",
+            )
+        })?;
+    let (program, args): (&str, &[&str]) = match os {
+        "macos" => ("open", &[]),
+        // What `start` ends up calling, without `cmd` reading the address first.
+        "windows" => ("rundll32", &["url.dll,FileProtocolHandler"]),
+        _ => ("xdg-open", &[]),
+    };
+    let mut command = Command::new(program);
+    command.args(args).arg(parsed.as_str());
+    Ok(command)
 }
 
 #[cfg(test)]
@@ -60,9 +68,38 @@ mod tests {
             "javascript:alert(1)",
             "; rm -rf /",
             "ftp://example.com",
+            "https://",
+            "https://exa mple.com/",
             "",
         ] {
             assert!(browser(url).is_err(), "{url} must be refused");
+        }
+    }
+
+    #[test]
+    fn no_shell_reads_the_address() {
+        for (os, program) in [
+            ("windows", "rundll32"),
+            ("macos", "open"),
+            ("linux", "xdg-open"),
+        ] {
+            for (url, opened) in [
+                ("https://x.example/&calc.exe", "https://x.example/&calc.exe"),
+                ("https://x.example/?a|calc", "https://x.example/?a|calc"),
+                ("https://x.example/?a^&calc", "https://x.example/?a^&calc"),
+                ("https://x.example/%PATH%", "https://x.example/%PATH%"),
+                (
+                    "https://x.example/\" & calc \"",
+                    "https://x.example/%22%20&%20calc%20%22",
+                ),
+            ] {
+                let command = launcher(os, url).expect("a web address");
+                assert_eq!(command.get_program(), program);
+                let args: Vec<_> = command.get_args().collect();
+                assert_eq!(args.last().expect("the address"), &opened, "{os}");
+                // Nothing of the address reaches another argument.
+                assert_eq!(args.len(), if os == "windows" { 2 } else { 1 });
+            }
         }
     }
 }

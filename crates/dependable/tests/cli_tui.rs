@@ -59,6 +59,16 @@ fn the_tui_subcommand_refuses_a_pipe_instead_of_hanging() {
 }
 
 #[test]
+fn the_tui_subcommand_refuses_a_path_that_does_not_exist() {
+    // It used to open an empty tree, which reads as a project with no dependencies.
+    let out = run(&["tui", "no/such/directory"]);
+
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no/such/directory: "), "{stderr}");
+}
+
+#[test]
 fn the_tui_subcommand_is_documented_in_help() {
     let out = run(&["--help"]);
     assert!(out.status.success());
