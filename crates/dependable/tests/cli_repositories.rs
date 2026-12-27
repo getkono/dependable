@@ -149,7 +149,12 @@ fn an_android_catalog_is_verified_with_both_repositories() {
     let (proxy, seen) = internet(PUBLISHED, "");
     let (_tmp, dir) = project(LIST, &proxy, APPCOMPAT);
     let (text, code) = check(&dir, &proxy);
-    assert_eq!(code, 0, "{text}");
+    // Both libraries are, and what they bring in is not.
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("Verified 2 packages") && text.contains("NOT VERIFIED (1)"),
+        "{text}"
+    );
     let sent = seen.lock().unwrap().join("\n");
     assert!(sent.contains("\"androidx.appcompat:appcompat\""), "{sent}");
 }

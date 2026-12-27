@@ -6,7 +6,7 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use dependable_fetch::core::{DependencyStatus, GapKind, ManifestKind};
+use dependable_fetch::core::{DependencyStatus, Gap, GapKind, ManifestKind};
 use dependable_fetch::{
     Checker, Ecosystem, FetchError, FetchedVersions, ManifestCheck, MavenCentralFetcher,
     NuGetFetcher, RegistryFetcher, build_client,
@@ -104,8 +104,20 @@ async fn versions_asked(server: &MockServer) -> Vec<String> {
     asked
 }
 
+/// Every gap but the one these manifests all have: nothing lists what their dependencies
+/// bring in.
+fn gaps(check: &ManifestCheck) -> Vec<&Gap> {
+    let (unlisted, rest): (Vec<_>, Vec<_>) = check
+        .coverage
+        .gaps()
+        .iter()
+        .partition(|gap| gap.kind == GapKind::PartialTree);
+    assert_eq!(unlisted.len(), 1);
+    rest
+}
+
 fn kinds(check: &ManifestCheck) -> Vec<GapKind> {
-    check.coverage.gaps().iter().map(|gap| gap.kind).collect()
+    gaps(check).iter().map(|gap| gap.kind).collect()
 }
 
 #[tokio::test]
@@ -149,7 +161,7 @@ async fn an_exact_version_that_is_not_semver_is_verified_as_declared() {
     ] {
         let server = server(&[published], &[]).await;
         let check = check(&server, kind, &manifest).await;
-        assert_eq!(check.coverage.gaps(), [], "{manifest}");
+        assert_eq!(kinds(&check), [], "{manifest}");
         assert_eq!(check.coverage.verified(), 1, "{manifest}");
         // The version in use, then the published ones it could be upgraded to.
         let asked = versions_asked(&server).await;
@@ -192,7 +204,7 @@ async fn an_advisory_for_the_declared_version_is_found_and_leaves_no_gap() {
     )
     .await;
     assert_eq!(check.results[0].current_vulnerabilities, ["GHSA-m"]);
-    assert_eq!(check.coverage.gaps(), []);
+    assert_eq!(kinds(&check), []);
 }
 
 #[tokio::test]
@@ -275,7 +287,7 @@ async fn a_nuget_version_that_was_never_published_is_a_gap() {
         let server = server(&["16.0.461", "17.0.0"], &[]).await;
         let check = check(&server, ManifestKind::Csproj, &csproj(declared)).await;
         assert_eq!(kinds(&check), [GapKind::NotInRegistry], "{declared}");
-        assert_eq!(check.coverage.gaps()[0].detail, detail);
+        assert_eq!(gaps(&check)[0].detail, detail);
         assert_eq!(check.coverage.verified(), 0, "{declared}");
     }
 }
@@ -293,7 +305,7 @@ async fn an_unlisted_nuget_release_is_not_missing() {
         .mount(&server)
         .await;
     let check = check(&server, ManifestKind::Csproj, &csproj("4.8")).await;
-    assert_eq!(check.coverage.gaps(), []);
+    assert_eq!(kinds(&check), []);
     assert_eq!(check.coverage.verified(), 1);
 }
 

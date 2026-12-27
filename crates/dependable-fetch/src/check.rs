@@ -23,8 +23,8 @@ use dependable_core::{
     CheckResult, Coverage, DependencyKind, DependencyStatus, Ecosystem, ErrorOrigin, Evaluation,
     Gap, GapKind, Item, LockedPackage, LockfileKind, ManifestKind, PackageSource, ResolvedLockfile,
     UnstableFilter, WorkspaceRoots, check_version_for, declared_snapshot, exact_declared_version,
-    exact_pin, lockfile_items, parse, parse_lockfile, parse_project, resolve_workspace_inheritance,
-    swift_package_name_variants,
+    exact_pin, lockfile_items, parse, parse_lockfile, parse_project, resolve_central_versions,
+    resolve_workspace_inheritance, swift_package_name_variants,
 };
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt};
@@ -704,7 +704,11 @@ fn account_for(
             // The parser said why, which is more than is known here.
             None if item.version_constraint.is_empty() && explained.contains(&item.name) => {}
             None if item.version_constraint.is_empty() => {
-                gap(GapKind::NoExactVersion, "states no version".to_owned());
+                let mut why = "states no version".to_owned();
+                if ecosystem == Ecosystem::CSharp && item.kind != DependencyKind::Workspace {
+                    why.push_str(", and no `Directory.Packages.props` above it has one");
+                }
+                gap(GapKind::NoExactVersion, why);
             }
             None => gap(
                 GapKind::NoExactVersion,
@@ -1685,6 +1689,9 @@ impl Checker {
             coverage.record(gap.in_ecosystem(ecosystem));
         }
         match &workspace {
+            WorkspaceContext::Found(_, declarations) if kind == ManifestKind::Csproj => {
+                let _ = resolve_central_versions(&mut parsed.items, declarations);
+            }
             WorkspaceContext::Found(root, declarations) => {
                 // The resolved names are the caller's business; the annotated items are ours.
                 let _ = resolve_workspace_inheritance(&mut parsed.items, declarations);
@@ -1755,6 +1762,16 @@ impl Checker {
                 }
             }
             lockfile_path = Some(project.path);
+        }
+        // With scanning off, no package a manifest leaves out is missed by the scan.
+        if self.osv.is_some()
+            && !lock_unusable
+            && let Some(why) = unlisted_tree(kind)
+            && installs_something(kind, &parsed.items)
+        {
+            coverage.record(
+                Gap::new(GapKind::PartialTree, &manifest_label, why).in_ecosystem(ecosystem),
+            );
         }
         let repositories = fetcher.as_ref().map_or(&[][..], |f| f.repositories());
         for (i, item) in parsed.items.iter().enumerate() {
@@ -2512,6 +2529,38 @@ fn take_newest_to_build_with(results: &mut [CheckResult]) {
             item.locked_version.clone_from(&result.latest_compatible);
         }
     }
+}
+
+/// Why a manifest of this kind never shows everything that is installed: no lockfile of its
+/// ecosystem is read. `None` for the other kinds.
+fn unlisted_tree(kind: ManifestKind) -> Option<&'static str> {
+    match kind {
+        ManifestKind::Csproj
+        | ManifestKind::PomXml
+        | ManifestKind::GradleVersionCatalog
+        | ManifestKind::DenoJson => {
+            Some("lists only direct dependencies, so the packages they bring in were not checked")
+        }
+        ManifestKind::RequirementsTxt => Some(
+            "does not say whether it also lists what its packages depend on, so anything else \
+             they bring in was not checked",
+        ),
+        _ => None,
+    }
+}
+
+/// Whether any of `items` is a package from elsewhere that this manifest installs, and not
+/// only a version for one.
+fn installs_something(kind: ManifestKind, items: &[Item]) -> bool {
+    items.iter().any(|item| {
+        let installs = match item.kind {
+            DependencyKind::Workspace => false,
+            // A `strictly` version in a catalog is on a library like any other.
+            DependencyKind::Override => kind == ManifestKind::GradleVersionCatalog,
+            _ => true,
+        };
+        installs && item.source != PackageSource::Local
+    })
 }
 
 /// Take the exact version of each item from the requirements files that pin it: those

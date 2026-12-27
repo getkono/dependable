@@ -913,7 +913,8 @@ fn direct_graph(
 /// A project name inferred from its manifest's directory, for manifests that
 /// declare none (`requirements.txt`, a `*.csproj` named by its file).
 fn project_name_from_path(manifest: &Path) -> Option<String> {
-    if manifest.extension().is_some_and(|e| e == "csproj") {
+    let name = manifest.file_name().and_then(|s| s.to_str());
+    if name.is_some_and(dependable_core::is_dotnet_project) {
         return manifest
             .file_stem()
             .and_then(|s| s.to_str())

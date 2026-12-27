@@ -1131,3 +1131,22 @@ fn a_package_the_graph_lacks_is_an_error_naming_it() {
         assert!(error.to_string().contains("nosuch"), "{error}");
     }
 }
+
+/// A .NET project of any language is named by its own file, not by its directory.
+#[test]
+fn a_dotnet_project_is_named_by_its_file() {
+    let dir = TempDir::new().unwrap();
+    for file in ["App.csproj", "App.fsproj", "App.vbproj"] {
+        let manifest = dir.path().join(file);
+        let content = r#"<Project><PackageReference Include="Json" Version="1.0.0" /></Project>"#;
+        fs::write(&manifest, content).unwrap();
+        let built = build_project_graph(&manifest, &WorkspaceGraphOptions::default()).unwrap();
+        let graph = &built.graph;
+        let roots: Vec<&str> = graph
+            .roots()
+            .iter()
+            .map(|&root| graph.nodes()[root].name.as_str())
+            .collect();
+        assert_eq!(roots, ["App"], "{file}");
+    }
+}

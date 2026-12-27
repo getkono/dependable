@@ -1,12 +1,16 @@
 //! Parser for Deno `deno.json` / `deno.jsonc`.
 //!
 //! Reads the `imports` and `scopes` maps via the JSON(C) scanner (which skips
-//! comments), keeping only `jsr:` and `npm:` specifiers. URL/relative/`node:`/
-//! `file:` imports are not registry dependencies and are dropped.
+//! comments). A `jsr:` or `npm:` specifier names a package. An `http(s)` import is kept as
+//! [`PackageSource::Unidentified`]: it is code from elsewhere, and nothing says which
+//! published package it is. Relative, `node:`, `file:` and `data:` imports bring in
+//! nothing and are dropped. An `importMap` is another file, which is not read, so it is
+//! recorded as a [`Gap`].
 
 use super::Parser;
 use super::json_scan::{JsonStringValue, manifest_strings};
 use super::position::{line_starts, offset_to_line_col};
+use crate::coverage::{Gap, GapKind};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
 use crate::manifest::{ManifestKind, ParsedManifest};
@@ -18,14 +22,27 @@ impl Parser for DenoJsonParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
         let starts = line_starts(content);
         let mut items = Vec::new();
+        let mut gaps = Vec::new();
         for entry in manifest_strings(content)? {
             if is_import_entry(&entry.path)
                 && let Some(item) = build_item(&entry, &starts)
             {
                 items.push(item);
+            } else if matches!(entry.path.as_slice(), [key] if key == "importMap") {
+                gaps.push(Gap::new(
+                    GapKind::PartialTree,
+                    "",
+                    format!(
+                        "takes imports from the import map `{}`, which is not read; move them \
+                         to `imports` here to have them checked",
+                        entry.value
+                    ),
+                ));
             }
         }
-        Ok(ParsedManifest::new(ManifestKind::DenoJson, items))
+        let mut parsed = ParsedManifest::new(ManifestKind::DenoJson, items);
+        parsed.gaps = gaps;
+        Ok(parsed)
     }
 }
 
@@ -35,17 +52,19 @@ fn is_import_entry(path: &[String]) -> bool {
         || matches!(path, [s, ..] if s == "scopes" && path.len() == 3)
 }
 
-/// Build an [`Item`] from an import spec, or `None` for non-registry specifiers
-/// (URLs, relative paths, `node:`, `file:`, `data:`, …).
+/// Build an [`Item`] from an import spec, or `None` for one that brings in no package
+/// (a relative path, `node:`, `file:`, `data:`, …).
 fn build_item(entry: &JsonStringValue, starts: &[usize]) -> Option<Item> {
     let value = &entry.value;
     let (name, constraint, source, version_offset) = if let Some(rest) = value.strip_prefix("jsr:")
     {
         let (n, c, off) = split_alias(rest, "jsr:".len());
         (n, c, PackageSource::Jsr, off)
+    } else if is_url(value) {
+        // Named as the project imports it, which stays the same when the URL changes.
+        let name = entry.path.last().cloned().unwrap_or_default();
+        (name, value.clone(), PackageSource::Unidentified, 0)
     } else {
-        // Anything that is not a `jsr:` or `npm:` specifier is a URL, a relative path,
-        // or a `node:`/`file:`/`data:` scheme — none of which name a registry package.
         let rest = value.strip_prefix("npm:")?;
         let (n, c, off) = split_alias(rest, "npm:".len());
         (n, c, PackageSource::Registry, off)
@@ -74,6 +93,15 @@ fn build_item(entry: &JsonStringValue, starts: &[usize]) -> Option<Item> {
         locked_version: None,
         // `imports`/`scopes` are one flat map with no dev/build distinction to read.
         kind: DependencyKind::Normal,
+    })
+}
+
+/// Whether `value` is code fetched from a web server.
+fn is_url(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(scheme, _)| {
+        ["http", "https"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
     })
 }
 
@@ -121,18 +149,22 @@ mod tests {
     }
 
     #[test]
-    fn parses_imports_keeping_only_jsr_and_npm() {
+    fn every_import_from_elsewhere_is_kept() {
         let content = r#"{
   // import map
   "imports": {
     "@std/path": "jsr:@std/path@^1.0.0",
     "chalk": "npm:chalk@5.3.0",
     "local": "./local.ts",
+    "fs": "node:fs",
+    "file": "file:///srv/mod.ts",
     "remote": "https://deno.land/x/foo@1.0.0/mod.ts"
-  }
+  },
+  "scopes": { "./old/": { "lodash": "HTTP://esm.sh/lodash@4.17.15" } }
 }"#;
         let m = parse(content);
-        assert_eq!(m.items.len(), 2);
+        assert_eq!(m.items.len(), 4);
+        assert!(m.gaps.is_empty());
         let path = find(&m, "@std/path");
         assert_eq!(path.source, PackageSource::Jsr);
         assert_eq!(path.version_constraint, "^1.0.0");
@@ -140,6 +172,30 @@ mod tests {
         let chalk = find(&m, "chalk");
         assert_eq!(chalk.source, PackageSource::Registry);
         assert_eq!(sliced(content, chalk), "5.3.0");
+        for (name, url) in [
+            ("remote", "https://deno.land/x/foo@1.0.0/mod.ts"),
+            ("lodash", "HTTP://esm.sh/lodash@4.17.15"),
+        ] {
+            let item = find(&m, name);
+            assert_eq!(item.source, PackageSource::Unidentified);
+            assert_eq!(item.version_constraint, url);
+            assert!(!item.is_checkable());
+        }
+    }
+
+    #[test]
+    fn an_import_map_in_another_file_is_a_gap_naming_it() {
+        let m = parse(r#"{ "importMap": "./import_map.json" }"#);
+        assert!(m.items.is_empty());
+        assert_eq!(m.gaps.len(), 1);
+        assert_eq!(m.gaps[0].kind, GapKind::PartialTree);
+        assert!(m.gaps[0].detail.contains("`./import_map.json`"));
+        // Only the top-level setting is one.
+        assert!(
+            parse(r#"{ "tasks": { "importMap": "x" } }"#)
+                .gaps
+                .is_empty()
+        );
     }
 
     #[test]

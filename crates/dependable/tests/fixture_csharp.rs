@@ -1,10 +1,10 @@
-//! Offline parse of the C# fixture: PackageReference parsing, MSBuild-property and
-//! version-less skips, and version-offset round-tripping (`.csproj` has no lockfile).
+//! Offline parse of the C# fixture: PackageReference parsing, MSBuild properties,
+//! references without a version, and version-offset round-tripping.
 
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::ManifestKind;
 use dependable_fetch::core::{Item, parse};
+use dependable_fetch::{ManifestKind, PackageSource};
 
 fn fixture(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -22,9 +22,20 @@ fn parses_csproj_package_references() {
     let manifest = std::fs::read_to_string(fixture("sample-csharp/App.csproj")).unwrap();
     let parsed = parse(ManifestKind::Csproj, &manifest).unwrap();
 
-    // `FromProperty` ($(...)) and `Microsoft.Extensions.Hosting` (no Version) skipped.
     let names: Vec<&str> = parsed.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["Newtonsoft.Json", "Serilog"]);
+    assert_eq!(
+        names,
+        [
+            "Newtonsoft.Json",
+            "Serilog",
+            "FromProperty",
+            "Microsoft.Extensions.Hosting"
+        ]
+    );
+    // Set by a property of this file, and left to a central version.
+    assert_eq!(parsed.items[2].version_constraint, "3.1.1");
+    assert_eq!(parsed.items[3].version_constraint, "");
+    assert_eq!(parsed.items[3].source, PackageSource::Inherited);
 
     let json = parsed
         .items

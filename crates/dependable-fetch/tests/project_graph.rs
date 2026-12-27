@@ -374,15 +374,12 @@ fn a_bare_nuget_version_is_exact_and_so_resolves() {
     assert_eq!(version_of(&built.graph, "Newtonsoft.Json"), Some("13.0.1"));
     // An interval spanning two majors names a set by anyone's reading.
     assert_eq!(version_of(&built.graph, "Serilog"), None);
-    // A reference whose version is an unexpanded MSBuild property, and one with no
-    // `Version` at all, state nothing to resolve — the parser drops both, so they
-    // are absent from the graph rather than present with a version of `None`.
-    for absent in ["FromProperty", "Microsoft.Extensions.Hosting"] {
-        assert!(
-            !built.graph.nodes().iter().any(|n| n.name == absent),
-            "{absent} states no version and is not a dependency this file resolved"
-        );
-    }
+    // An MSBuild property the file sets itself, and a reference with no `Version`, which
+    // is a dependency all the same.
+    assert_eq!(version_of(&built.graph, "FromProperty"), Some("3.1.1"));
+    let hosting = "Microsoft.Extensions.Hosting";
+    assert!(built.graph.nodes().iter().any(|n| n.name == hosting));
+    assert_eq!(version_of(&built.graph, hosting), None);
 }
 
 /// npm reads a bare `1.3.0` as exactly that release and spells the caret range

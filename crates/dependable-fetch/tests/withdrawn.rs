@@ -72,6 +72,9 @@ fn find<'a>(check: &'a ManifestCheck, name: &str) -> &'a CheckResult {
     found.unwrap_or_else(|| panic!("no {name} in {:?}", check.results))
 }
 
+/// The gap of a manifest that nothing lists the whole tree of.
+const UNLISTED: (GapKind, &str) = (GapKind::PartialTree, "");
+
 fn gaps(check: &ManifestCheck) -> Vec<(GapKind, &str)> {
     let gaps = check.coverage.gaps().iter();
     gaps.map(|gap| {
@@ -219,9 +222,9 @@ async fn a_deprecated_or_unlisted_nuget_release_is_named_and_never_offered() {
         assert_eq!(tool.latest_available.as_deref(), Some("5.0.0"), "{pin}");
         // A range names no exact version, which is a gap of its own.
         let expected_gaps: &[_] = if pin.contains(',') {
-            &[(GapKind::NoExactVersion, "Tool")]
+            &[UNLISTED, (GapKind::NoExactVersion, "Tool")]
         } else {
-            &[]
+            &[UNLISTED]
         };
         assert_eq!(gaps(check), expected_gaps, "{pin}");
     }
@@ -242,7 +245,7 @@ async fn an_unlisted_nuget_release_is_offered_only_where_nothing_is_listed() {
         assert_eq!(newest.status, DependencyStatus::UpToDate);
         let newest = newest.withdrawn.as_deref();
         assert_eq!(newest, Some("unlisted; deprecated: Legacy"));
-        assert_eq!(gaps(&checks[1]), []);
+        assert_eq!(gaps(&checks[1]), [UNLISTED]);
     }
 }
 
@@ -369,7 +372,7 @@ async fn a_constraints_or_compiled_file_gives_the_exact_version() {
     ] {
         let files = [(name, content), (pins, "Tool==1.0\nunused==9\n")];
         let check = check(&server, &files).await;
-        assert_eq!(gaps(&check), [], "{name}");
+        assert_eq!(gaps(&check), [UNLISTED], "{name}");
         assert_eq!(check.coverage.verified(), 1);
     }
     let files = [("requirements.txt", "tool\n-c lost.txt\n")];
@@ -382,7 +385,10 @@ async fn a_package_from_a_private_index_is_never_named_to_anyone() {
     let server = server(&[]).await;
     let manifest = "--index-url https://pypi.corp.example/simple\nsecret==1.0\n";
     let check = check(&server, &[("requirements.txt", manifest)]).await;
-    assert_eq!(gaps(&check), [(GapKind::UnidentifiedSource, "secret")]);
+    assert_eq!(
+        gaps(&check),
+        [UNLISTED, (GapKind::UnidentifiedSource, "secret")]
+    );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 

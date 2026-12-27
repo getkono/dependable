@@ -122,6 +122,9 @@ pub enum DeclineReason {
     /// `--all`) named one. The usual cause is a constraint no published release
     /// satisfies, whose newer releases are all beyond it.
     NoTarget,
+    /// The entry has no version text of its own to replace: it comes from an MSBuild
+    /// `$(Property)`, or one element states it for several packages.
+    NotLiteral,
     /// The constraint already names the version that would have been written.
     /// Reached most sharply by a `Vulnerable` row whose only fixed release is the
     /// one already in force: there is an update to report and nothing to write.
@@ -215,6 +218,10 @@ impl DeclineReason {
                  full version here would narrow that bound"
             }
             Self::Pinned => "the constraint pins one release, and only `--all` moves a pin",
+            Self::NotLiteral => {
+                "its version comes from elsewhere or is shared with other packages, so change it \
+                 where it is written"
+            }
             Self::NoTarget => {
                 "no release the constraint admits was resolved, so there is nothing to write"
             }
@@ -433,6 +440,19 @@ fn plan_fixes(
         // recorded span is `0/0/0` — which `apply_edits`' bounds check passes trivially,
         // splicing the new version into byte 0 of line 0 of this file.
         if !item.is_rewritable() {
+            // A `$name` override points at another entry, which is rewritten itself.
+            if item.has_position()
+                && item.kind != DependencyKind::Override
+                && !item.version_constraint.is_empty()
+                && result.status.has_update()
+            {
+                declined.push(Declined {
+                    name: item.name.clone(),
+                    constraint: item.version_constraint.clone(),
+                    target: result.latest_available.clone(),
+                    reason: DeclineReason::NotLiteral,
+                });
+            }
             continue;
         }
         if !result.status.has_update() {
@@ -1443,6 +1463,44 @@ mod tests {
             "only the declaration the reference points at is rewritable: {records:?}"
         );
         assert!(declined.is_empty(), "{declined:?}");
+    }
+
+    /// The version is written in a property, which this reads and does not rewrite, so the
+    /// update has to be named and not passed over.
+    #[test]
+    fn a_version_from_an_msbuild_property_is_declined_and_not_rewritten() {
+        let content = r#"<Project>
+  <PropertyGroup><Json>1.0.0</Json></PropertyGroup>
+  <PackageReference Include="Json" Version="$(Json)" />
+</Project>
+"#;
+        let results = results_for(ManifestKind::Csproj, content, &[("Json", "2.0.0")]);
+        let ecosystem = Some(ManifestKind::Csproj.ecosystem());
+        let (updated, records, declined) =
+            plan_fixes(content, &results, true, true, ecosystem).expect("the plan applies");
+        assert_eq!(updated, content);
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(declined.len(), 1, "{declined:?}");
+        assert_eq!(declined[0].reason, DeclineReason::NotLiteral);
+        assert_eq!(declined[0].target.as_deref(), Some("2.0.0"));
+    }
+
+    /// The version is on the line, so the note may not say that it is not.
+    #[test]
+    fn a_version_shared_by_several_packages_is_reported_as_shared() {
+        let content = r#"<Project>
+  <PackageReference Include="One;Two" Version="1.0.0" />
+</Project>
+"#;
+        let results = results_for(ManifestKind::Csproj, content, &[("One", "2.0.0")]);
+        let ecosystem = Some(ManifestKind::Csproj.ecosystem());
+        let (updated, records, declined) =
+            plan_fixes(content, &results, true, true, ecosystem).expect("the plan applies");
+        assert_eq!(updated, content);
+        assert!(records.is_empty(), "{records:?}");
+        assert_eq!(declined.len(), 1, "{declined:?}");
+        let note = declined[0].reason.explain();
+        assert!(note.contains("shared with other packages"), "{note}");
     }
 
     /// The whole point of the flag: asked for by name, the forced version moves.

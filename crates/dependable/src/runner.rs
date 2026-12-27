@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex};
 use anyhow::Context;
 use dependable_fetch::core::{
     AlternateRegistryDecl, Coverage, Gap, GapKind, NpmrcConfig, PackageField, ProjectMeta,
-    lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project, parse_workspace,
-    resolve_workspace_inheritance,
+    is_dotnet_project, lockfile_items, parse, parse_cargo_config, parse_npmrc, parse_project,
+    parse_workspace, resolve_central_versions, resolve_workspace_inheritance,
 };
 use dependable_fetch::{
     CheckError, Checker, DependencyStatus, Ecosystem, GoProxyFetcher, GraphSource, HexFetcher,
@@ -1288,8 +1288,9 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         // constraint*. Resolving second would hand it an empty constraint and pick the
         // highest — reporting `syn 2.0` locked against a member that inherits `syn = "1"`.
         let inherited = workspace_source(manifest, kind, &content)
-            .map(|(_, declarations)| {
-                resolve_workspace_inheritance(&mut parsed.items, &declarations)
+            .map(|(_, declarations)| match kind {
+                ManifestKind::Csproj => resolve_central_versions(&mut parsed.items, &declarations),
+                _ => resolve_workspace_inheritance(&mut parsed.items, &declarations),
             })
             .unwrap_or_default();
         let lockfile = apply_lockfile(
@@ -1311,7 +1312,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         reports.push(ProjectReport {
             relative: relative_to(&root, manifest),
             ecosystem: kind.ecosystem(),
-            // A `*.csproj` is named by its file, which the IO-free reader cannot see.
+            // A .NET project is named by its file, which the IO-free reader cannot see.
             name: meta.name.clone().or_else(|| csproj_name(manifest, kind)),
             version,
             version_inherited,
@@ -1446,17 +1447,16 @@ fn workspace_package_defaults(
     Some(parse_workspace(&content)?.package_defaults)
 }
 
-/// A `*.csproj`'s project name is its file stem; `Directory.Packages.props` is a central
-/// version file and keeps no name.
+/// A .NET project's name is its file stem. The files projects share have no name.
 fn csproj_name(manifest: &Path, kind: ManifestKind) -> Option<String> {
-    if kind != ManifestKind::Csproj {
-        return None;
-    }
     let name = manifest.file_name()?.to_str()?;
-    if name == "Directory.Packages.props" {
-        return None;
-    }
-    Some(manifest.file_stem()?.to_string_lossy().into_owned())
+    (kind == ManifestKind::Csproj && is_dotnet_project(name))
+        .then(|| {
+            manifest
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+        })
+        .flatten()
 }
 
 /// `manifest` relative to the scanned `root`, falling back to the path as given.
