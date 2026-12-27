@@ -8,6 +8,7 @@ use dependable_fetch::{Checker, Ecosystem};
 use ratatui::crossterm::event::{self, Event};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::task::JoinHandle;
 
 use crate::app::{Action, App, Mode};
 use crate::data::{self, Message};
@@ -36,6 +37,11 @@ const FRAME: Duration = Duration::from_millis(16);
 /// A spinner steps far more slowly than a fade, and waking at [`FRAME`] for one
 /// would draw the same glyph five times over.
 const SPIN: Duration = crate::spinner::PERIOD;
+
+/// How long the loop has to leave by itself once a signal arrives, and then how long
+/// putting the terminal back from outside it may take. A loop that still runs answers
+/// within a [`TICK`].
+const GRACE: Duration = Duration::from_secs(1);
 
 /// How the UI was asked to start.
 #[derive(Debug, Clone)]
@@ -70,14 +76,54 @@ pub async fn run(options: TuiOptions, checker: Arc<Checker>) -> Result<(), TuiEr
     let (tx, rx) = mpsc::unbounded_channel();
     let background = Background::new()?;
     // Before the terminal changes, so no signal finds it changed and nobody listening.
-    background.watch_signals(&tx)?;
+    let signals = background.watch_signals()?;
     background.discover(&options, tx.clone());
 
-    let mut terminal = terminal::enter()?;
-    // Restore the terminal on every exit path, not just the happy one.
-    let outcome = event_loop(&mut terminal, checker, &background, tx, rx, options.path).await;
-    let restored = terminal::restore();
-    outcome.and(restored.map_err(TuiError::from))
+    let messages = tx.clone();
+    let ui = background.within(|| {
+        tokio::task::spawn_blocking(move || {
+            let mut terminal = terminal::enter()?;
+            // Restore the terminal on every exit path, not just the happy one.
+            let outcome = event_loop(&mut terminal, checker, tx, rx, options.path);
+            let restored = terminal::restore();
+            outcome.and(restored.map_err(TuiError::from))
+        })
+    });
+    until_stopped(ui, signals, &messages, terminal::restore_from_outside).await
+}
+
+/// Wait for the `ui` to end, or for a signal to end it.
+///
+/// The loop is asked first, since it knows that it is not drawing. It cannot be relied on:
+/// when the terminal is gone, crossterm's `poll` reads end-of-file forever and never
+/// returns. So past [`GRACE`] it is left behind, and `undo` puts back what it changed.
+async fn until_stopped(
+    mut ui: JoinHandle<Result<(), TuiError>>,
+    mut signals: UnboundedReceiver<i32>,
+    messages: &UnboundedSender<Message>,
+    undo: impl FnOnce() + Send + 'static,
+) -> Result<(), TuiError> {
+    let signal = tokio::select! {
+        biased;
+        Some(signal) = signals.recv() => signal,
+        ended = &mut ui => {
+            return ended.unwrap_or_else(|error| match error.try_into_panic() {
+                Ok(panic) => std::panic::resume_unwind(panic),
+                Err(error) => Err(std::io::Error::other(error).into()),
+            });
+        }
+    };
+    let _ = messages.send(Message::Terminated(signal));
+    if tokio::time::timeout(GRACE, ui).await.is_err() {
+        // On a thread nobody joins: writing to a terminal that has stalled can block.
+        let (done, undone) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            undo();
+            let _ = done.send(());
+        });
+        let _ = tokio::time::timeout(GRACE, undone).await;
+    }
+    Err(TuiError::Terminated(signal))
 }
 
 /// Whether both ends are attached to a terminal.
@@ -86,11 +132,12 @@ fn is_terminal() -> bool {
     std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// Where everything but drawing runs.
+/// Where everything runs, the event loop included.
 ///
 /// A runtime waits for its blocking threads when it stops, and neither the walk of a
-/// large tree nor a name lookup can be interrupted. On a runtime of the UI's own they
-/// can be left behind, so quitting never waits for an answer nobody will see.
+/// large tree, a name lookup nor a loop stuck in a read can be interrupted. On a runtime
+/// of the UI's own they can be left behind, so quitting never waits for an answer nobody
+/// will see.
 struct Background(Option<Runtime>);
 
 impl Background {
@@ -126,13 +173,14 @@ impl Background {
         });
     }
 
-    /// Turn each signal that would end the process into a message, so that the loop
-    /// leaves and the terminal is restored. Raw mode keeps Ctrl-C a key press, so an
-    /// interrupt here came from another process.
+    /// Receive each signal that would end the process, so that the terminal is restored
+    /// first. Raw mode keeps Ctrl-C a key press, so an interrupt here came from another
+    /// process.
     #[cfg(unix)]
-    fn watch_signals(&self, tx: &UnboundedSender<Message>) -> std::io::Result<()> {
+    fn watch_signals(&self) -> std::io::Result<UnboundedReceiver<i32>> {
         use tokio::signal::unix::{SignalKind, signal};
 
+        let (tx, signals) = mpsc::unbounded_channel();
         self.within(|| {
             for kind in [
                 SignalKind::hangup(),
@@ -144,18 +192,18 @@ impl Background {
                 let tx = tx.clone();
                 tokio::spawn(async move {
                     if received.recv().await.is_some() {
-                        let _ = tx.send(Message::Terminated(kind.as_raw_value()));
+                        let _ = tx.send(kind.as_raw_value());
                     }
                 });
             }
-            Ok(())
+            Ok(signals)
         })
     }
 
     /// Windows ends a console process without a signal to catch.
     #[cfg(not(unix))]
-    fn watch_signals(&self, _tx: &UnboundedSender<Message>) -> std::io::Result<()> {
-        Ok(())
+    fn watch_signals(&self) -> std::io::Result<UnboundedReceiver<i32>> {
+        Ok(mpsc::unbounded_channel().1)
     }
 }
 
@@ -168,10 +216,11 @@ impl Drop for Background {
 }
 
 /// Read keys, apply actions, request data, draw. Never awaits the network.
-async fn event_loop(
+///
+/// Runs inside the background runtime, where the lookups it starts belong.
+fn event_loop(
     terminal: &mut terminal::Tui,
     checker: Arc<Checker>,
-    background: &Background,
     tx: UnboundedSender<Message>,
     mut rx: UnboundedReceiver<Message>,
     root: PathBuf,
@@ -226,9 +275,7 @@ async fn event_loop(
             pending = None;
             if !app.packages.contains_key(&key) {
                 app.set_data(key.clone(), PackageData::Loading);
-                background.within(|| {
-                    data::spawn_lookup(Arc::clone(&checker), key, tx.clone());
-                });
+                data::spawn_lookup(Arc::clone(&checker), key, tx.clone());
                 dirty = true;
             }
         }
@@ -325,10 +372,9 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_signal_reaches_the_loop_as_a_message() {
+    async fn a_signal_is_received() {
         let background = Background::new().expect("a runtime");
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        background.watch_signals(&tx).expect("signals are watched");
+        let mut signals = background.watch_signals().expect("signals are watched");
 
         for (name, number) in [("HUP", 1), ("TERM", 15)] {
             let sent = std::process::Command::new("kill")
@@ -336,11 +382,44 @@ mod tests {
                 .status()
                 .expect("kill runs");
             assert!(sent.success());
-            let message = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
-            assert!(
-                matches!(message, Ok(Some(Message::Terminated(n))) if n == number),
-                "{name}: {message:?}"
-            );
+            let received = tokio::time::timeout(Duration::from_secs(20), signals.recv()).await;
+            assert_eq!(received, Ok(Some(number)), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signal_asks_the_loop_to_leave_before_it_is_left_behind() {
+        for stuck in [false, true] {
+            let background = Background::new().expect("a runtime");
+            let (signal, signals) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let ui = background.within(|| {
+                tokio::task::spawn_blocking(move || {
+                    if stuck {
+                        // Bounded, so that waiting for it fails here and does not hang.
+                        let _ = held.recv_timeout(Duration::from_secs(20));
+                        return Ok(());
+                    }
+                    match rx.blocking_recv() {
+                        Some(Message::Terminated(signal)) => Err(TuiError::Terminated(signal)),
+                        other => panic!("{other:?}"),
+                    }
+                })
+            });
+            let (undo, undone) = std::sync::mpsc::channel();
+            signal.send(15).expect("it is listening");
+
+            let started = std::time::Instant::now();
+            let outcome = until_stopped(ui, signals, &tx, move || {
+                let _ = undo.send(());
+            })
+            .await;
+
+            assert!(matches!(outcome, Err(TuiError::Terminated(15))));
+            assert!(started.elapsed() < Duration::from_secs(15));
+            assert_eq!(undone.try_recv().is_ok(), stuck, "stuck: {stuck}");
+            drop(release);
         }
     }
 }

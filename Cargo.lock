@@ -562,6 +562,7 @@ dependencies = [
  "indicatif",
  "minijinja",
  "owo-colors",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

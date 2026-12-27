@@ -76,6 +76,13 @@ pub fn restore() -> io::Result<()> {
     mouse.and(screen).and(raw).and(flushed)
 }
 
+/// [`restore`] for when the UI can no longer do it itself. Raw mode goes first, because
+/// it needs no writing, and a terminal that has stalled may never accept the rest.
+pub(crate) fn restore_from_outside() {
+    let _ = disable_raw_mode();
+    let _ = restore();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
