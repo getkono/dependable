@@ -29,6 +29,9 @@ gh attestation verify dependable-x86_64-unknown-linux-musl.tar.gz \
   --signer-workflow getkono/dependable/.github/workflows/release-plz.yml
 ```
 
+HTTPS uses the certificates the operating system trusts. A minimal container needs its
+`ca-certificates` package.
+
 ## Use
 
 ```sh

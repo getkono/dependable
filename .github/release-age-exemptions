@@ -1,0 +1,5 @@
+# Releases that `mise run deps:age` accepts before they are 7 days old. A date
+# that cannot be read is never accepted. For urgent security
+# fixes only. One per line: name, version, reason. Remove a line once its release is old enough.
+#
+# some-crate 1.2.3 Fixes RUSTSEC-2026-0000

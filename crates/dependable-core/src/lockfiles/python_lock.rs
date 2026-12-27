@@ -1,6 +1,6 @@
 //! Parsers for `uv.lock` and `poetry.lock`.
 
-use toml_edit::{ImDocument, Item, Table, TableLike};
+use toml_edit::{Document, Item, Table, TableLike};
 
 use crate::error::ParseError;
 use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile, python_name};
@@ -42,7 +42,7 @@ fn table<'a>(package: &'a Table, key: &str) -> Result<Option<&'a dyn TableLike>,
 /// # Errors
 /// When it is not TOML, is a newer format, a list in it is not one, or an edge leads nowhere.
 pub fn parse_uv_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
-    let doc = ImDocument::parse(content.to_owned())?;
+    let doc = Document::parse(content.to_owned())?;
     let root = doc.as_table();
     let version = root.get("version").and_then(Item::as_integer);
     if version != Some(1) {
@@ -170,7 +170,7 @@ fn index_source(url: &str) -> String {
 /// # Errors
 /// When it is not TOML, is a format this does not read, or a list in it is not one.
 pub fn parse_poetry_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
-    let doc = ImDocument::parse(content.to_owned())?;
+    let doc = Document::parse(content.to_owned())?;
     let root = doc.as_table();
     let version = root
         .get("metadata")

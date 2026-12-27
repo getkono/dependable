@@ -103,8 +103,9 @@ pub mod prelude {
 
 /// Build the shared HTTP client used by all fetchers.
 ///
-/// rustls TLS, gzip decompression, a 10-second timeout, and a descriptive
-/// User-Agent. The connection pool is shared by cloning the returned client.
+/// rustls TLS that trusts the certificates the operating system does, gzip
+/// decompression, a 10-second timeout, and a descriptive User-Agent. The connection
+/// pool is shared by cloning the returned client.
 ///
 /// # Errors
 /// Returns an error if the TLS backend or client cannot be constructed.

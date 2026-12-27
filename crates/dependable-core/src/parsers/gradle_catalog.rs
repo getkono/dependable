@@ -65,7 +65,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 
-use toml_edit::{ImDocument, Item as TomlItem, TableLike};
+use toml_edit::{Document, Item as TomlItem, TableLike};
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
@@ -100,7 +100,7 @@ struct Declared {
 
 impl Parser for GradleCatalogParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
-        let doc = ImDocument::parse(content.to_owned())?;
+        let doc = Document::parse(content.to_owned())?;
         let root = doc.as_table();
         let starts = line_starts(content);
 

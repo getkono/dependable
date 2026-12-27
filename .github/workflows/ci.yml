@@ -25,7 +25,9 @@ jobs:
       # build convco on first run (mise-action caches it for subsequent runs).
       - name: Materialize Rust toolchain
         run: rustup toolchain install
-      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 7d # for mise itself
       # Range mode skips merge commits by default (no --merges), so merges pass through.
       - name: Check conventional commits
         run: convco check ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
@@ -41,7 +43,9 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # mise installs hk + cargo-llvm-cov and exposes the `mise run` tasks.
-      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 7d # for mise itself
       - name: Format check
         run: mise run fmt:check
       - name: Lint
@@ -96,9 +100,27 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
-      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 7d # for mise itself
       - name: Check on the MSRV
         run: mise run msrv:check
+
+  # release-plz.yml runs this workflow before it publishes, so a release never contains a
+  # dependency that is still in its cooldown.
+  dependency-age:
+    name: Dependency age
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 7d # for mise itself
+          install: false
+      - name: Check that every dependency was released at least 7 days ago
+        run: .github/release-age.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   coverage:
     name: Coverage
@@ -108,7 +130,9 @@ jobs:
       - name: Materialize Rust toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - uses: jdx/mise-action@a5ec3d509d64a7ab52a24d42140b1d69468bb72d # v5.7.1
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          minimum_release_age: 7d # for mise itself
       - name: Generate coverage report
         run: cargo llvm-cov --workspace --lcov --output-path lcov.info
       - name: Coverage summary

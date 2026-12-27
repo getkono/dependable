@@ -73,6 +73,7 @@ mod model;
 
 use std::collections::BTreeMap;
 
+use minijinja::value::Serde;
 use minijinja::{AutoEscape, Environment, ErrorKind};
 
 use crate::report::error::ReportError;
@@ -102,8 +103,8 @@ pub const TEMPLATE_NAMES: &[&str] = &[
 /// The built-in source for each name in [`TEMPLATE_NAMES`].
 ///
 /// Embedded with `include_str!`, which keeps the crate a single artifact with no
-/// runtime asset lookup — and keeps minijinja's `loader` feature (the one that
-/// would give templates filesystem access) switched off.
+/// runtime asset lookup — and means no template loader is set, so templates have no
+/// filesystem access.
 const BUILTINS: &[(&str, &str)] = &[
     ("report.html", include_str!("templates/report.html")),
     ("styles.css", include_str!("templates/styles.css")),
@@ -223,7 +224,7 @@ impl HtmlOptions {
 pub fn render(report: &Report, options: &HtmlOptions) -> Result<String, ReportError> {
     let view = model::View::build(report, options)?;
     let env = environment(options)?;
-    Ok(env.get_template(ROOT_TEMPLATE)?.render(&view)?)
+    Ok(env.get_template(ROOT_TEMPLATE)?.render(Serde(&view))?)
 }
 
 /// The minijinja environment: built-ins, then the caller's overrides on top.

@@ -5,6 +5,9 @@
 # manages the auxiliary tools below and the task runner. Dependabot does not read this
 # file: `mise outdated --bump` lists newer versions, and `mise upgrade --bump` takes them.
 
+[settings]
+minimum_release_age = "7d" # the cooldown that .cargo/config.toml and dependabot.yml also set
+
 [tools]
 hk = "2.18.0"                           # git hooks manager (reads tool versions from mise)
 "aqua:taiki-e/cargo-llvm-cov" = "0.9.4" # coverage
@@ -90,7 +93,8 @@ run = "cargo check --workspace --all-targets"
 # RUSTUP_TOOLCHAIN beat it. Two resolutions: the committed Cargo.lock, which
 # `--locked` holds to staying installable on the MSRV, and a fresh one from
 # `cargo +stable generate-lockfile`, which resolver 3 makes MSRV-aware: what
-# a downstream `cargo install` or a dependent library resolves. The committed
+# a downstream `cargo install` or a dependent library resolves, except that
+# the cooldown in .cargo/config.toml applies: this runs build scripts. The committed
 # lock is put back however the task exits.
 [tasks."msrv:check"]
 description = "Check the workspace on its MSRV, against Cargo.lock and a fresh MSRV-aware resolution"
@@ -100,6 +104,12 @@ msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
 test -n "$msrv" || { echo "Cargo.toml declares no rust-version" >&2; exit 1; }
 rustup toolchain install "$msrv" --profile minimal --no-self-update
 cargo +"$msrv" check --locked --workspace --all-targets --all-features
+
+# An exempted release would make the fresh resolution fail, and with it the release it is for.
+if grep -qvE '^ *(#|$)' .github/release-age-exemptions; then
+  echo "NOT CHECKED: a fresh resolution, because .github/release-age-exemptions has an entry" >&2
+  exit 0
+fi
 
 lock="$(mktemp)"
 cp Cargo.lock "$lock"
@@ -123,6 +133,12 @@ for crate in crates/*; do
   done
 done
 '''
+
+# Cargo and Dependabot only hold back what they pick themselves. This also covers a version
+# that was locked or pinned some other way. Not part of `ci`, because it needs the network.
+[tasks."deps:age"]
+description = "Check that every locked crate, pinned action and tool was released at least 7 days ago"
+run = ".github/release-age.sh"
 
 [tasks.coverage]
 description = "Generate a coverage report (informational, no threshold)"

@@ -1,6 +1,6 @@
 //! Parser for `Cargo.lock`.
 
-use toml_edit::{ImDocument, Item as TomlItem};
+use toml_edit::{Document, Item as TomlItem};
 
 use crate::error::ParseError;
 use crate::lockfiles::python_lock::packages as listed;
@@ -15,7 +15,7 @@ const NEWEST: i64 = 4;
 /// When it is not TOML, is a newer format, a list in it is not one, or it has an entry with no
 /// name or version.
 pub fn parse_cargo_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
-    let doc = ImDocument::parse(content.to_owned())?;
+    let doc = Document::parse(content.to_owned())?;
     let root = doc.as_table();
     if let Some(version) = root.get("version") {
         let known = version.as_integer().is_some_and(|v| v <= NEWEST);

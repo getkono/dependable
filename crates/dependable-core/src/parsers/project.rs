@@ -13,7 +13,7 @@
 //! a `*.csproj` — whose project name is its file name — reports no name, since the file
 //! name is not part of the content.
 
-use toml_edit::{ImDocument, Item as TomlItem, TableLike};
+use toml_edit::{Document, Item as TomlItem, TableLike};
 
 use super::cargo_package::{PackageField, parse_package_manifest};
 use super::cargo_workspace::parse_workspace;
@@ -124,7 +124,7 @@ fn json_identity(content: &str) -> ProjectMeta {
 
 /// `pyproject.toml`: PEP 621 `[project]`, else `[tool.poetry]`.
 fn pyproject(content: &str) -> ProjectMeta {
-    let Ok(doc) = ImDocument::parse(content.to_owned()) else {
+    let Ok(doc) = Document::parse(content.to_owned()) else {
         return unnamed();
     };
     let root = doc.as_table();

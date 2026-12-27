@@ -27,8 +27,8 @@ dependable-core = { version = "0.2.0", path = "crates/dependable-core" }
 dependable-fetch = { version = "0.2.0", path = "crates/dependable-fetch" }
 dependable-tui = { version = "0.2.0", path = "crates/dependable-tui" }
 # --- dependable-core (pure) ---
-toml_edit = "0.22"
-roxmltree = "0.20"
+toml_edit = "0.25"
+roxmltree = "0.21"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 semver = "1"
@@ -36,10 +36,10 @@ thiserror = "2"
 saphyr-parser = "0.4"
 # --- dependable-fetch / dependable (IO) ---
 serde_json = { version = "1", features = ["raw_value"] }
-sha2 = "0.10"
+sha2 = "0.11"
 pep440_rs = "0.7"
-reqwest = { version = "0.12", default-features = false, features = [
-    "rustls-tls",
+reqwest = { version = "0.13", default-features = false, features = [
+    "rustls",
     "gzip",
     "json",
     "http2",
@@ -58,14 +58,14 @@ anyhow = "1"
 # --- dependable-tui (terminal UI; not pulled in by the libraries) ---
 ratatui = "0.30"
 globset = "0.4"
-jiff = "0.2"
+jiff = "1"
 url = "2"
 # --- dependable: the `report` feature (HTML, SARIF, policy) ---
 time = { version = "0.3", features = ["formatting"] }
-# Default features only. `loader` is deliberately NOT enabled: it is the feature
-# that would give templates filesystem access, and every template this workspace
-# renders is either compiled in with `include_str!` or handed over in memory.
-minijinja = "2"
+# `serde` renders the report's view model. No template loader is ever set: every
+# template this workspace renders is either compiled in with `include_str!` or
+# handed over in memory, so templates have no filesystem access.
+minijinja = { version = "3", features = ["serde"] }
 # dev
 wiremock = "0.6"
 tempfile = "3"

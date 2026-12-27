@@ -1,4 +1,4 @@
-amends "package://github.com/jdx/hk/releases/download/v1.48.0/hk@1.48.0#/Config.pkl"
+amends "package://github.com/jdx/hk/releases/download/v2.18.0/hk@2.18.0#/Config.pkl"
 
 // Workspace-wide Rust steps. Each defines a read-only `check` and (where it makes
 // sense) a `fix`. Check-only hooks (pre-push) run `check`; fix hooks (pre-commit)

@@ -23,7 +23,7 @@
 
 use std::collections::BTreeMap;
 
-use toml_edit::{ImDocument, Item as TomlItem, TableLike, Value};
+use toml_edit::{Document, Item as TomlItem, TableLike, Value};
 
 use super::cargo_toml::collect_dependencies;
 use super::position::line_starts;
@@ -326,7 +326,7 @@ const ARRAY_TARGETS: &[(&str, CargoTargetKind)] = &[
 /// # Errors
 /// [`ParseError`] if `content` is not valid TOML.
 pub fn parse_package_manifest(content: &str) -> Result<CargoPackageManifest, ParseError> {
-    let doc = ImDocument::parse(content.to_owned())?;
+    let doc = Document::parse(content.to_owned())?;
     let root = doc.as_table();
     let starts = line_starts(content);
     let package = root.get("package").and_then(TomlItem::as_table_like);

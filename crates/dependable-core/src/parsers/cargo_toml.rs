@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use toml_edit::{ImDocument, Item as TomlItem, TableLike};
+use toml_edit::{Document, Item as TomlItem, TableLike};
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
@@ -28,7 +28,7 @@ const DEP_SECTIONS: &[(&str, DependencyKind)] = &[
 
 impl Parser for CargoTomlParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
-        let doc = ImDocument::parse(content.to_owned())?;
+        let doc = Document::parse(content.to_owned())?;
         let root = doc.as_table();
         let starts = line_starts(content);
         let mut items = Vec::new();
@@ -194,7 +194,7 @@ fn empty_registry(name: String) -> AlternateRegistryDecl {
 /// Extract `(name, index, token)` from every `[registries.<name>]` table in a
 /// Cargo `config`/`credentials` TOML document. Unparseable input yields nothing.
 fn registries_in(content: &str) -> Vec<(String, Option<String>, Option<String>)> {
-    let Ok(doc) = ImDocument::parse(content.to_owned()) else {
+    let Ok(doc) = Document::parse(content.to_owned()) else {
         return Vec::new();
     };
     let Some(regs) = doc
@@ -385,6 +385,19 @@ mod tests {
         let it = find(&m, "tokio");
         assert_eq!(it.version_constraint, "1.35");
         assert_eq!(sliced(content, it), "1.35");
+    }
+
+    /// TOML 1.1, which Cargo reads too.
+    #[test]
+    fn an_inline_table_over_several_lines_records_its_position() {
+        let content = "[dependencies]\ntokio = {\n  version = \"1.35\",\n  features = [\"full\"],\n}\nserde = \"1.0\"\n";
+        let m = parse(content);
+        for (name, version) in [("tokio", "1.35"), ("serde", "1.0")] {
+            let it = find(&m, name);
+            assert_eq!(it.version_constraint, version);
+            assert_eq!(sliced(content, it), version);
+        }
+        assert_eq!(find(&m, "tokio").version_line, 2);
     }
 
     #[test]
