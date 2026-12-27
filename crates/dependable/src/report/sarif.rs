@@ -20,12 +20,12 @@
 //! | [`DEP003`] | something was not verified | `error`, or `warning` for an unread list |
 //! | [`DEP004`] | a withdrawn release | `warning` |
 //! | [`DEP005`] | a notice such as "unmaintained" | `warning` |
+//! | [`DEP006`] | a `[policy]` rule is broken | `error`, or `warning` for one that only warns |
 //!
 //! One result is emitted **per advisory ID**, so each CVE becomes its own alert
 //! carrying its own `properties.cvssScore`, and one result per dependency for
 //! [`DEP001`]. [`DEP003`] is per *manifest*, not per dependency — it is emitted
-//! precisely because there are no dependencies to emit one against. `DEP004`
-//! onwards are unused and free for later rules.
+//! precisely because there are no dependencies to emit one against.
 //!
 //! # Purity and determinism
 //!
@@ -46,8 +46,9 @@
 //! - **No `uriBaseId` / `originalUriBaseIds`.** Defining `%SRCROOT%` properly
 //!   writes the developer's absolute repository path into the artifact, and
 //!   GitHub code scanning wants plain repository-relative URIs anyway.
-//! - **No `invocations[]`.** This is *why* [`Report::generated_at`] is not
-//!   serialized, and the payoff is byte-determinism.
+//! - **No `invocations[]`, except to say that vulnerability scanning was off**, which is a
+//!   `toolConfigurationNotification`. It carries no times: this is *why*
+//!   [`Report::generated_at`] is not serialized, and the payoff is byte-determinism.
 //! - **No `toolExecutionNotifications`.** Skipped and unparseable manifests are
 //!   already reported on stderr by the CLI.
 //! - **No `region` at all** for a dependency whose version lives in another file — a
@@ -71,7 +72,7 @@ use dependable_core::result::{Advisory, Severity};
 use dependable_core::{CheckResult, DependencyStatus, Ecosystem, Item, PackageSource};
 use serde::Serialize;
 
-use crate::gate::Unverified;
+use crate::gate::{PolicyFinding, Unverified};
 use crate::report::error::ReportError;
 use crate::report::model::Report;
 
@@ -94,6 +95,9 @@ pub const DEP004: &str = "DEP004";
 
 /// An advisory that is not a vulnerability, such as "unmaintained".
 pub const DEP005: &str = "DEP005";
+
+/// A package that breaks a rule of the project's `[policy]`.
+pub const DEP006: &str = "DEP006";
 
 /// The SARIF schema this renderer targets.
 const SCHEMA: &str = "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json";
@@ -136,7 +140,10 @@ const UNKNOWN_VERSION: &str = "unknown";
 /// practice means a non-finite CVSS score reached `properties.cvssScore`.
 #[must_use = "the rendered SARIF document is the only output of this call"]
 pub fn render(report: &Report) -> Result<String, ReportError> {
-    Ok(serde_json::to_string_pretty(&build(&findings(report)))?)
+    Ok(serde_json::to_string_pretty(&build(
+        &findings(report),
+        report.scan_off,
+    ))?)
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +198,9 @@ fn findings(report: &Report) -> Vec<Finding> {
                             .map(|a| format!("{} (until {})", a.reason, a.expires));
                         findings.push(finding);
                     }
+                    if let Some(finding) = accepted_but_behind(report, result, ecosystem, &uri) {
+                        findings.push(finding);
+                    }
                 }
                 DependencyStatus::Outdated => findings.push(outdated_finding(
                     result,
@@ -226,7 +236,92 @@ fn findings(report: &Report) -> Vec<Finding> {
             findings.push(unverified_finding(entry, uri));
         }
     }
+    if let Some(policy) = &report.policy {
+        let groups = [
+            (&policy.violations, DEP006, Level::Error),
+            (&policy.not_evaluated, DEP003, Level::Error),
+            (&policy.warnings, DEP006, Level::Warning),
+        ];
+        for (entries, rule_id, level) in groups {
+            findings.extend(entries.iter().map(|entry| {
+                let uri = uri_for(&report.root, &entry.manifest);
+                policy_finding(entry, rule_id, level, uri)
+            }));
+        }
+    }
     findings
+}
+
+/// The [`DEP001`] finding for a result whose advisories are all accepted, when it is behind
+/// too: accepting an advisory says nothing about being current.
+fn accepted_but_behind(
+    report: &Report,
+    result: &CheckResult,
+    ecosystem: Ecosystem,
+    uri: &str,
+) -> Option<Finding> {
+    let accepted = |id: &str| {
+        let mut entries = report.accepted.iter();
+        entries.any(|a| a.package == result.item.name && a.advisory == id)
+    };
+    if !advisory_ids(result).into_iter().all(accepted) {
+        return None;
+    }
+    let mut current = result.clone();
+    current.status = crate::gate::currency(result, ecosystem);
+    let level = match current.status {
+        DependencyStatus::Outdated => Level::Warning,
+        DependencyStatus::UpdateAvailable => Level::Note,
+        _ => return None,
+    };
+    Some(outdated_finding(
+        &current,
+        level,
+        ecosystem.osv_name(),
+        ecosystem.display_name(),
+        uri,
+        start_line(&result.item),
+    ))
+}
+
+/// A finding for one `[policy]` rule and one package: broken, or not applied.
+fn policy_finding(
+    entry: &PolicyFinding,
+    rule_id: &'static str,
+    level: Level,
+    uri: String,
+) -> Finding {
+    let version = entry.version.as_deref();
+    let package = match version {
+        Some(version) => format!("`{}` {version}", entry.package),
+        None => format!("`{}`", entry.package),
+    };
+    let what = if rule_id == DEP003 {
+        "Policy not evaluated"
+    } else {
+        "Policy"
+    };
+    let ecosystem = entry.ecosystem.osv_name();
+    let identity = format!("{}@{}", entry.package, version.unwrap_or_default());
+    // Not the message, which may state a score or a version that changes.
+    let key = format!("policy/{}", entry.rule);
+    Finding {
+        rule_id,
+        rule_index: if rule_id == DEP003 { 2 } else { 5 },
+        level,
+        message: format!("{what}: {package} ({}): {}", entry.rule, entry.message),
+        start_line: entry.line,
+        fingerprint: fingerprint(rule_id, ecosystem, &identity, &key, &uri),
+        uri,
+        accepted: None,
+        properties: ResultProperties {
+            package: Some(entry.package.clone()),
+            ecosystem: Some(ecosystem),
+            current_version: entry.version.clone(),
+            policy_rule: Some(entry.rule),
+            ..ResultProperties::default()
+        },
+    }
 }
 
 /// SARIF's one-based `region.startLine` from [`Item::version_line`], which is
@@ -306,6 +401,7 @@ fn vulnerable_finding(
             latest_version: latest_version(result),
             status: Some(result.status.token()),
             dependency_list_unread: None,
+            policy_rule: None,
             advisory_id: Some(id.to_string()),
             cvss_score: advisory.and_then(|a| a.severity.score),
             severity: advisory.and_then(|a| a.severity.band).map(|b| b.token()),
@@ -361,6 +457,7 @@ fn outdated_finding(
             latest_version: latest,
             status: Some(result.status.token()),
             dependency_list_unread: None,
+            policy_rule: None,
             advisory_id: None,
             cvss_score: None,
             severity: None,
@@ -478,6 +575,7 @@ fn unread_finding(ecosystem: &'static str, uri: &str) -> Finding {
             // The fact belongs to the manifest, and to its own key.
             status: None,
             dependency_list_unread: Some(true),
+            policy_rule: None,
             advisory_id: None,
             cvss_score: None,
             severity: None,
@@ -735,7 +833,7 @@ fn encode_uri(path: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// Assemble the log envelope around `findings`.
-fn build(findings: &[Finding]) -> SarifLog {
+fn build(findings: &[Finding], scan_off: bool) -> SarifLog {
     SarifLog {
         schema: SCHEMA,
         version: SARIF_VERSION,
@@ -750,6 +848,18 @@ fn build(findings: &[Finding]) -> SarifLog {
                 },
             },
             automation_details: AutomationDetails { id: AUTOMATION_ID },
+            invocations: scan_off.then(|| {
+                [Invocation {
+                    execution_successful: true,
+                    tool_configuration_notifications: [Notification {
+                        level: Level::Warning,
+                        message: Text::new(
+                            "Vulnerability scanning was off for this run. The absence of \
+                             vulnerability results does not mean that there are none.",
+                        ),
+                    }],
+                }]
+            }),
             results: findings.iter().map(SarifResult::from_finding).collect(),
         }],
     }
@@ -757,7 +867,7 @@ fn build(findings: &[Finding]) -> SarifLog {
 
 /// The full rule catalogue, always emitted whether or not a rule fired — a
 /// consumer reading `tool.driver.rules` learns what this tool can report.
-fn rules() -> [ReportingDescriptor; 5] {
+fn rules() -> [ReportingDescriptor; 6] {
     [
         ReportingDescriptor {
             id: DEP001,
@@ -864,6 +974,27 @@ fn rules() -> [ReportingDescriptor; 5] {
                 security_severity: None,
             },
         },
+        ReportingDescriptor {
+            id: DEP006,
+            name: "PolicyViolation",
+            short_description: Text::new("The package breaks a rule of the project's policy."),
+            full_description: Text::new(
+                "The `[policy]` table of `.dependable.toml` states what this project allows. \
+                 This package does not meet it.",
+            ),
+            help: Text::new(
+                "Move to a version or a package that the policy allows, or change the rule the \
+                 message names in `.dependable.toml`.",
+            ),
+            help_uri: INFORMATION_URI,
+            default_configuration: RuleConfig {
+                level: Level::Error,
+            },
+            properties: RuleProperties {
+                tags: &["dependencies", "policy"],
+                security_severity: None,
+            },
+        },
     ]
 }
 
@@ -884,9 +1015,29 @@ struct SarifLog {
 struct Run {
     tool: Tool,
     automation_details: AutomationDetails,
+    /// Only to say that vulnerability scanning was off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    invocations: Option<[Invocation; 1]>,
     /// **Never** skipped when empty: an absent `results` means the run produced
     /// nothing because it failed, not because it found nothing.
     results: Vec<SarifResult>,
+}
+
+/// How the tool was run.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Invocation {
+    /// Required by the schema.
+    execution_successful: bool,
+    tool_configuration_notifications: [Notification; 1],
+}
+
+/// Something about the run rather than about the code.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Notification {
+    level: Level,
+    message: Text,
 }
 
 /// Identifies this run as one instance of a recurring analysis.
@@ -911,7 +1062,7 @@ struct ToolComponent {
     version: &'static str,
     semantic_version: &'static str,
     information_uri: &'static str,
-    rules: [ReportingDescriptor; 5],
+    rules: [ReportingDescriptor; 6],
 }
 
 /// One rule in the catalogue.
@@ -1082,6 +1233,9 @@ struct ResultProperties {
     /// instead.
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<&'static str>,
+    /// The `[policy]` key the finding is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_rule: Option<&'static str>,
     /// [`DEP003`] only: the file that *is* this project's dependency list went
     /// unread, so an empty result set for the manifest means nothing was looked at.
     /// Its own key rather than a value of [`ResultProperties::status`], because it
@@ -1202,7 +1356,7 @@ mod tests {
         assert_eq!(driver["informationUri"], INFORMATION_URI);
 
         let rules = driver["rules"].as_array().expect("rules");
-        assert_eq!(rules.len(), 5);
+        assert_eq!(rules.len(), 6);
         assert_eq!(rules[0]["id"], DEP001);
         assert_eq!(rules[1]["id"], DEP002);
         assert_eq!(rules[2]["id"], DEP003);

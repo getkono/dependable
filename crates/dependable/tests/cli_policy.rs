@@ -318,12 +318,113 @@ fn json_output_stays_machine_readable_while_findings_go_to_stderr() {
     let stderr = stderr(&output);
 
     assert_eq!(code(&output), 1, "stderr: {stderr}");
-    serde_json::from_str::<serde_json::Value>(&stdout).expect("stdout is valid JSON");
+    let document: serde_json::Value = serde_json::from_str(&stdout).expect("stdout is valid JSON");
+    let policy = &document["policy"];
+    assert_eq!(policy["passed"], false, "{stdout}");
+    let violation = &policy["violations"][0];
+    assert_eq!(violation["rule"], "denied_packages", "{stdout}");
+    assert_eq!(violation["package"], "left-pad", "{stdout}");
     assert!(
-        !stdout.contains("denied_packages"),
-        "findings belong on stderr; stdout: {stdout}"
+        violation["manifest"]
+            .as_str()
+            .is_some_and(|path| path.contains("sample-policy")),
+        "{stdout}"
     );
     assert!(stderr.contains("denied_packages"), "stderr: {stderr}");
+}
+
+/// Whoever reads one output only must still learn why the run failed.
+#[test]
+fn every_output_names_the_violation() {
+    let (tmp, config) = config("policy_everywhere", DENY_LEFT_PAD);
+    let run = |args: &[&str], env: &[(&str, &str)]| {
+        let output = check(&config, &[&["--no-vuln"], args].concat(), env);
+        assert_eq!(code(&output), 1, "{}", stderr(&output));
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr(&output),
+        )
+    };
+
+    let (stdout, _) = run(&["--format", "sarif"], &[]);
+    let log: serde_json::Value = serde_json::from_str(&stdout).expect("SARIF");
+    let results = log["runs"][0]["results"].as_array().expect("results");
+    let result = results
+        .iter()
+        .find(|result| result["ruleId"] == "DEP006")
+        .unwrap_or_else(|| panic!("{stdout}"));
+    assert_eq!(result["level"], "error");
+    let index = usize::try_from(result["ruleIndex"].as_u64().expect("an index")).expect("small");
+    let rules = &log["runs"][0]["tool"]["driver"]["rules"];
+    assert_eq!(rules[index]["id"], "DEP006");
+    assert_eq!(result["properties"]["policyRule"], "denied_packages");
+
+    let (stdout, _) = run(&["--format", "text"], &[]);
+    assert!(
+        stdout.contains("POLICY-VIOLATION denied_packages left-pad "),
+        "{stdout}"
+    );
+    let (stdout, _) = run(&[], &[]);
+    assert!(stdout.contains("policy NOT met (1 violation)"), "{stdout}");
+
+    let summary = tmp.path().join("summary.md");
+    let (_, stderr) = run(
+        &["--annotations", "always"],
+        &[("GITHUB_STEP_SUMMARY", summary.to_str().expect("UTF-8"))],
+    );
+    let annotation = stderr
+        .lines()
+        .find(|line| line.contains("title=dependable%3A policy violation::"))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(annotation.starts_with("::error "), "{annotation}");
+    assert!(annotation.contains("left-pad"), "{annotation}");
+    let markdown = fs::read_to_string(&summary).expect("a summary");
+    assert!(
+        markdown.contains("| violation | `denied_packages` | `left-pad"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("dependencies found."), "{markdown}");
+}
+
+/// A rule nobody could apply is not met either, and a policy that is met says so.
+#[test]
+fn the_document_tells_a_policy_that_passed_from_one_that_was_not_evaluated() {
+    let policy = |name: &str, text: &str| {
+        let (tmp, config) = config(name, text);
+        let project = tmp.path().join("project");
+        fs::create_dir(&project).expect("create the project");
+        fs::write(
+            project.join("package.json"),
+            r#"{"dependencies": {"left-pad": "git+https://git.example/left-pad.git"}}"#,
+        )
+        .expect("write the manifest");
+        let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+            .args(["check", "--no-vuln", "--format", "json", "--config"])
+            .arg(&config)
+            .arg(&project)
+            .env_remove("DEPENDABLE_NO_POLICY")
+            .env_remove("DEPENDABLE_FAIL_ON")
+            .output()
+            .expect("run dependable");
+        let document: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("stdout is valid JSON");
+        document["policy"].clone()
+    };
+    let met = policy(
+        "policy_met",
+        "[policy]\ndenied_packages = [{ name = \"nobody\" }]\n",
+    );
+    assert_eq!(met["passed"], true, "{met}");
+    let unknown = policy(
+        "policy_unknown",
+        "[policy]\nminimum_versions = [{ name = \"left-pad\", min_version = \"1.0.0\" }]\n",
+    );
+    assert_eq!(unknown["passed"], false, "{unknown}");
+    assert_eq!(
+        unknown["not_evaluated"][0]["rule"], "minimum_versions",
+        "{unknown}"
+    );
+    assert!(policy("policy_none", "").is_null());
 }
 
 #[test]

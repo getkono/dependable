@@ -373,3 +373,32 @@ fn report_on_a_folder_that_declares_nothing_exits_zero() {
     let out = run(&["report", dir.to_str().expect("a UTF-8 path")]);
     assert_eq!(out.status.code(), Some(0));
 }
+
+/// A lockfile declares nothing, and installs a great deal.
+#[test]
+fn report_counts_what_a_lockfile_installs() {
+    let (_tmp, dir) = workdir("report_lockfile");
+    fs::write(dir.join("package.json"), "{\"name\": \"app\"}").expect("write the manifest");
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion": 3, "packages": {"": {"name": "app"},
+            "node_modules/a": {"version": "1.0.0"}, "node_modules/b": {"version": "1.0.0"}}}"#,
+    )
+    .expect("write the lockfile");
+    let at = dir.to_str().expect("a UTF-8 path");
+    let out = run(&["report", at, "--no-vuln", "--quiet"]);
+    let html = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "{html}");
+    assert!(
+        html.contains("package-lock.json</code> — npm (2 packages installed)"),
+        "{html}"
+    );
+    assert!(html.contains("scanning was off"), "{html}");
+    // Said under `--quiet` too, or the empty sections read as clean ones.
+    assert!(
+        html.contains("Vulnerability scanning was disabled"),
+        "{html}"
+    );
+    let manifests = "<span class=\"n\">1</span><span class=\"k\">manifests</span>";
+    assert!(html.contains(manifests), "{html}");
+}

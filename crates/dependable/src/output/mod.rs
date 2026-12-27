@@ -96,7 +96,8 @@ impl ManifestReport {
             self.ecosystem,
             self.results.clone(),
         )
-        .with_dependencies_unread(self.dependencies_unread);
+        .with_dependencies_unread(self.dependencies_unread)
+        .with_locked_packages(self.locked_packages);
         out.installed.clone_from(&self.installed);
         out
     }

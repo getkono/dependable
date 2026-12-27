@@ -53,6 +53,12 @@ fn workdir(name: &str) -> (TempDir, PathBuf) {
 /// A `dependable check` over `dir` with the ambient GitHub variables cleared,
 /// then `env` applied on top.
 fn check(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let args = [&["--no-vuln"], args].concat();
+    check_and_scan(dir, &args, env)
+}
+
+/// [`check`] with vulnerability scanning left on.
+fn check_and_scan(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let config = dir.join(".dependable.toml");
     let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
     command
@@ -60,7 +66,7 @@ fn check(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
         .arg(dir)
         .arg("--config")
         .arg(&config)
-        .args(["--no-vuln", "--no-cache"])
+        .arg("--no-cache")
         .args(args)
         .env_remove("GITHUB_ACTIONS")
         .env_remove("GITHUB_WORKSPACE")
@@ -427,7 +433,7 @@ fn a_genuinely_clean_run_still_gets_the_all_clear() {
     fs::write(dir.join(".dependable.toml"), CONFIG).unwrap();
 
     let summary = dir.join("summary.md");
-    let output = check(
+    let output = check_and_scan(
         &dir,
         &["--annotations", "always"],
         &[
@@ -443,4 +449,33 @@ fn a_genuinely_clean_run_still_gets_the_all_clear() {
         "{markdown}"
     );
     assert!(!markdown.contains("Coverage caveat"), "{markdown}");
+}
+
+/// With scanning off nothing was found because nothing was looked for.
+#[test]
+fn the_summary_says_when_scanning_was_off() {
+    let (_tmp, dir) = scratch("github_scan_off");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(dir.join(".dependable.toml"), CONFIG).unwrap();
+    let summary = dir.join("summary.md");
+    let output = check(
+        &dir,
+        &["--annotations", "always"],
+        &[("GITHUB_STEP_SUMMARY", summary.to_str().unwrap())],
+    );
+    assert!(output.status.success(), "{}", stderr_of(&output));
+    let markdown = fs::read_to_string(&summary).expect("a summary file");
+    assert!(
+        markdown.contains("Vulnerability scanning was off"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("No outdated dependencies found."),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("0 vulnerable"), "{markdown}");
 }

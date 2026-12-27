@@ -12,8 +12,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use dependable_fetch::DependencyStatus;
-use dependable_fetch::core::{Acknowledgement, Coverage, Gap, GapKind};
+use dependable_fetch::core::{Acknowledgement, Coverage, Gap, GapKind, is_prerelease};
+use dependable_fetch::{
+    CheckResult, DependencyStatus, Ecosystem, FetchedVersions, UnstableFilter, evaluate_versions,
+};
 use serde::{Deserialize, Serialize};
 use time::{Date, Month, OffsetDateTime};
 
@@ -124,6 +126,92 @@ pub struct Verdict {
     pub notes: Vec<String>,
     /// The advisory data the run relied on. `None` when scanning was off.
     pub advisory_data: Option<AdvisoryData>,
+    /// Vulnerability scanning was switched off. That is a choice and not a gap, so it
+    /// changes no exit code, but no output may claim more than was looked for.
+    pub scan_off: bool,
+    /// What `[policy]` decided. `None` when no policy applied.
+    pub policy: Option<PolicyReport>,
+}
+
+/// What `[policy]` decided, as the outputs report it.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PolicyReport {
+    /// No violation, and every rule could be applied.
+    pub passed: bool,
+    /// How many dependencies the rules were applied to.
+    pub evaluated: usize,
+    /// What fails the run.
+    pub violations: Vec<PolicyFinding>,
+    /// Rules that could not be applied for want of data, which fails the run too.
+    pub not_evaluated: Vec<PolicyFinding>,
+    pub warnings: Vec<PolicyFinding>,
+}
+
+/// One rule, and the package it is about.
+#[derive(Debug, Clone, Serialize)]
+pub struct PolicyFinding {
+    /// The `[policy]` key.
+    pub rule: &'static str,
+    pub package: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(serialize_with = "as_shown")]
+    pub manifest: PathBuf,
+    #[serde(serialize_with = "as_display_name")]
+    pub ecosystem: Ecosystem,
+    pub message: String,
+    /// The line of `manifest` that states the version, counted from one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+fn as_shown<S: serde::Serializer>(path: &Path, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(&crate::output::shown(path))
+}
+
+fn as_display_name<S: serde::Serializer>(ecosystem: &Ecosystem, to: S) -> Result<S::Ok, S::Error> {
+    to.serialize_str(ecosystem.display_name())
+}
+
+/// The status of `result` with its advisories left aside.
+///
+/// A vulnerable result says nothing about being outdated, so that is worked out again from
+/// the versions it carries. Every other result says it itself.
+#[must_use]
+pub fn currency(result: &CheckResult, ecosystem: Ecosystem) -> DependencyStatus {
+    if result.status != DependencyStatus::Vulnerable {
+        return result.status.clone();
+    }
+    let known = [
+        &result.latest_available,
+        &result.latest_compatible,
+        &result.latest_in_major,
+    ];
+    let mut offered = FetchedVersions::new(known.into_iter().flatten().cloned().collect());
+    if let Some(latest) = &result.latest_available {
+        offered.tags.insert("latest".to_owned(), latest.clone());
+    }
+    let constraint = &result.item.version_constraint;
+    // What a constraint that names a channel resolved to.
+    if let Some(compatible) = &result.latest_compatible {
+        let tag = offered.tags.entry(constraint.clone());
+        tag.or_insert_with(|| compatible.clone());
+    }
+    // The registry's list was filtered before these were chosen from it.
+    let unstable = if offered.versions.iter().any(|v| is_prerelease(v, ecosystem)) {
+        UnstableFilter::IncludeAlways
+    } else {
+        UnstableFilter::Exclude
+    };
+    let locked = result.item.locked_version.as_deref();
+    evaluate_versions(ecosystem, constraint, &offered, locked, unstable).status
+}
+
+fn is_behind(status: &DependencyStatus) -> bool {
+    matches!(
+        status,
+        DependencyStatus::Outdated | DependencyStatus::UpdateAvailable
+    )
 }
 
 /// Which advisory data a run used: the same hash means the same data.
@@ -268,13 +356,28 @@ impl Verdict {
             coverage,
             accepted,
             notes,
-            advisory_data: None,
+            ..Self::default()
         }
+    }
+
+    /// How far behind a result is whose advisories are all accepted: outdated, or an update
+    /// available. The outputs then report it as they would without the advisories, because
+    /// `--fail-on outdated` does.
+    #[must_use]
+    pub fn accepted_but_behind(
+        &self,
+        result: &CheckResult,
+        ecosystem: Ecosystem,
+    ) -> Option<DependencyStatus> {
+        if result.status != DependencyStatus::Vulnerable || self.is_vulnerable(result) {
+            return None;
+        }
+        Some(currency(result, ecosystem)).filter(is_behind)
     }
 
     /// Whether any advisory on this result is not accepted.
     #[must_use]
-    pub fn is_vulnerable(&self, result: &dependable_fetch::CheckResult) -> bool {
+    pub fn is_vulnerable(&self, result: &CheckResult) -> bool {
         result.status == DependencyStatus::Vulnerable
             && !(!result.current_vulnerabilities.is_empty()
                 && result
@@ -291,12 +394,8 @@ impl Verdict {
         }
         let found = reports
             .iter()
-            .flat_map(|report| &report.results)
-            .any(|result| {
-                let behind = matches!(
-                    result.status,
-                    DependencyStatus::Outdated | DependencyStatus::UpdateAvailable
-                );
+            .flat_map(|report| report.results.iter().map(|r| (r, report.ecosystem)))
+            .any(|(result, ecosystem)| {
                 let clean = matches!(
                     result.status,
                     DependencyStatus::UpToDate | DependencyStatus::Local | DependencyStatus::Git
@@ -305,9 +404,12 @@ impl Verdict {
                 match fail_on {
                     FailOn::None => false,
                     FailOn::Vulnerable => self.is_vulnerable(result),
-                    FailOn::Outdated => behind || self.is_vulnerable(result),
-                    // An accepted advisory says nothing about being current, and a
-                    // vulnerable result does not record whether it is.
+                    // An accepted advisory says nothing about being current.
+                    FailOn::Outdated => {
+                        is_behind(&result.status)
+                            || self.is_vulnerable(result)
+                            || self.accepted_but_behind(result, ecosystem).is_some()
+                    }
                     FailOn::Any => !clean,
                 }
             });
@@ -553,6 +655,26 @@ mod tests {
 
     fn code(reports: &[ManifestReport], coverage: Coverage, fail_on: FailOn) -> u8 {
         Verdict::on(today(), reports, coverage, &Exceptions::default()).exit_code(reports, fail_on)
+    }
+
+    /// The status without its advisories, from the versions a result carries.
+    #[test]
+    fn a_vulnerable_result_can_be_asked_whether_it_is_current() {
+        let status = |locked: Option<&str>, compatible: Option<&str>, latest: Option<&str>| {
+            let mut report = report("time", DependencyStatus::Vulnerable, &["RUSTSEC-1"]);
+            let result = &mut report.results[0];
+            result.item.locked_version = locked.map(str::to_owned);
+            result.latest_compatible = compatible.map(str::to_owned);
+            result.latest_available = latest.map(str::to_owned);
+            currency(result, Ecosystem::Rust)
+        };
+        let current = status(Some("1.2.0"), Some("1.2.0"), Some("1.2.0"));
+        assert!(!is_behind(&current), "{current:?}");
+        let old = status(Some("1.2.0"), Some("1.2.0"), Some("2.0.0"));
+        assert!(is_behind(&old), "{old:?}");
+        // A lockfile-only row was compared with no release.
+        let unknown = status(Some("1.2.0"), None, None);
+        assert!(!is_behind(&unknown), "{unknown:?}");
     }
 
     #[test]

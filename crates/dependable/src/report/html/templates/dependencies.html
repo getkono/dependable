@@ -4,7 +4,11 @@
 {%- if manifests %}
 {%- for manifest in manifests %}
 <details class="manifest" open>
-<summary><code>{{ manifest.path }}</code> — {{ manifest.ecosystem }} ({% if manifest.dependencies_unread and manifest.total == 0 %}dependency list unread{% else %}{{ manifest.total }} dependencies{% endif %})</summary>
+<summary><code>{{ manifest.path }}</code> — {{ manifest.ecosystem }} ({% if manifest.installed %}{{ manifest.installed }}{% elif manifest.dependencies_unread and manifest.total == 0 %}dependency list unread{% else %}{{ manifest.total }} dependencies{% endif %})</summary>
+{%- if manifest.rows and manifest.installed %}
+<p class="muted">Only the packages with something to report are listed. One that a manifest declares is
+reported with that manifest.</p>
+{%- endif %}
 {%- if manifest.rows %}
 <table class="grid wide">
 <thead>
@@ -42,6 +46,12 @@
 <p class="empty">The file that is this project's dependency list could not be read, so no dependency
 of it was checked. This is not a project with no dependencies: it is a project nothing here was
 established about.</p>
+{%- elif manifest.installed and not scanned %}
+<p class="empty">This lockfile was read, but vulnerability scanning was off, so nothing it installs was
+checked.</p>
+{%- elif manifest.installed %}
+<p class="empty">No advisory or notice to list here. A package that a manifest declares is reported with that
+manifest, and what was not verified is in the notes in §1.</p>
 {%- else %}
 <p class="empty">This manifest declares no dependencies.</p>
 {%- endif %}

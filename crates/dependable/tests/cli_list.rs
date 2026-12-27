@@ -744,10 +744,7 @@ fn names_and_constraints_cannot_control_the_terminal_or_the_runner() {
     }
     let dot = run(&["tree", path, "--format", "dot"]);
     // The backslash that ends the name does not take the closing quote with it.
-    assert!(
-        dot.contains(r#"\\\\"]"#) || dot.contains(r#"\\\\ v"#),
-        "{dot}"
-    );
+    assert!(dot.contains(r#"\\u{1b}\\"];"#), "{dot}");
 }
 
 /// A file name can hold a line break too, and notices name files.

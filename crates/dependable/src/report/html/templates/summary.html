@@ -22,8 +22,11 @@ Nothing in this report speaks for them.</li>
 </div>
 {%- endif %}
 <ul class="stats">
-<li><span class="n">{{ summary.total }}</span><span class="k">dependencies</span></li>
+<li><span class="n">{{ summary.total }}</span><span class="k">dependencies{% if summary.lockfiles %} listed in §3{% endif %}</span></li>
 <li><span class="n">{{ summary.manifests }}</span><span class="k">manifests</span></li>
+{%- if summary.lockfiles %}
+<li><span class="n">{{ summary.installed }}</span><span class="k">packages installed by {{ summary.lockfiles }} lockfile(s)</span></li>
+{%- endif %}
 <li><span class="n">{{ summary.up_to_date_percent }}</span><span class="k">of {{ summary.checkable }} checkable up to date</span></li>
 <li class="{% if summary.vulnerable %}bad{% endif %}"><span class="n">{{ summary.vulnerable }}</span><span class="k">vulnerable</span></li>
 <li class="{% if summary.severity.critical %}bad{% endif %}"><span class="n">{{ summary.severity.critical }}</span><span class="k">critical advisories</span></li>
@@ -38,7 +41,7 @@ Nothing in this report speaks for them.</li>
 {{ m.severity_chip("unrated " ~ summary.severity.unrated, "UNRATED") }}
 </p>
 <table class="grid">
-<caption>Dependency status across every manifest</caption>
+<caption>Dependency status across every manifest{% if summary.lockfiles %} and lockfile{% endif %}</caption>
 <thead><tr><th scope="col">Status</th><th scope="col" class="num">Count</th></tr></thead>
 <tbody>
 <tr><th scope="row">Up to date</th><td class="num">{{ summary.up_to_date }}</td></tr>

@@ -170,6 +170,8 @@ pub(crate) struct View {
     pub version: String,
     /// Caller-supplied banner notes (skips and warnings the console would swallow).
     pub notes: Vec<String>,
+    /// Whether vulnerabilities were looked for.
+    pub scanned: bool,
     pub verified: bool,
     pub summary: SummaryView,
     pub vulnerabilities: Vec<VulnRow>,
@@ -182,6 +184,10 @@ pub(crate) struct View {
 #[derive(Debug, Serialize)]
 pub(crate) struct SummaryView {
     pub manifests: usize,
+    /// How many lockfiles were read, and how many packages they install. They are not
+    /// among [`Self::manifests`], which is what declares a dependency.
+    pub lockfiles: usize,
+    pub installed: usize,
     /// How many manifests contributed no rows because their dependency list could
     /// not be read. The template states it whenever it is nonzero, because a
     /// reader who is not told cannot tell this report from a clean one.
@@ -263,6 +269,9 @@ pub(crate) struct ManifestView {
     pub path: String,
     pub ecosystem: String,
     pub total: usize,
+    /// For a lockfile, how many packages it installs, as words. Its rows are only the
+    /// packages with something to report.
+    pub installed: Option<String>,
     /// Whether the file that *is* this project's dependency list went unread, so
     /// zero rows means nothing was read rather than nothing was declared. Without
     /// it the section prints "This manifest declares no dependencies" and heads
@@ -371,8 +380,9 @@ impl View {
             generated_at,
             version: crate::report::VERSION.to_owned(),
             notes: options.notes.clone(),
+            scanned: options.scanned,
             verified: options.scanned && report.unverified.is_empty(),
-            summary: summary_view(&summary),
+            summary: summary_view(&summary, &report.manifests),
             vulnerabilities: vulnerability_rows(report),
             manifests: manifest_views(report),
             timeline: timeline_rows(report),
@@ -381,9 +391,15 @@ impl View {
     }
 }
 
-fn summary_view(summary: &Summary) -> SummaryView {
+fn summary_view(summary: &Summary, files: &[ManifestResults]) -> SummaryView {
+    let locked: Vec<usize> = files
+        .iter()
+        .filter_map(|file| file.locked_packages)
+        .collect();
     SummaryView {
-        manifests: summary.manifests,
+        manifests: summary.manifests - locked.len(),
+        lockfiles: locked.len(),
+        installed: locked.iter().sum(),
         manifests_unread: summary.manifests_unread,
         total: summary.total,
         checkable: summary.checkable,
@@ -504,6 +520,10 @@ fn manifest_view(manifest: &ManifestResults) -> ManifestView {
         path: manifest.path.display().to_string(),
         ecosystem: manifest.ecosystem.display_name().to_owned(),
         total: manifest.results.len(),
+        installed: manifest.locked_packages.map(|packages| match packages {
+            1 => "1 package installed".to_owned(),
+            n => format!("{n} packages installed"),
+        }),
         dependencies_unread: manifest.dependencies_unread,
         rows: manifest.results.iter().map(dep_row).collect(),
     }

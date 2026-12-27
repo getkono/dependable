@@ -43,6 +43,18 @@ fn report(reports: &[ManifestReport], verdict: &Verdict, base: &Base, repository
         })
         .collect();
     report.accepted.clone_from(&verdict.accepted);
+    report.scan_off = verdict.scan_off;
+    report.policy.clone_from(&verdict.policy);
+    if let Some(policy) = &mut report.policy {
+        let findings = policy
+            .violations
+            .iter_mut()
+            .chain(&mut policy.not_evaluated)
+            .chain(&mut policy.warnings);
+        for finding in findings {
+            finding.manifest = repository.label(&finding.manifest.to_string_lossy()).into();
+        }
+    }
     report
 }
 

@@ -23,7 +23,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> any
         if i > 0 {
             outln!()?;
         }
-        render_one(report)?;
+        render_one(report, verdict)?;
     }
     let summary = Summary::of(reports);
     if summary.manifests > 1 {
@@ -46,10 +46,14 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> any
 /// The one line that says how much of the project the results above cover.
 fn coverage_line(verdict: &Verdict) -> String {
     let coverage = &verdict.coverage;
-    let mut line = format!(
-        "Verified {} against known advisories",
-        counted(coverage.verified(), "package", "packages")
-    );
+    let mut line = if verdict.scan_off {
+        "Vulnerability scanning was off, so nothing was compared with known advisories".to_owned()
+    } else {
+        format!(
+            "Verified {} against known advisories",
+            counted(coverage.verified(), "package", "packages")
+        )
+    };
     let open = coverage.gaps().len();
     if open > 0 {
         let open = format!("{open} NOT verified, listed on stderr");
@@ -59,6 +63,17 @@ fn coverage_line(verdict: &Verdict) -> String {
     let acknowledged = coverage.acknowledged().len();
     if acknowledged > 0 {
         line.push_str(&format!("; {acknowledged} acknowledged as unverified"));
+    }
+    if let Some(policy) = verdict.policy.as_ref().filter(|policy| !policy.passed) {
+        let broken = match policy.violations.len() {
+            0 => "policy NOT evaluated in full, explained on stderr".to_owned(),
+            n => {
+                let broken = counted(n, "violation", "violations");
+                format!("policy NOT met ({broken}), explained on stderr")
+            }
+        };
+        line.push_str("; ");
+        line.push_str(&paint(&broken, Style::new().red().bold()));
     }
     if let Some(data) = &verdict.advisory_data {
         line.push_str(&format!(
@@ -75,7 +90,7 @@ fn coverage_line(verdict: &Verdict) -> String {
     line
 }
 
-fn render_one(report: &ManifestReport) -> std::io::Result<()> {
+fn render_one(report: &ManifestReport, verdict: &Verdict) -> std::io::Result<()> {
     if let Some(packages) = report.locked_packages {
         return render_lockfile(report, packages);
     }
@@ -124,7 +139,10 @@ fn render_one(report: &ManifestReport) -> std::io::Result<()> {
             name,
             current,
             latest,
-            status_cell(result)
+            status_cell(
+                result,
+                verdict.accepted_but_behind(result, report.ecosystem)
+            )
         )?;
     }
     outln!()?;
@@ -145,7 +163,7 @@ fn render_lockfile(report: &ManifestReport, packages: usize) -> std::io::Result<
             "  {} {}  {}{}",
             printable(&result.item.name),
             printable(&current_display(result)),
-            status_cell(result),
+            status_cell(result, None),
             via_note(result)
         )?;
     }
@@ -197,10 +215,14 @@ fn vulnerable_text(result: &CheckResult) -> String {
     format!("{what}: {}{more}", shown.join(", "))
 }
 
-/// The status text, colored when stdout supports it.
-fn status_cell(result: &CheckResult) -> String {
+/// The status text, colored when stdout supports it. `behind` is how far behind a result
+/// is whose advisories are all accepted.
+fn status_cell(result: &CheckResult, behind: Option<DependencyStatus>) -> String {
     let text = match &result.status {
-        DependencyStatus::Vulnerable => vulnerable_text(result),
+        DependencyStatus::Vulnerable => match behind {
+            Some(behind) => format!("{}, {}", vulnerable_text(result), behind.label()),
+            None => vulnerable_text(result),
+        },
         DependencyStatus::Error(msg) => format!("error: {}", printable(msg)),
         // The advisory below says it.
         DependencyStatus::Notice => String::new(),

@@ -38,6 +38,8 @@ use crate::config::{Config, GoConfig, load_config};
 use crate::config::{PolicySource, load_policy};
 use crate::fix;
 use crate::gate::{AdvisoryData, Base, Exceptions, Verdict};
+#[cfg(feature = "report")]
+use crate::gate::{PolicyFinding, PolicyReport};
 use crate::output::list::ProjectReport;
 use crate::output::{self, ManifestReport, errln, outln, paint, path_text, printable};
 
@@ -94,6 +96,30 @@ fn env_concurrency() -> anyhow::Result<Option<usize>> {
     )
 }
 
+/// The settings every command that looks something up shares: the config file's, with the
+/// `DEPENDABLE_*` variables applied. Each command lays its own flags over them, so that a
+/// variable cannot work in one and be ignored in the next.
+///
+/// # Errors
+///
+/// When `DEPENDABLE_CONCURRENCY` holds a value that cannot be understood.
+fn base_settings(cfg: &Config) -> anyhow::Result<Settings> {
+    Ok(Settings {
+        concurrency: env_concurrency()?.unwrap_or(cfg.global.concurrency).max(1),
+        depth: DEFAULT_DEPTH,
+        check_lockfile: cfg.global.lock_file,
+        check_vuln: cfg.vulnerability.enabled && !env_flag("DEPENDABLE_NO_VULN"),
+        licenses: false,
+        vet_upgrades: false,
+        cache: !env_flag("DEPENDABLE_NO_CACHE"),
+        fail_on: FailOn::None,
+        unstable: cfg.global.unstable.into(),
+        registry: cfg.rust.registry.clone(),
+        osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        snapshot: None,
+    })
+}
+
 /// Effective settings for `dependable check`: CLI, then `DEPENDABLE_*`, then config.
 ///
 /// # Errors
@@ -102,52 +128,38 @@ fn env_concurrency() -> anyhow::Result<Option<usize>> {
 /// be understood. Falling through to the config default instead would let a typo in
 /// a workflow (`DEPENDABLE_FAIL_ON: vulnerabilities`) disarm the gate, silently.
 fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Settings> {
-    let env_no_vuln = env_flag("DEPENDABLE_NO_VULN");
-    let env_no_cache = env_flag("DEPENDABLE_NO_CACHE");
-    let env_concurrency = env_concurrency()?;
+    let base = base_settings(cfg)?;
     let env_fail_on = env_override(
         "DEPENDABLE_FAIL_ON",
         FailOn::from_env,
         "a --fail-on level (none, outdated, vulnerable, any)",
     )?;
-
-    // Documented precedence, honoured for every value: CLI, then env, then config.
-    // The old test `args.fail_on != FailOn::None` could not tell an explicit
-    // `--fail-on none` from clap's default, so a config `fail_on` could not be turned
-    // off from the command line at all.
-    let chosen = args.fail_on.or(env_fail_on).or(cfg.global.fail_on);
-    let check_vuln = cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln;
-    let fail_on = chosen.unwrap_or(if check_vuln {
-        FailOn::Vulnerable
-    } else {
-        // Nobody named a gate and the scan it would read is switched off. Saying so is
-        // the whole of what this run can honestly do.
-        errln!(
-            "warning: vulnerability scanning is off, so nothing in this run is verified \
-             and no gate applies"
-        );
-        FailOn::None
-    });
+    let check_vuln = base.check_vuln && !args.no_vuln;
+    let fail_on = match args.fail_on.or(env_fail_on).or(cfg.global.fail_on) {
+        Some(chosen) => chosen,
+        None if check_vuln => FailOn::Vulnerable,
+        None => {
+            // Nobody named a gate and the scan it would read is switched off. Saying so is
+            // the whole of what this run can honestly do.
+            errln!(
+                "warning: vulnerability scanning is off, so nothing in this run is verified \
+                 and no gate applies"
+            );
+            FailOn::None
+        }
+    };
 
     Ok(Settings {
-        concurrency: args
-            .concurrency
-            .or(env_concurrency)
-            .unwrap_or(cfg.global.concurrency)
-            .max(1),
+        concurrency: args.concurrency.unwrap_or(base.concurrency).max(1),
         depth: args.depth,
-        check_lockfile: !args.no_lock_file && cfg.global.lock_file,
+        check_lockfile: base.check_lockfile && !args.no_lock_file,
         check_vuln,
         licenses: policy_requires_licenses(cfg),
-        vet_upgrades: false,
-        cache: !args.no_cache && !env_no_cache,
+        cache: base.cache && !args.no_cache,
         fail_on,
-        unstable: args
-            .unstable
-            .map_or_else(|| cfg.global.unstable.into(), Into::into),
-        registry: cfg.rust.registry.clone(),
-        osv_url: cfg.vulnerability.osv_batch_url.clone(),
+        unstable: args.unstable.map_or(base.unstable, Into::into),
         snapshot: args.snapshot.clone(),
+        ..base
     })
 }
 
@@ -869,6 +881,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         used = engine.checker.advisory_snapshot();
     }
     let mut verdict = Verdict::new(&reports, coverage, &exceptions);
+    verdict.scan_off = !settings.check_vuln;
     if let Some(used) = &used {
         verdict.advisory_data = AdvisoryData::of(used, args.snapshot.is_some());
         if let Some(path) = &args.save_snapshot {
@@ -877,6 +890,20 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         }
     } else if args.save_snapshot.is_some() {
         errln!("warning: nothing was looked up, so no snapshot was saved");
+    }
+    // Before anything is rendered: every output says what the policy decided.
+    #[cfg(feature = "report")]
+    let policy = policy.map(|policy| {
+        let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
+        let outcome = evaluate_policy(&policy, build_report(root, &reports), &verdict, &base);
+        // An empty advisory list from a package nobody could look up reads the same as
+        // one from a clean package.
+        let unscored = policy.requires_cvss() && !verdict.coverage.is_complete();
+        (outcome, unscored)
+    });
+    #[cfg(feature = "report")]
+    if let Some((outcome, unscored)) = &policy {
+        verdict.policy = Some(policy_report(outcome, *unscored));
     }
 
     // An empty selection still owes a machine-readable format a document. A person
@@ -907,41 +934,18 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // OR-ing them is the only composition that cannot downgrade a failure the
     // user explicitly asked for.
     #[cfg(feature = "report")]
-    if let Some(policy) = &policy {
-        let root = args.path.clone().unwrap_or_else(|| PathBuf::from("."));
-        let mut report = build_report(root, &reports);
-        // One decision, made in one place: an accepted advisory is accepted here too.
-        for result in report.manifests.iter_mut().flat_map(|m| &mut m.results) {
-            let package = result.item.name.clone();
-            let accepted = |id: &str| verdict.acceptance(&package, id).is_some();
-            result.advisories.retain(|advisory| !accepted(&advisory.id));
-            result.current_vulnerabilities.retain(|id| !accepted(id));
-        }
-        let mut outcome = crate::report::policy::evaluate(&report, policy);
-        outcome.unmeasured.retain(|missing| {
-            let path = base.label(&missing.manifest.to_string_lossy());
-            !verdict.coverage.acknowledged().iter().any(|(gap, _)| {
-                gap.path == path
-                    && gap
-                        .package
-                        .as_ref()
-                        .is_some_and(|p| p.name == missing.package)
-            })
-        });
-        report_policy(&outcome);
+    if let Some((outcome, unscored)) = &policy {
+        report_policy(outcome);
         if outcome.has_violations() {
             return Ok(ExitCode::from(1));
         }
-        // An empty advisory list from a package nobody could look up reads the same as
-        // one from a clean package.
-        let unscored = policy.requires_cvss() && !verdict.coverage.is_complete();
-        if unscored {
+        if *unscored {
             errln!(
                 "error: `[policy]` gates on advisory severity, but part of this project was \
                  not verified"
             );
         }
-        if unscored || !outcome.unmeasured.is_empty() {
+        if *unscored || !outcome.unmeasured.is_empty() {
             // A finding still outranks what is missing.
             let found = verdict.exit_code(&reports, fail_on) == 1;
             return Ok(ExitCode::from(if found { 1 } else { 2 }));
@@ -959,6 +963,75 @@ fn build_report(root: PathBuf, reports: &[ManifestReport]) -> crate::report::Rep
         report.push(manifest.as_results());
     }
     report
+}
+
+/// Apply `policy` to `report`, leaving out what an exception already covers.
+#[cfg(feature = "report")]
+fn evaluate_policy(
+    policy: &crate::report::policy::Policy,
+    mut report: crate::report::Report,
+    verdict: &Verdict,
+    base: &Base,
+) -> crate::report::policy::PolicyOutcome {
+    // One decision, made in one place: an accepted advisory is accepted here too.
+    for result in report.manifests.iter_mut().flat_map(|m| &mut m.results) {
+        let package = result.item.name.clone();
+        let accepted = |id: &str| verdict.acceptance(&package, id).is_some();
+        result.advisories.retain(|advisory| !accepted(&advisory.id));
+        result.current_vulnerabilities.retain(|id| !accepted(id));
+    }
+    let mut outcome = crate::report::policy::evaluate(&report, policy);
+    outcome.unmeasured.retain(|missing| {
+        let path = base.label(&missing.manifest.to_string_lossy());
+        !verdict.coverage.acknowledged().iter().any(|(gap, _)| {
+            gap.path == path
+                && gap
+                    .package
+                    .as_ref()
+                    .is_some_and(|p| p.name == missing.package)
+        })
+    });
+    outcome
+}
+
+/// `outcome` as the outputs report it. `unscored` is a severity rule applied to a project
+/// that was not verified in full, which is not a pass.
+#[cfg(feature = "report")]
+fn policy_report(outcome: &crate::report::policy::PolicyOutcome, unscored: bool) -> PolicyReport {
+    use crate::report::policy::Level;
+
+    let mut out = PolicyReport {
+        passed: !unscored && !outcome.has_violations() && outcome.unmeasured.is_empty(),
+        evaluated: outcome.evaluated,
+        ..PolicyReport::default()
+    };
+    for finding in &outcome.findings {
+        let to = match finding.level {
+            Level::Violation => &mut out.violations,
+            _ => &mut out.warnings,
+        };
+        to.push(PolicyFinding {
+            rule: finding.rule.token(),
+            package: finding.package.clone(),
+            version: finding.current.clone(),
+            manifest: finding.manifest.clone(),
+            ecosystem: finding.ecosystem,
+            message: finding.explanation(),
+            line: finding.line,
+        });
+    }
+    for missing in &outcome.unmeasured {
+        out.not_evaluated.push(PolicyFinding {
+            rule: missing.rule.token(),
+            package: missing.package.clone(),
+            version: None,
+            manifest: missing.manifest.clone(),
+            ecosystem: missing.ecosystem,
+            message: missing.why.clone(),
+            line: missing.line,
+        });
+    }
+    out
 }
 
 /// Print the policy's findings to **stderr**, always — `--quiet` included.
@@ -1365,18 +1438,11 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
 /// Settings for what `list` looks up: versions and licenses, and no advisories.
 fn list_settings(args: &ListArgs, cfg: &Config) -> anyhow::Result<Settings> {
     Ok(Settings {
-        concurrency: env_concurrency()?.unwrap_or(cfg.global.concurrency).max(1),
         depth: args.depth,
         check_lockfile: !args.no_lock_file,
         check_vuln: false,
         licenses: args.licenses,
-        vet_upgrades: false,
-        cache: !env_flag("DEPENDABLE_NO_CACHE"),
-        fail_on: FailOn::None,
-        unstable: cfg.global.unstable.into(),
-        registry: cfg.rust.registry.clone(),
-        osv_url: cfg.vulnerability.osv_batch_url.clone(),
-        snapshot: None,
+        ..base_settings(cfg)?
     })
 }
 
@@ -1518,7 +1584,7 @@ fn relative_to(root: &Path, manifest: &Path) -> PathBuf {
 pub async fn run_tui(args: TuiArgs) -> anyhow::Result<ExitCode> {
     let project = Project::new(args.path.as_deref(), None);
     let cfg = read_config(args.config.as_deref(), &project)?.config;
-    let settings = tui_settings(&cfg);
+    let settings = base_settings(&cfg)?;
     // No progress bar: the UI draws its own screen.
     let engine = Engine::new(&settings, &cfg, &project, false)?;
 
@@ -1542,25 +1608,6 @@ fn tui_options(args: TuiArgs, cfg: &Config) -> TuiOptions {
             .into_iter()
             .filter(|ecosystem| cfg.ecosystem_enabled(*ecosystem))
             .collect(),
-    }
-}
-
-/// Settings for the UI: the config file's choices, with none of the check-only
-/// flags (there is no `--fail-on` or output format to honor here).
-fn tui_settings(cfg: &Config) -> Settings {
-    Settings {
-        concurrency: cfg.global.concurrency.max(1),
-        depth: DEFAULT_DEPTH,
-        check_lockfile: cfg.global.lock_file,
-        check_vuln: cfg.vulnerability.enabled,
-        licenses: false,
-        vet_upgrades: false,
-        cache: true,
-        fail_on: FailOn::None,
-        unstable: cfg.global.unstable.into(),
-        registry: cfg.rust.registry.clone(),
-        osv_url: cfg.vulnerability.osv_batch_url.clone(),
-        snapshot: None,
     }
 }
 
@@ -1604,24 +1651,17 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     let Loaded {
         config: cfg, base, ..
     } = read_config(args.config.as_deref(), &project)?;
+    let base_settings = base_settings(&cfg)?;
     let settings = Settings {
-        concurrency: args.concurrency.unwrap_or(cfg.global.concurrency).max(1),
+        concurrency: args.concurrency.unwrap_or(base_settings.concurrency).max(1),
         depth: args.depth,
-        check_lockfile: cfg.global.lock_file,
-        // A vulnerable-but-current dependency is exactly the one worth upgrading, and
-        // `fix.rs` has always had a `Vulnerable` arm — it was simply unreachable.
-        check_vuln: cfg.vulnerability.enabled && !args.no_vuln,
-        licenses: false,
+        // A vulnerable-but-current dependency is exactly the one worth upgrading.
+        check_vuln: base_settings.check_vuln && !args.no_vuln,
         vet_upgrades: true,
         // `fix` writes to the user's manifests, so it must be able to refuse a cached
-        // answer. Without this it decided what to write from an hour-old cache with no
-        // way to bypass it.
-        cache: !args.no_cache && !env_flag("DEPENDABLE_NO_CACHE"),
-        fail_on: FailOn::None,
-        unstable: cfg.global.unstable.into(),
-        registry: cfg.rust.registry.clone(),
-        osv_url: cfg.vulnerability.osv_batch_url.clone(),
-        snapshot: None,
+        // answer.
+        cache: base_settings.cache && !args.no_cache,
+        ..base_settings
     };
     let ecosystems = requested_ecosystems(&args.ecosystem);
     let mut found = collect_manifests(
@@ -1840,38 +1880,18 @@ fn fix_outcome(coverage: &Coverage) -> ExitCode {
 #[cfg(feature = "report")]
 const TEMPLATE_DIR: &str = "dependable-templates";
 
-/// Effective settings for `dependable report`.
-///
-/// A focused resolver beside [`resolve_check_settings`] rather than a coercion of
-/// `ReportArgs` into [`CheckArgs`]: `report` deliberately has no `--fail-on`,
-/// `--unstable`, `--format`, or `--ecosystem`, and inventing values for them
-/// would be worse than twenty honest lines.
+/// Effective settings for `dependable report`, which has no gate: it exits 0 whatever it
+/// finds, because gating a build is `check`'s job.
 #[cfg(feature = "report")]
 fn resolve_report_settings(
     args: &crate::cli::ReportArgs,
     cfg: &Config,
 ) -> anyhow::Result<Settings> {
-    // The same value-sensitive reading `check` uses: `DEPENDABLE_NO_VULN=0` keeps the
-    // scan on here too, rather than disabling it because the variable merely exists.
-    let env_no_vuln = env_flag("DEPENDABLE_NO_VULN");
-    let env_no_cache = env_flag("DEPENDABLE_NO_CACHE");
-    let env_concurrency = env_concurrency()?;
-
+    let base = base_settings(cfg)?;
     Ok(Settings {
-        concurrency: env_concurrency.unwrap_or(cfg.global.concurrency).max(1),
         depth: args.depth,
-        check_lockfile: cfg.global.lock_file,
-        check_vuln: cfg.vulnerability.enabled && !args.no_vuln && !env_no_vuln,
-        licenses: false,
-        vet_upgrades: false,
-        cache: !env_no_cache,
-        // Reserved and unwired: a report exits 0 whatever it finds. Gating a
-        // build is `check`'s job, and exit 1 belongs to the policy engine.
-        fail_on: FailOn::None,
-        unstable: cfg.global.unstable.into(),
-        registry: cfg.rust.registry.clone(),
-        osv_url: cfg.vulnerability.osv_batch_url.clone(),
-        snapshot: None,
+        check_vuln: base.check_vuln && !args.no_vuln,
+        ..base
     })
 }
 
@@ -2072,12 +2092,6 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     }
 
     let mut notes: Vec<String> = Vec::new();
-    if !settings.check_vuln {
-        notes.push(
-            "Vulnerability scanning was disabled for this run, so the advisory sections are empty."
-                .to_owned(),
-        );
-    }
 
     let engine = Engine::new(&settings, &cfg, &project, !args.quiet)?;
     let mut report = crate::report::Report::new(root.clone());
@@ -2101,7 +2115,8 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
             )
             // Structural, not a note: `--quiet` suppresses the notes below, and a
             // report that omits this is indistinguishable from a clean one.
-            .with_dependencies_unread(result.dependencies_unread),
+            .with_dependencies_unread(result.dependencies_unread)
+            .with_locked_packages(result.locked_packages),
         );
     }
     for manifest in &checked.skipped {
@@ -2118,6 +2133,11 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         options = options.with_override(name, source);
     }
     // Never suppressed by `--quiet`: without these the document reads as a clean one.
+    if !settings.check_vuln {
+        options = options.with_note(
+            "Vulnerability scanning was disabled for this run, so the advisory sections are empty.",
+        );
+    }
     for line in verdict.lines() {
         errln!("{line}");
         options = options.with_note(line);

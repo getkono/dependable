@@ -1212,6 +1212,136 @@ fn a_vulnerable_package_nobody_declared_fails_the_run_and_names_its_path() {
     );
 }
 
+/// `middle`, declared, is behind; `deep`, declared too, has an accepted advisory and
+/// `newest` as its newest release.
+fn accepted_project(name: &str, newest: &str) -> (TempDir, PathBuf, PathBuf) {
+    let (tmp, dir) = workdir(name);
+    fs::create_dir(dir.join(".git")).unwrap();
+    let mut versions = vec!["1.0.0", newest];
+    versions.dedup();
+    let base = registry(vec![(
+        "/deep".to_string(),
+        packument("deep", &versions, newest),
+    )]);
+    let config = write_config(&dir, &base);
+    let accept = "[[accept]]\nadvisory = \"GHSA-deep\"\npackage = \"deep\"\n\
+                  reason = \"not reachable\"\nexpires = \"2999-01-01\"\n";
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}\n{accept}")).unwrap();
+    fs::write(
+        dir.join("package.json"),
+        r#"{"name":"app","dependencies":{"deep":"1.0.0"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app","dependencies":{"deep":"1.0.0"}},
+            "node_modules/deep":{"version":"1.0.0","resolved":"https://registry.npmjs.org/deep/-/deep-1.0.0.tgz"}}}"#,
+    )
+    .unwrap();
+    (tmp, dir, config)
+}
+
+#[test]
+fn an_accepted_advisory_does_not_excuse_being_outdated() {
+    let (_tmp, dir, config) = accepted_project("gate_accepted_outdated", "3.0.0");
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert!(stdout.contains("GHSA-deep, "), "{stdout}");
+    let args = ["--fail-on", "outdated", "--annotations", "always"];
+    let (_, stderr, code) = outcome(&check(&dir, &config, &args));
+    assert_eq!(code, 1, "{stderr}");
+    assert!(
+        stderr.contains("::warning ")
+            && stderr.contains("latest is 3.0.0 (its advisories are accepted)"),
+        "{stderr}"
+    );
+
+    let (_tmp, dir, config) = accepted_project("gate_accepted_current", "1.0.0");
+    let (stdout, stderr, code) = outcome(&check(&dir, &config, &["--fail-on", "outdated"]));
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}
+
+/// Switching the scan off is a choice, so it fails nothing, but no output may then read as
+/// if vulnerabilities had been looked for.
+#[test]
+fn nothing_claims_a_scan_that_was_switched_off() {
+    let (_tmp, dir, config) = nested_project("gate_scan_off");
+    let run = |args: &[&str]| {
+        let (stdout, stderr, code) = outcome(&check(&dir, &config, args));
+        assert_eq!(code, 0, "{stdout}{stderr}");
+        (stdout, stderr)
+    };
+    let (stdout, _) = run(&["--no-vuln", "--format", "json"]);
+    let document: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(document["coverage"]["complete"], false, "{stdout}");
+    assert_eq!(document["coverage"]["vulnerabilities_scanned"], false);
+    let (stdout, _) = run(&["--no-vuln", "--format", "text"]);
+    assert!(stdout.contains("UNVERIFIED scanning-off - -"), "{stdout}");
+    let (stdout, _) = run(&["--no-vuln"]);
+    assert!(
+        stdout.contains("Vulnerability scanning was off"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains("against known advisories"), "{stdout}");
+    #[cfg(feature = "report")]
+    {
+        let notified = |stdout: &str| -> serde_json::Value {
+            let log: serde_json::Value = serde_json::from_str(stdout).unwrap();
+            log["runs"][0]["invocations"].clone()
+        };
+        let (stdout, _) = run(&["--no-vuln", "--format", "sarif"]);
+        let said = &notified(&stdout)[0]["toolConfigurationNotifications"][0];
+        let text = said["message"]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("scanning was off"), "{stdout}");
+        let (stdout, _, _) = outcome(&check(&dir, &config, &["--format", "sarif"]));
+        assert!(notified(&stdout).is_null(), "{stdout}");
+    }
+}
+
+#[test]
+fn no_gate_applies_is_said_only_when_none_was_chosen() {
+    let (_tmp, dir, config) = nested_project("gate_message");
+    let said = |args: &[&str]| {
+        let (_, stderr, _) = outcome(&check(&dir, &config, args));
+        stderr.contains("no gate applies")
+    };
+    assert!(said(&["--no-vuln"]));
+    for chosen in ["any", "outdated", "none"] {
+        assert!(!said(&["--no-vuln", "--fail-on", chosen]), "{chosen}");
+    }
+}
+
+/// The documented variables mean the same in every command that looks something up.
+#[test]
+fn every_command_reads_the_same_variables() {
+    let (_tmp, dir, config) = nested_project("gate_env");
+    let mut commands = vec!["check", "list", "fix"];
+    if cfg!(feature = "report") {
+        commands.push("report");
+    }
+    for subcommand in commands {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+        command
+            .arg(subcommand)
+            .arg(&dir)
+            .arg("--config")
+            .arg(&config);
+        if subcommand == "list" {
+            command.arg("--licenses");
+        }
+        command
+            .env("DEPENDABLE_CONCURRENCY", "many")
+            .env("HOME", &dir);
+        let (_, stderr, code) = outcome(&command.output().unwrap());
+        assert_eq!(code, 2, "{subcommand}: {stderr}");
+        assert!(
+            stderr.contains("DEPENDABLE_CONCURRENCY"),
+            "{subcommand}: {stderr}"
+        );
+    }
+}
+
 /// The reader of either stream may leave early. The verdict is still the run's own.
 #[test]
 fn a_closed_pipe_does_not_change_the_verdict() {

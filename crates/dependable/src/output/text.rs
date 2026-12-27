@@ -1,10 +1,13 @@
 //! Machine-readable text output: one line per dependency.
 
-use super::{ManifestReport, current_display, latest_display, notices, printable, via_note};
+use super::{
+    ManifestReport, current_display, latest_display, notices, path_text, printable, via_note,
+};
 use crate::gate::Verdict;
 
 /// Render each dependency as `STATUS name current latest manifest [ids]`, then each thing
-/// that was not verified as `UNVERIFIED reason package path`.
+/// that was not verified as `UNVERIFIED reason package path`, then each policy finding as
+/// `POLICY-VIOLATION rule package path`.
 ///
 /// # Errors
 /// When stdout cannot be written.
@@ -54,6 +57,25 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 .map_or_else(|| "-".to_owned(), |p| printable(&p.name)),
             printable(&gap.path)
         )?;
+    }
+    if verdict.scan_off {
+        outln!("UNVERIFIED scanning-off - -")?;
+    }
+    if let Some(policy) = &verdict.policy {
+        for (tag, findings) in [
+            ("POLICY-VIOLATION", &policy.violations),
+            ("POLICY-NOT-EVALUATED", &policy.not_evaluated),
+            ("POLICY-WARNING", &policy.warnings),
+        ] {
+            for finding in findings {
+                outln!(
+                    "{tag} {} {} {}",
+                    finding.rule,
+                    printable(&finding.package),
+                    path_text(&finding.manifest)
+                )?;
+            }
+        }
     }
     Ok(())
 }

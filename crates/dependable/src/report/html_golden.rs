@@ -1,7 +1,7 @@
 //! Golden HTML documents.
 //!
-//! Three fixtures pin the whole rendered document byte-for-byte: the full report,
-//! the empty one, and a single-ecosystem one. Between them they cover every
+//! Four fixtures pin the whole rendered document byte-for-byte: the full report,
+//! the empty one, a single-ecosystem one, and one with lockfiles. Between them they cover every
 //! section, every empty state, and all three shapes of the ecosystem pie —
 //! several slices, one slice (which must be a `<circle>`, because a 360° arc
 //! draws nothing), and none at all (no `<svg>`).
@@ -13,7 +13,7 @@
 //! ```
 //!
 //! The crate version is substituted with `0.0.0-test` before comparing, so a
-//! release bump does not rewrite three files. The *timestamp* is deliberately not
+//! release bump does not rewrite four files. The *timestamp* is deliberately not
 //! substituted: the fixtures use [`Report::at`] with a fixed instant, so the
 //! golden pins the literal string and proves the stamping path works.
 
@@ -302,9 +302,47 @@ fn a_single_ecosystem_report_matches_the_golden() {
     assert_golden("single_ecosystem", &html);
 }
 
+/// A manifest, a lockfile with one vulnerable package, and one with nothing to report.
+#[test]
+fn a_lockfile_report_matches_the_golden() {
+    let npm = items(
+        ManifestKind::PackageJson,
+        "{\"dependencies\":{\"left-pad\":\"1.3.0\",\"deep\":\"1.0.0\"}}",
+    );
+    let declared = CheckResult::new(npm[0].clone(), DependencyStatus::UpToDate);
+    let mut deep = CheckResult::new(npm[1].clone(), DependencyStatus::Vulnerable);
+    deep.current_vulnerabilities = vec!["GHSA-deep".to_owned()];
+    let mut report = Report::at(PathBuf::from("."), fixed_time());
+    for (path, results, packages) in [
+        ("package.json", vec![declared], None),
+        ("package-lock.json", vec![deep], Some(412)),
+        ("web/package-lock.json", Vec::new(), Some(1)),
+    ] {
+        report.push(
+            ManifestResults::new(PathBuf::from(path), Ecosystem::Npm, results)
+                .with_locked_packages(packages),
+        );
+    }
+
+    let html = render(&report, &HtmlOptions::new()).expect("render");
+
+    assert!(html.contains("(412 packages installed)"), "{html}");
+    assert!(html.contains("(1 package installed)"), "{html}");
+    assert!(!html.contains("declares no dependencies"), "{html}");
+    assert!(!html.contains("(0 dependencies)"), "{html}");
+    let manifests = "<span class=\"n\">1</span><span class=\"k\">manifests</span>";
+    assert!(html.contains(manifests), "{html}");
+    assert_golden("lockfile", &html);
+
+    let mut options = HtmlOptions::new();
+    options.scanned = false;
+    let html = render(&report, &options).expect("render");
+    assert!(html.contains("vulnerability scanning was off"), "{html}");
+}
+
 #[test]
 fn the_goldens_load_nothing_over_the_network() {
-    for name in ["full", "empty", "single_ecosystem"] {
+    for name in ["full", "empty", "single_ecosystem", "lockfile"] {
         let html = std::fs::read_to_string(golden_path(name)).expect("read the golden");
         for vector in ["<script", "<link", "<img", "<iframe", "@import", "url("] {
             assert!(

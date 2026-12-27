@@ -5,13 +5,16 @@ use dependable_fetch::osv::Advisory;
 use serde::Serialize;
 
 use super::{ManifestReport, Summary, current_display};
-use crate::gate::{Accepted, AdvisoryData, Verdict};
+use crate::gate::{Accepted, AdvisoryData, PolicyReport, Verdict};
 use dependable_fetch::core::Gap;
 
 #[derive(Serialize)]
 struct Output<'a> {
     summary: SummaryDto,
     coverage: CoverageDto<'a>,
+    /// What `[policy]` decided. Absent when no policy applied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy: Option<&'a PolicyReport>,
     /// Which advisory data was used; the same hash means the same data.
     #[serde(skip_serializing_if = "Option::is_none")]
     advisory_data: Option<&'a AdvisoryData>,
@@ -31,10 +34,13 @@ struct LockfileDto {
 }
 
 /// What the run verified and what it did not. `complete` is false whenever anything is
-/// unverified and unacknowledged, whatever `results` says.
+/// unverified and unacknowledged, or vulnerability scanning was off, whatever `results`
+/// says.
 #[derive(Serialize)]
 struct CoverageDto<'a> {
     complete: bool,
+    /// Whether vulnerabilities were looked for at all.
+    vulnerabilities_scanned: bool,
     verified_packages: usize,
     unverified: Vec<GapDto<'a>>,
     acknowledged: Vec<GapDto<'a>>,
@@ -214,7 +220,8 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             manifests_unread: summary.manifests_unread,
         },
         coverage: CoverageDto {
-            complete: verdict.coverage.is_complete(),
+            complete: verdict.coverage.is_complete() && !verdict.scan_off,
+            vulnerabilities_scanned: !verdict.scan_off,
             verified_packages: verdict.coverage.verified(),
             unverified: verdict
                 .coverage
@@ -229,6 +236,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 .map(|(gap, reason)| gap_dto(gap, Some(reason)))
                 .collect(),
         },
+        policy: verdict.policy.as_ref(),
         advisory_data: verdict.advisory_data.as_ref(),
         accepted: &verdict.accepted,
         lockfiles: reports
