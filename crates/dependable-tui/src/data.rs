@@ -61,6 +61,7 @@ pub fn discover_enabled(
         .map(|gap| described(&gap.path, gap))
         .collect();
     let mut used = HashSet::new();
+    let listed: HashSet<PathBuf> = found.manifests.iter().map(|m| real(m)).collect();
 
     for manifest in found.manifests {
         let Some(kind) = ManifestKind::detect(&manifest) else {
@@ -73,14 +74,14 @@ pub fn discover_enabled(
         // A lockfile that is present but unusable is the state a user can act
         // on, and it used to be indistinguishable from having none.
         for notice in dependable_fetch::lockfile_notices(&manifest, kind) {
-            notices.push(notice.to_string());
+            notices.push(format!("{}: {}", spelled(&notice.path), notice.reason));
         }
 
         // A Cargo workspace is reached through any of its members, which would
         // otherwise produce one identical graph per member.
         match build_project_graph(&manifest, &WorkspaceGraphOptions::default()) {
             Ok(built) => {
-                notices.extend(left_out(&manifest, kind));
+                notices.extend(left_out(&manifest, kind, &listed));
                 projects.push(Project {
                     label: label_for(root, &manifest),
                     manifest,
@@ -91,7 +92,7 @@ pub fn discover_enabled(
                 });
             }
             Err(error) => {
-                notices.push(format!("skipped {}: {error}", manifest.display()));
+                notices.push(format!("skipped {}: {error}", spelled(&manifest)));
             }
         }
     }
@@ -103,7 +104,7 @@ pub fn discover_enabled(
         if on && !used.contains(&real(lockfile)) {
             notices.push(format!(
                 "{}: no project here uses this lockfile, so what it installs is not shown",
-                lockfile.display()
+                spelled(lockfile)
             ));
         }
     }
@@ -120,6 +121,17 @@ fn real(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// `path` as a gap spells it: `/` separators on every platform. Two notices about one file
+/// are the same line only when both spell it alike.
+fn spelled(path: &Path) -> String {
+    let path = path.display().to_string();
+    if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path
+    }
+}
+
 /// `gap` as a line to read, about the file at `path`.
 fn described(path: &str, gap: &Gap) -> String {
     match &gap.package {
@@ -129,9 +141,10 @@ fn described(path: &str, gap: &Gap) -> String {
 }
 
 /// What `manifest` declares that is not in its graph, which is built from whatever could
-/// be read and does not say what could not.
-fn left_out(manifest: &Path, kind: ManifestKind) -> Vec<String> {
-    let path = manifest.display().to_string();
+/// be read and does not say what could not. A requirements file it installs as well is left
+/// out unless it is one of the manifests `listed`, which are read on their own.
+fn left_out(manifest: &Path, kind: ManifestKind, listed: &HashSet<PathBuf>) -> Vec<String> {
+    let path = spelled(manifest);
     let content = match std::fs::read_to_string(manifest) {
         Ok(content) => content,
         Err(error) => return vec![format!("{path}: could not be read: {error}")],
@@ -154,7 +167,12 @@ fn left_out(manifest: &Path, kind: ManifestKind) -> Vec<String> {
         .notices
         .iter()
         .map(|notice| format!("{path}: {notice}"));
-    notices.chain(gaps).collect()
+    let included = parsed
+        .includes
+        .iter()
+        .filter(|name| !listed.contains(&real(&manifest.with_file_name(name))))
+        .map(|name| format!("{path}: also installs what {name} lists, which is not shown"));
+    notices.chain(gaps).chain(included).collect()
 }
 
 /// Collapse projects that resolved to the same graph roots, which is what every
@@ -377,6 +395,34 @@ mod tests {
         assert_eq!(about("g:b"), 1, "{notices:?}");
         // This parser reports what it left out as a gap, and in no notice.
         assert_eq!(about("pyproject.toml"), 1, "{notices:?}");
+    }
+
+    #[test]
+    fn a_requirements_file_that_is_only_included_is_said_and_a_listed_one_is_not() {
+        let dir = tree(&[
+            (
+                "pip/requirements.txt",
+                "-r other/base.in\n-r requirements-dev.txt\n-r gone.txt\n",
+            ),
+            ("pip/other/base.in", "flask==1.0\n"),
+            ("pip/requirements-dev.txt", "pytest==8.0.0\n"),
+            (
+                "tools/pyproject.toml",
+                "[project]\nname = \"p\"\ndynamic = [\"dependencies\"]\n\
+                 [tool.setuptools.dynamic]\ndependencies = { file = \"deps.in\" }\n",
+            ),
+            ("tools/deps.in", "django==3.0\n"),
+        ]);
+        let (_, notices) = discover_projects(dir.path(), 9);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        for (manifest, included) in [
+            ("pip/requirements.txt: ", " other/base.in "),
+            ("pip/requirements.txt: ", " gone.txt "),
+            ("tools/pyproject.toml: ", " deps.in "),
+        ] {
+            let said = |n: &&String| n.contains(manifest) && n.contains(included);
+            assert_eq!(notices.iter().filter(said).count(), 1, "{notices:?}");
+        }
     }
 
     #[test]
