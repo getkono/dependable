@@ -17,6 +17,7 @@ use std::time::{Duration, SystemTime};
 use dependable_core::lockfiles::python_name;
 use dependable_core::parsers::go_mod::STDLIB;
 use dependable_core::parsers::package_json::{Catalogs, parse_with_catalogs};
+use dependable_core::semver::composer::full_version;
 use dependable_core::semver::python::Constraint;
 use dependable_core::semver::{Offered, evaluate, has_native_rules};
 use dependable_core::{
@@ -521,14 +522,19 @@ type LockCache = Arc<Mutex<HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Resolv
 /// pin. `None` for a range, whose resolution this run never saw.
 ///
 /// It is spelled as declared, which need not be semver: a Maven `1.87` is as exact as a
-/// `1.87.0`. This says which release to look up, not that it can be compared.
+/// `1.87.0`. This says which release to look up, not that it can be compared. A Composer
+/// pin is written out in full: `1.0` is `1.0.0` to Composer, and OSV puts it before that.
 ///
 /// A pin counts even where the registry no longer lists it. A release pulled for being
 /// malicious is exactly the one worth asking about, and it is the one that is missing.
 fn exact_version(item: &Item, ecosystem: Ecosystem) -> Option<String> {
-    item.locked_version
-        .clone()
-        .or_else(|| exact_declared_version(&item.version_constraint, ecosystem).map(str::to_owned))
+    item.locked_version.clone().or_else(|| {
+        let declared = exact_declared_version(&item.version_constraint, ecosystem)?;
+        match ecosystem {
+            Ecosystem::Php => full_version(declared),
+            _ => Some(declared.to_owned()),
+        }
+    })
 }
 
 /// What the lockfile and the registry configuration say about each result, by index.

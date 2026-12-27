@@ -6,7 +6,7 @@ mod support;
 
 use std::sync::Arc;
 
-use dependable_fetch::core::GapKind;
+use dependable_fetch::core::{Gap, GapKind};
 use dependable_fetch::{
     Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, HexFetcher, JsrFetcher,
     ManifestKind, NpmFetcher, NuGetFetcher, PackageSource, PackagistFetcher, PubDevFetcher,
@@ -359,6 +359,57 @@ async fn check_composer_json_with_lockfile() {
         .unwrap();
     assert_eq!(monolog.item.locked_version.as_deref(), Some("2.0.0"));
     assert_eq!(monolog.status, DependencyStatus::UpdateAvailable);
+}
+
+/// Composer reads a bare version as that release alone, and `1.0` as `1.0.0`. OSV does not:
+/// asked about `1.0`, it misses what was introduced in `1.0.0`.
+#[tokio::test]
+async fn a_bare_composer_version_is_a_pin() {
+    let server = MockServer::start().await;
+    let known = support::ranged("GHSA-php", "Packagist", "acme/old", "1.1.0", &["1.0.0"]);
+    support::mount(&server, &[known]).await;
+    Mock::given(method("GET"))
+        .and(path("/p2/acme/old.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"{"packages":{"acme/old":[
+                {"version":"1.2.0","abandoned":"acme/new"},
+                {"version":"1.0.1","abandoned":"acme/new"},
+                {"version":"1.0.0","abandoned":"acme/new"}]}}"#,
+        ))
+        .mount(&server)
+        .await;
+    let client = build_client().unwrap();
+    let checker = Checker::builder()
+        .http_client(client.clone())
+        .registry(
+            Ecosystem::Php,
+            Arc::new(PackagistFetcher::with_registry(client, server.uri())),
+        )
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .disk_cache(false)
+        .build()
+        .unwrap();
+    for pin in ["1.0.0", "1.0", "v1.0", "1", "=1.0"] {
+        let manifest = format!(r#"{{"require": {{"acme/old": "{pin}"}}}}"#);
+        let check = checker
+            .check_manifest(ManifestKind::ComposerJson, &manifest, None)
+            .await
+            .unwrap();
+        let [old] = check.results.as_slice() else {
+            panic!("{pin}: {:?}", check.results);
+        };
+        assert_eq!(old.latest_compatible.as_deref(), Some("1.0.0"), "{pin}");
+        assert_eq!(old.latest_available.as_deref(), Some("1.2.0"), "{pin}");
+        assert_eq!(
+            old.withdrawn.as_deref(),
+            Some("abandoned: use acme/new"),
+            "{pin}"
+        );
+        assert_eq!(old.current_vulnerabilities, ["GHSA-php"], "{pin}");
+        let inexact = |gap: &Gap| gap.kind == GapKind::NoExactVersion;
+        assert!(!check.coverage.gaps().iter().any(inexact), "{pin}");
+        assert_eq!(check.coverage.verified(), 1, "{pin}");
+    }
 }
 
 #[tokio::test]
