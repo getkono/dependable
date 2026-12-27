@@ -570,7 +570,6 @@ impl Base {
     }
 
     /// The file a ledger path names.
-    #[cfg(feature = "report")]
     #[must_use]
     pub fn locate(&self, label: &str) -> PathBuf {
         self.0

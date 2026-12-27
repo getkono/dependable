@@ -34,7 +34,7 @@ directory there that cannot be listed is a gap, and so is a target of more than 
 directories, where the search stops. A link that leads nowhere is not.
 
 A lockfile that was switched off is a gap for each file, since what it installs was not
-checked.
+checked. It stands in for the gap each manifest it governs would have for having none.
 
 In a Gradle catalog, a library without a version of its own is listed and is a gap. So is each
 `[plugins]` entry: plugins run in the build, but the Plugin Portal they come from is not
@@ -43,8 +43,9 @@ dependencies inside a `<profile>`, follow the same rule.
 
 .NET, Maven, Gradle, Deno and `requirements.txt` have no lockfile that is read here. A manifest
 of theirs that installs anything is a `partial-tree` gap, because its transitive dependencies
-were never seen, however exact its own versions are. A manifest that installs nothing is not,
-and neither is one whose unreadable lockfile is a gap already. The gap is about what judges
+were never seen, however exact its own versions are. So is a Cargo, npm, Python, PHP, Dart or
+Elixir manifest that no lockfile covers. A manifest that installs nothing is not, and neither is
+one whose unreadable lockfile is a gap already. The gap is about what judges
 those dependencies, so `--no-vuln` leaves it out unless `allowed_licenses` is set.
 
 A .NET reference without a version takes the one in the nearest `Directory.Packages.props`

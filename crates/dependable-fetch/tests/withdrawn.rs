@@ -110,7 +110,7 @@ async fn a_yanked_crate_is_named_and_never_offered() {
     let tool = find(&check, "tool");
     assert_eq!(tool.withdrawn.as_deref(), Some("yanked"));
     assert_eq!(tool.latest_available.as_deref(), Some("1.0.1"));
-    assert!(check.coverage.is_complete());
+    assert_eq!(gaps(&check), [UNLISTED]);
 }
 
 #[tokio::test]
@@ -133,7 +133,7 @@ async fn an_npm_deprecation_and_an_unpublished_version_are_told_apart() {
     let check = check(&server, &[("package.json", manifest)]).await;
     let why = find(&check, "old").withdrawn.as_deref();
     assert_eq!(why, Some("deprecated: use new"));
-    assert_eq!(gaps(&check), [(GapKind::NotInRegistry, "pulled")]);
+    assert_eq!(gaps(&check), [UNLISTED, (GapKind::NotInRegistry, "pulled")]);
 }
 
 #[tokio::test]
@@ -359,7 +359,7 @@ async fn a_catalog_dependency_is_checked_at_the_version_its_workspace_states() {
     let check = check(&server, &files).await;
     let react = find(&check, "react");
     assert_eq!(react.latest_available.as_deref(), Some("19.0.0"));
-    assert_eq!(gaps(&check), []);
+    assert_eq!(gaps(&check), [UNLISTED]);
 }
 
 fn release(requires_python: &str) -> serde_json::Value {
@@ -415,7 +415,8 @@ async fn a_python_build_requirement_is_checked_at_what_a_build_would_install() {
     let check = check(&server, &[("pyproject.toml", manifest)]).await;
     let tool = find(&check, "tool");
     assert_eq!(tool.item.locked_version.as_deref(), Some("1.9"));
-    assert_eq!(gaps(&check), []);
+    // What it brings in is still not known.
+    assert_eq!(gaps(&check), [UNLISTED]);
 }
 
 /// Several manifests checked at once still ask for a shared package once.
@@ -431,7 +432,7 @@ async fn manifests_checked_together_share_their_requests() {
     assert!(
         checks
             .iter()
-            .all(|c| c.as_ref().unwrap().coverage.is_complete())
+            .all(|c| gaps(c.as_ref().unwrap()) == [UNLISTED])
     );
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.iter().filter(|r| r.url.path() == "/a").count(), 1);
@@ -555,7 +556,7 @@ async fn an_unpublished_npm_package_is_not_in_the_registry() {
         .await;
     let manifest = r#"{"name":"a","dependencies":{"gone":"1.0.0"}}"#;
     let found = check(&server, &[("package.json", manifest)]).await;
-    assert_eq!(gaps(&found), [(GapKind::NotInRegistry, "gone")]);
+    assert_eq!(gaps(&found), [UNLISTED, (GapKind::NotInRegistry, "gone")]);
 
     let fetcher = NpmFetcher::with_registry(build_client().unwrap(), server.uri());
     let error = fetcher.fetch_metadata("gone").await.unwrap_err();

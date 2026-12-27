@@ -121,9 +121,12 @@ pub(crate) fn project_lock_with(
         }
         ManifestKind::PackageJson | ManifestKind::PyprojectToml => search.by_directory(),
         _ => {
-            let Some((path, lock_kind)) = locate_lockfile(manifest, kind) else {
+            let absolute = search.dir.join(manifest.file_name().unwrap_or_default());
+            let Some((path, lock_kind)) = locate_lockfile(&absolute, kind) else {
                 return Ok(None);
             };
+            let above = path.parent().unwrap_or(&search.dir);
+            let path = search.spelled(above, lock_kind.file_name());
             let lock = read(&path, lock_kind)?;
             Ok(Some(ProjectLock {
                 path,

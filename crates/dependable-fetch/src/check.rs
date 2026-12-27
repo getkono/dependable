@@ -36,12 +36,12 @@ use crate::cache::{
     DISK_CACHE_TTL, DiskCache, MetadataCache, VersionsCache, WorkspaceCache, metadata_cache,
     versions_cache, workspace_cache,
 };
-use crate::discover::label;
+use crate::discover::{label, locate_lockfile};
 use crate::error::FetchError;
 use moka::future::Cache;
 
 use crate::go_work::GoWork;
-use crate::lock::{ProjectLock, project_lock_with, read_lock, unpublished};
+use crate::lock::{ProjectLock, Reader, project_lock_with, read_lock, unpublished};
 use crate::osv::{Answer, OsvClient, OsvQuery, Snapshot};
 use crate::registries::go_proxy::NEXT_MAJOR;
 use crate::registries::{
@@ -502,6 +502,8 @@ struct Origin {
     /// A lockfile is there and could not be used. That one gap covers every package
     /// whose version it would have settled.
     lock_unusable: bool,
+    /// A lockfile is there and was switched off, which is a gap already.
+    lock_ignored: bool,
     /// The `go.work` that builds this module.
     go_work: Option<GoWork>,
     /// What this `package.json` takes with `catalog:`.
@@ -1342,6 +1344,20 @@ impl Checker {
                 None
             }
         };
+        let ignored = self
+            .ignores_lockfiles(kind)
+            .then(|| {
+                let read = |path: &Path, kind: LockfileKind| self.cached_lock(path, kind);
+                governing_lockfile(path, kind, &manifest, &read)
+            })
+            .flatten();
+        if let Some(ignored) = &ignored {
+            let why = "this lockfile was ignored, since reading lockfiles is switched off, so \
+                       what it installs was not checked";
+            coverage.record(
+                Gap::new(GapKind::PartialTree, label(ignored), why).in_ecosystem(kind.ecosystem()),
+            );
+        }
         // Unreadable and malformed lockfiles are recorded where they are read. What is
         // left is a format nothing here reads, and a dependency list that is missing.
         for notice in crate::discover::lockfile_notices(path, kind) {
@@ -1382,6 +1398,7 @@ impl Checker {
             manifest: label(path),
             coverage,
             lock_unusable,
+            lock_ignored: ignored.is_some(),
             go_work,
             catalogs,
         };
@@ -1455,7 +1472,7 @@ impl Checker {
         kind: ManifestKind,
         manifest: &str,
     ) -> Result<Option<LockInput>, Box<Gap>> {
-        if !self.read_lockfiles && !kind.lockfiles().iter().any(|l| l.is_dependency_source()) {
+        if self.ignores_lockfiles(kind) {
             return Ok(None);
         }
         let read = |path: &Path, kind: LockfileKind| self.cached_lock(path, kind);
@@ -1469,6 +1486,12 @@ impl Checker {
             .flatten()
             .and_then(|content| lockfile_items(project.kind, &content));
         Ok(Some(LockInput { project, pins }))
+    }
+
+    /// Whether the lockfiles of `kind` are switched off. See
+    /// [`read_lockfile`](Self::read_lockfile).
+    fn ignores_lockfiles(&self, kind: ManifestKind) -> bool {
+        !self.read_lockfiles && !kind.lockfiles().iter().any(|l| l.is_dependency_source())
     }
 
     /// Read a lockfile once for all the manifests it governs, and again if it changes.
@@ -1821,6 +1844,7 @@ impl Checker {
             manifest: manifest_label,
             mut coverage,
             lock_unusable,
+            lock_ignored,
             go_work,
             catalogs,
         } = origin;
@@ -1970,7 +1994,9 @@ impl Checker {
         // With scanning and licenses both off, nothing misses a package a manifest leaves
         // out.
         if (self.osv.is_some() || self.licenses)
+            && lockfile_path.is_none()
             && !lock_unusable
+            && !lock_ignored
             && let Some(why) = unlisted_tree(kind)
             && installs_something(kind, &parsed.items)
         {
@@ -2756,8 +2782,31 @@ fn take_newest_to_build_with(results: &mut [CheckResult]) {
     }
 }
 
-/// Why a manifest of this kind never shows everything that is installed: no lockfile of its
-/// ecosystem is read. `None` for the other kinds.
+/// The lockfile that would govern the manifest at `path`, for naming one that is not read.
+/// One that is broken, or leaves the project out, is still named.
+fn governing_lockfile(
+    path: &Path,
+    kind: ManifestKind,
+    manifest: &str,
+    read: Reader<'_>,
+) -> Option<PathBuf> {
+    match project_lock_with(path, kind, manifest, read) {
+        Ok(found) => found.map(|found| found.path),
+        Err(_) => {
+            let dir = match path.parent()? {
+                dir if dir.as_os_str().is_empty() => Path::new("."),
+                dir => dir,
+            };
+            // Absolute, since the search goes up from it.
+            let absolute = std::fs::canonicalize(dir).ok()?.join(path.file_name()?);
+            locate_lockfile(&absolute, kind).map(|(path, _)| path)
+        }
+    }
+}
+
+/// Why a manifest of this kind does not show everything that is installed where no lockfile
+/// was read for it. `None` for a kind that lists it all, or whose missing lockfile is
+/// reported elsewhere.
 fn unlisted_tree(kind: ManifestKind) -> Option<&'static str> {
     match kind {
         ManifestKind::Csproj
@@ -2769,6 +2818,15 @@ fn unlisted_tree(kind: ManifestKind) -> Option<&'static str> {
         ManifestKind::RequirementsTxt => Some(
             "does not say whether it also lists what its packages depend on, so anything else \
              they bring in was not checked",
+        ),
+        ManifestKind::CargoToml
+        | ManifestKind::PackageJson
+        | ManifestKind::PyprojectToml
+        | ManifestKind::ComposerJson
+        | ManifestKind::PubspecYaml
+        | ManifestKind::MixExs => Some(
+            "no lockfile that is read here covers it, so the packages its dependencies bring in \
+             were not checked",
         ),
         _ => None,
     }
@@ -3802,6 +3860,8 @@ impl CheckerBuilder {
     /// SwiftPM's `Package.resolved`, see [`LockfileKind::is_dependency_source`] —
     /// is read regardless: switching it off would report the project as depending
     /// on nothing rather than as having no locked versions.
+    ///
+    /// One that is not read is a [`GapKind::PartialTree`] naming it.
     pub fn read_lockfiles(mut self, enabled: bool) -> Self {
         self.read_lockfiles = enabled;
         self
