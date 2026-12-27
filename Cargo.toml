@@ -26,7 +26,7 @@ dependable-core = { version = "0.2.0", path = "crates/dependable-core" }
 dependable-fetch = { version = "0.2.0", path = "crates/dependable-fetch" }
 dependable-tui = { version = "0.2.0", path = "crates/dependable-tui" }
 # --- dependable-core (pure) ---
-toml_edit = "0.22"
+toml_edit = "0.25"
 roxmltree = "0.20"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
