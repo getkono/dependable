@@ -1,5 +1,8 @@
 //! `dependable` — check dependency versions and known vulnerabilities.
 
+// They panic when the reader closes the pipe. `output::outln` and `output::errln` do not.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser};
@@ -43,7 +46,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("error: {err:#}");
+            output::errln!("error: {}", output::printable_lines(&format!("{err:#}")));
             ExitCode::from(2)
         }
     }
@@ -69,7 +72,10 @@ fn interactive() -> bool {
 fn usage() -> ExitCode {
     // Stderr, not stdout: this is the "you did not say what to do" path, and
     // anything reading our stdout must not receive a help screen as data.
-    eprint!("{}", Cli::command().render_long_help());
+    output::errln!(
+        "{}",
+        Cli::command().render_long_help().to_string().trim_end()
+    );
     ExitCode::from(2)
 }
 

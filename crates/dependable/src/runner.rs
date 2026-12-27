@@ -39,7 +39,7 @@ use crate::config::{PolicySource, load_policy};
 use crate::fix;
 use crate::gate::{AdvisoryData, Base, Exceptions, Verdict};
 use crate::output::list::ProjectReport;
-use crate::output::{self, ManifestReport, paint, printable};
+use crate::output::{self, ManifestReport, errln, outln, paint, path_text, printable};
 
 /// Effective settings after layering CLI flags over env vars over config.
 struct Settings {
@@ -122,7 +122,7 @@ fn resolve_check_settings(args: &CheckArgs, cfg: &Config) -> anyhow::Result<Sett
     } else {
         // Nobody named a gate and the scan it would read is switched off. Saying so is
         // the whole of what this run can honestly do.
-        eprintln!(
+        errln!(
             "warning: vulnerability scanning is off, so nothing in this run is verified \
              and no gate applies"
         );
@@ -383,7 +383,7 @@ fn describe(
     let (kind, detail) = match outcome {
         Ok(check) => {
             for warning in &check.warnings {
-                eprintln!("warning: {} — {}", path.display(), printable(warning));
+                errln!("warning: {} — {}", path_text(path), printable(warning));
             }
             let report = ManifestReport {
                 path: path.to_path_buf(),
@@ -399,9 +399,9 @@ fn describe(
             return (Some(report), coverage, check.includes);
         }
         Err(CheckError::UnsupportedEcosystem(eco)) => {
-            eprintln!(
+            errln!(
                 "skipping {}: {} is not enabled or not yet supported",
-                path.display(),
+                path_text(path),
                 eco.display_name()
             );
             return (None, Coverage::new(), Vec::new());
@@ -527,7 +527,7 @@ impl Engine {
                     continue;
                 };
                 for warning in &check.warnings {
-                    eprintln!("warning: {} — {}", path.display(), printable(warning));
+                    errln!("warning: {} — {}", path_text(path), printable(warning));
                 }
                 let mut results = check.results;
                 results.retain(|row| {
@@ -637,7 +637,7 @@ fn report_lockfile_notices(manifest: &Path) -> bool {
     };
     let mut unread = false;
     for notice in dependable_fetch::lockfile_notices(manifest, kind) {
-        eprintln!("warning: {notice}");
+        errln!("warning: {}", printable(&notice.to_string()));
         unread |= notice.dependency_list_unread;
     }
     unread
@@ -684,8 +684,9 @@ fn progress_sink() -> Arc<dyn Fn(ProgressEvent) + Send + Sync> {
 /// Accepted rather than rejected so an existing config keeps loading, and named out loud
 /// because a file saying `include_ghsa = false` now means the opposite of what it says.
 fn warn_include_ghsa(setting: &str) {
-    eprintln!(
-        "warning: {setting} is deprecated and has no effect; GHSA advisories are always included"
+    errln!(
+        "warning: {} is deprecated and has no effect; GHSA advisories are always included",
+        printable(setting)
     );
 }
 
@@ -875,7 +876,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
                 .with_context(|| format!("writing {}", path.display()))?;
         }
     } else if args.save_snapshot.is_some() {
-        eprintln!("warning: nothing was looked up, so no snapshot was saved");
+        errln!("warning: nothing was looked up, so no snapshot was saved");
     }
 
     // An empty selection still owes a machine-readable format a document. A person
@@ -892,7 +893,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
     // On stderr whatever the format, and under `--quiet`: what was not verified is the
     // reason a run fails, and an exit code nothing explains gets switched off.
     for line in verdict.lines() {
-        eprintln!("{line}");
+        errln!("{line}");
     }
     // Before the policy gate, so annotations are printed whether or not policy
     // short-circuits the run. `emit` returns `()` and never `Result`, so no
@@ -935,7 +936,7 @@ pub async fn run_check(args: CheckArgs) -> anyhow::Result<ExitCode> {
         // one from a clean package.
         let unscored = policy.requires_cvss() && !verdict.coverage.is_complete();
         if unscored {
-            eprintln!(
+            errln!(
                 "error: `[policy]` gates on advisory severity, but part of this project was \
                  not verified"
             );
@@ -970,27 +971,27 @@ fn report_policy(outcome: &crate::report::policy::PolicyOutcome) {
     use crate::report::policy::Level;
 
     for note in &outcome.notes {
-        eprintln!("policy: {note}");
+        errln!("policy: {}", printable(note));
     }
     for finding in &outcome.findings {
         let level = match finding.level {
             Level::Violation => "policy violation",
             _ => "policy warning",
         };
-        eprintln!("{level}: {}", finding.message());
+        errln!("{level}: {}", printable(&finding.message()));
     }
     for missing in &outcome.unmeasured {
-        eprintln!(
+        errln!(
             "error: policy not evaluated: {} ({}): {}",
-            output::printable(&missing.package),
-            missing.manifest.display(),
-            missing.why
+            printable(&missing.package),
+            path_text(&missing.manifest),
+            printable(&missing.why)
         );
     }
     let violations = outcome.violation_count();
     if violations > 0 {
         let plural = if violations == 1 { "" } else { "s" };
-        eprintln!(
+        errln!(
             "policy: {violations} violation{plural} across {} dependencies",
             outcome.evaluated
         );
@@ -1075,7 +1076,7 @@ fn resolve_policy(config: Option<&Path>) -> anyhow::Result<Option<crate::report:
     // The kill switch, mirroring `DEPENDABLE_NO_VULN`: read by value, so `=0`, `=false`
     // and the empty string an unset workflow expression expands to leave the policy on.
     if env_flag("DEPENDABLE_NO_POLICY") {
-        eprintln!("warning: DEPENDABLE_NO_POLICY is set, so `[policy]` was not applied");
+        errln!("warning: DEPENDABLE_NO_POLICY is set, so `[policy]` was not applied");
         return Ok(None);
     }
 
@@ -1157,9 +1158,9 @@ fn env_override<T>(
 #[cfg(not(feature = "report"))]
 fn warn_policy_ignored(config: &Path) {
     if crate::config::has_policy_table(config) {
-        eprintln!(
+        errln!(
             "warning: {} declares `[policy]`, but this build has no `report` feature; the policy is not enforced",
-            config.display()
+            path_text(config)
         );
     }
 }
@@ -1219,7 +1220,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
     for gap in &gaps {
         if gap.kind != GapKind::UnsupportedFormat {
             incomplete |= gap.kind != GapKind::DepthLimit;
-            eprintln!(
+            errln!(
                 "warning: {}: {}",
                 printable(&gap.path),
                 printable(&gap.detail)
@@ -1251,7 +1252,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         let content = match std::fs::read_to_string(manifest) {
             Ok(content) => content,
             Err(e) => {
-                eprintln!("error: reading {}: {e}", manifest.display());
+                errln!("error: reading {}: {e}", path_text(manifest));
                 incomplete = true;
                 continue;
             }
@@ -1259,15 +1260,20 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         let mut parsed = match parse(kind, &content) {
             Ok(parsed) => parsed,
             Err(ParseError::Unsupported(_)) => {
-                eprintln!(
+                errln!(
                     "skipping {}: {} is not yet supported",
-                    manifest.display(),
+                    path_text(manifest),
                     kind.ecosystem().display_name()
                 );
                 continue;
             }
             Err(e) => {
-                eprintln!("error: parsing {}: {e}", manifest.display());
+                // The message quotes the file.
+                errln!(
+                    "error: parsing {}: {}",
+                    path_text(manifest),
+                    printable(&e.to_string())
+                );
                 incomplete = true;
                 continue;
             }
@@ -1278,7 +1284,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
         // chose, and no machine-readable document changes shape — the same place
         // `check` puts a manifest-level warning.
         for notice in &parsed.notices {
-            eprintln!("warning: {} — {notice}", manifest.display());
+            errln!("warning: {} — {}", path_text(manifest), printable(notice));
         }
 
         // A member writing `dep.workspace = true` states no version of its own; the
@@ -1304,7 +1310,7 @@ pub async fn run_list(args: ListArgs) -> anyhow::Result<ExitCode> {
             &mut parsed.items,
         )
         .unwrap_or_else(|why| {
-            eprintln!("warning: {}", printable(&why));
+            errln!("warning: {}", printable(&why));
             incomplete = true;
             None
         });
@@ -1569,7 +1575,7 @@ pub fn run_tree(args: TreeArgs) -> anyhow::Result<ExitCode> {
 
     let built = build_workspace_graph(root, &opts).context("building the dependency graph")?;
     if built.source == GraphSource::Manifests {
-        eprintln!(
+        errln!(
             "warning: no Cargo.lock found — showing a shallow tree of direct \
              dependencies only. Run `cargo generate-lockfile` for the full \
              resolved graph."
@@ -1686,18 +1692,18 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
         if !args.dry_run {
             fix::commit(plan)?;
         }
-        println!(
+        outln!(
             "{}{}",
-            paint(&plan.path.display().to_string(), Style::new().bold()),
+            paint(&path_text(&plan.path), Style::new().bold()),
             if args.dry_run { " (dry run)" } else { "" }
-        );
+        )?;
         for record in &plan.records {
-            println!(
+            outln!(
                 "  {} {} → {}",
-                paint(&record.name, Style::new().cyan()),
-                paint(&record.from, Style::new().dimmed()),
-                paint(&record.to, Style::new().green())
-            );
+                paint(&printable(&record.name), Style::new().cyan()),
+                paint(&printable(&record.from), Style::new().dimmed()),
+                paint(&printable(&record.to), Style::new().green())
+            )?;
             total += 1;
         }
     }
@@ -1709,7 +1715,7 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
     let left_alone = declined + inherited;
     let failed = fix_failures(&coverage);
     if total == 0 && left_alone == 0 && unchecked == 0 && unread == 0 && failed == 0 {
-        println!("Everything is already up to date.");
+        outln!("Everything is already up to date.")?;
     } else if total == 0 {
         // "Everything is already up to date" is only true when nothing was left
         // behind and everything was looked at. Saying it over an update this run
@@ -1764,13 +1770,13 @@ pub async fn run_fix(args: FixArgs) -> anyhow::Result<ExitCode> {
             Some((last, rest)) => format!("{}, and {last}", rest.join(", ")),
             None => unreachable!("a run that rewrote nothing names at least one reason"),
         };
-        println!("Nothing to rewrite. {why}; see the notes on stderr.");
+        outln!("Nothing to rewrite. {why}; see the notes on stderr.")?;
     } else if !args.dry_run {
-        println!(
+        outln!(
             "\nUpdated {total} dependenc{}. Lockfiles are unchanged: run your package manager to \
              update them.",
             if total == 1 { "y" } else { "ies" }
-        );
+        )?;
     }
     Ok(fix_outcome(&coverage))
 }
@@ -1816,7 +1822,7 @@ fn fix_outcome(coverage: &Coverage) -> ExitCode {
             .as_ref()
             .map(|package| format!("{}: ", printable(&package.name)))
             .unwrap_or_default();
-        eprintln!(
+        errln!(
             "error: {}: {package}{}",
             printable(&gap.path),
             printable(&gap.detail)
@@ -1904,12 +1910,12 @@ fn report_inherited_skips(manifest: &Path, report: &ManifestReport) -> usize {
     if names.is_empty() {
         return 0;
     }
-    eprintln!(
+    errln!(
         "note: {} inherits {} from the workspace; upgrade {} in {}",
-        manifest.display(),
-        names.join(", "),
+        path_text(manifest),
+        printable(&names.join(", ")),
         if names.len() == 1 { "it" } else { "them" },
-        root.display()
+        path_text(root)
     );
     names.len()
 }
@@ -1934,11 +1940,12 @@ fn report_declined_fixes(manifest: &Path, declined: &[fix::Declined]) {
             Some(target) => format!("{target} is available"),
             None => "an update was reported".to_string(),
         };
-        eprintln!(
-            "note: left {} = {} alone in {}: {available}, but {}",
-            item.name,
-            item.constraint,
-            manifest.display(),
+        errln!(
+            "note: left {} = {} alone in {}: {}, but {}",
+            printable(&item.name),
+            printable(&item.constraint),
+            path_text(manifest),
+            printable(&available),
             item.reason.explain()
         );
     }
@@ -2027,8 +2034,6 @@ fn load_template_overrides(root: &Path) -> anyhow::Result<BTreeMap<String, Strin
 /// override is unknown or malformed, or the output file cannot be written.
 #[cfg(feature = "report")]
 pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode> {
-    use std::io::Write;
-
     let project = Project::new(args.path.as_deref(), args.manifest.as_deref());
     let Loaded {
         config: cfg, base, ..
@@ -2114,7 +2119,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
     }
     // Never suppressed by `--quiet`: without these the document reads as a clean one.
     for line in verdict.lines() {
-        eprintln!("{line}");
+        errln!("{line}");
         options = options.with_note(line);
     }
     // A report is frequently the only artifact a reviewer sees, so a warning that
@@ -2134,12 +2139,10 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
         Some(path) => {
             std::fs::write(&path, document.as_bytes())
                 .with_context(|| format!("writing the report to {}", path.display()))?;
-            eprintln!("wrote {}", path.display());
+            errln!("wrote {}", path_text(&path));
         }
         None => {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            out.write_all(document.as_bytes())
+            output::write_stdout(format_args!("{document}"))
                 .context("writing the report to stdout")?;
         }
     }
@@ -2150,7 +2153,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
 #[cfg(feature = "report")]
 fn no_document(verdict: &Verdict) -> ExitCode {
     for line in verdict.lines() {
-        eprintln!("{line}");
+        errln!("{line}");
     }
     if verdict.coverage.is_complete() {
         ExitCode::SUCCESS
@@ -2240,7 +2243,7 @@ fn collect_manifests(
         enabled(ecosystem) && requested(ecosystem)
     });
     for notice in &found.notices {
-        eprintln!("warning: {notice}");
+        errln!("warning: {}", printable(&notice.to_string()));
     }
     let root_is_empty = found.root_is_empty;
     let mut gaps = found.gaps;
@@ -2261,7 +2264,7 @@ fn collect_manifests(
             .cloned()
             .collect();
         if kept.is_empty() {
-            eprintln!("{}", no_ecosystem_match(ecosystems, &found, depth));
+            errln!("{}", no_ecosystem_match(ecosystems, &found, depth));
         }
         found = kept;
     }
@@ -2386,7 +2389,7 @@ fn ecosystem_names(ecosystems: &[Ecosystem]) -> String {
 /// use. An empty folder and a glob that matched nothing are gaps, reported as such.
 fn report_no_manifests(ecosystems: &[Ecosystem]) {
     if ecosystems.is_empty() {
-        eprintln!("No supported manifests found.");
+        errln!("No supported manifests found.");
     }
 }
 

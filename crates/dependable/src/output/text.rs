@@ -7,7 +7,7 @@ use crate::gate::Verdict;
 /// that was not verified as `UNVERIFIED reason package path`.
 ///
 /// # Errors
-/// Never fails; returns `Result` to match the renderer signature.
+/// When stdout cannot be written.
 pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<()> {
     for report in reports {
         let manifest = super::shown(&report.path);
@@ -15,7 +15,10 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             let ids = if result.current_vulnerabilities.is_empty() {
                 String::new()
             } else {
-                format!("  [{}]", result.current_vulnerabilities.join(","))
+                format!(
+                    "  [{}]",
+                    printable(&result.current_vulnerabilities.join(","))
+                )
             };
             let notices = notices(result);
             let notices = if notices.is_empty() {
@@ -23,7 +26,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             } else {
                 format!("  [{}]", notices.join(","))
             };
-            println!(
+            outln!(
                 "{:<8} {} {} {} {}{}{}{}",
                 result.status.token(),
                 printable(&result.item.name),
@@ -33,7 +36,7 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
                 ids,
                 notices,
                 via_note(result)
-            );
+            )?;
         }
     }
     let coverage = &verdict.coverage;
@@ -43,14 +46,14 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
         .iter()
         .map(|(gap, _)| ("ACKNOWLEDGED", gap));
     for (tag, gap) in open.chain(acknowledged) {
-        println!(
+        outln!(
             "{tag} {} {} {}",
             gap.kind.token(),
             gap.package
                 .as_ref()
                 .map_or_else(|| "-".to_owned(), |p| printable(&p.name)),
             printable(&gap.path)
-        );
+        )?;
     }
     Ok(())
 }

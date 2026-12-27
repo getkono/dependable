@@ -326,6 +326,47 @@ fn json_output_stays_machine_readable_while_findings_go_to_stderr() {
     assert!(stderr.contains("denied_packages"), "stderr: {stderr}");
 }
 
+#[test]
+fn a_policy_message_cannot_control_the_terminal_or_the_runner() {
+    let hostile = r"evil\n::stop-commands::t\u001b[31m";
+    let (tmp, config) = config(
+        "policy_hostile",
+        &format!(
+            "[policy]\ndenied_packages = [{{ name = \"{hostile}\" }}]\n\
+             minimum_versions = [{{ name = \"{hostile}\", min_version = \"2\" }}]\n"
+        ),
+    );
+    let project = tmp.path().join("project");
+    fs::create_dir(&project).expect("create the project");
+    fs::write(
+        project.join("package.json"),
+        format!("{{\"dependencies\": {{\"{hostile}\": \"git+https://git.example/x.git\"}}}}"),
+    )
+    .expect("write the manifest");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["check", "--no-vuln", "--config"])
+        .arg(&config)
+        .arg(&project)
+        .env_remove("DEPENDABLE_NO_POLICY")
+        .env_remove("DEPENDABLE_FAIL_ON")
+        .output()
+        .expect("run dependable");
+    let stderr = stderr(&output);
+    assert_eq!(code(&output), 1, "{stderr}");
+    assert!(
+        stderr.contains("policy violation: denied_packages"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("policy not evaluated"), "{stderr}");
+    assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+    assert!(
+        !stderr
+            .lines()
+            .any(|line| line.trim_start().starts_with("::")),
+        "{stderr}"
+    );
+}
+
 /// Serve `documents`, given as `(path, body)`, and 404 for anything else. Returns the
 /// address and the paths asked for.
 fn registry(

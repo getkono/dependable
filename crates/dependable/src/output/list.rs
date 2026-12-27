@@ -14,7 +14,7 @@ use owo_colors::Style;
 use serde::Serialize;
 
 use crate::cli::Format;
-use crate::output::{kind_annotation, paint, posix};
+use crate::output::{kind_annotation, paint, path_text, posix, printable};
 
 /// The identifier of the JSON document's shape. Consumers can pin on it; any
 /// incompatible change to the shape takes a new version.
@@ -91,16 +91,11 @@ impl ProjectReport {
 /// Propagates serialization / IO errors from the chosen renderer.
 pub fn render(format: Format, reports: &[ProjectReport], root: &Path) -> anyhow::Result<()> {
     match format {
-        Format::Table => {
-            table(reports);
-            Ok(())
-        }
-        Format::Json => json(reports, root),
-        Format::Text => {
-            text(reports);
-            Ok(())
-        }
+        Format::Table => table(reports)?,
+        Format::Json => json(reports, root)?,
+        Format::Text => text(reports)?,
     }
+    Ok(())
 }
 
 /// Human-readable output: a header per project, then one line per dependency.
@@ -108,28 +103,29 @@ pub fn render(format: Format, reports: &[ProjectReport], root: &Path) -> anyhow:
 /// On a terminal the names and constraints are padded into columns, which is what makes
 /// the listing readable where color is off. Anywhere else each line keeps single spaces,
 /// so what `grep` and scripts match does not depend on the other dependencies.
-fn table(reports: &[ProjectReport]) {
+fn table(reports: &[ProjectReport]) -> std::io::Result<()> {
     let align = std::io::stdout().is_terminal();
     for (index, report) in reports.iter().enumerate() {
         if index > 0 {
-            println!();
+            outln!()?;
         }
-        println!("{}", heading(report));
+        outln!("{}", heading(report))?;
         let columns = if align {
             Columns::of(&report.items)
         } else {
             Columns::default()
         };
         for (i, item) in report.items.iter().enumerate() {
-            println!("{}", dependency_line(report, i, item, &columns));
+            outln!("{}", dependency_line(report, i, item, &columns))?;
             if let Some(features) = report.features.get(&i)
                 && !features.is_empty()
             {
-                let features = format!("features: {}", features.join(", "));
-                println!("      {}", paint(&features, Style::new().dimmed()));
+                let features = printable(&format!("features: {}", features.join(", ")));
+                outln!("      {}", paint(&features, Style::new().dimmed()))?;
             }
         }
     }
+    Ok(())
 }
 
 /// `path — name v1.0.0 — Rust [workspace] (3 dependencies)`.
@@ -137,9 +133,10 @@ fn heading(report: &ProjectReport) -> String {
     let named = Style::new().cyan().bold();
     let identity = match (&report.name, &report.version) {
         (Some(name), Some(version)) => {
-            format!("{} — ", paint(&format!("{name} v{version}"), named))
+            let identity = printable(&format!("{name} v{version}"));
+            format!("{} — ", paint(&identity, named))
         }
-        (Some(name), None) => format!("{} — ", paint(name, named)),
+        (Some(name), None) => format!("{} — ", paint(&printable(name), named)),
         (None, _) => String::new(),
     };
     let role = match report.role {
@@ -160,7 +157,7 @@ fn heading(report: &ProjectReport) -> String {
     };
     format!(
         "{} — {identity}{}{role} {scope}",
-        paint(&report.relative.display().to_string(), Style::new().bold()),
+        paint(&path_text(&report.relative), Style::new().bold()),
         report.ecosystem.display_name(),
     )
 }
@@ -175,7 +172,9 @@ struct Columns {
 impl Columns {
     fn of(items: &[Item]) -> Self {
         let widest = |cell: fn(&Item) -> &str| {
-            let widths = items.iter().map(|item| cell(item).chars().count());
+            let widths = items
+                .iter()
+                .map(|item| printable(cell(item)).chars().count());
             widths.max().unwrap_or(0)
         };
         Self {
@@ -187,23 +186,24 @@ impl Columns {
 
 /// One dependency: its name, its constraint, then whatever else there is to say.
 fn dependency_line(report: &ProjectReport, i: usize, item: &Item, columns: &Columns) -> String {
-    let constraint = blank_as_dash(&item.version_constraint);
+    let name = printable(&item.name);
+    let constraint = printable(blank_as_dash(&item.version_constraint));
     let notes = [
         (locked_note(item), Style::new().green()),
         (annotation(item).to_owned(), annotation_style(item)),
         (license_note(report, i), Style::new().magenta()),
     ];
     // Padding goes outside the styled text, so escapes are never counted as width.
-    let mut line = format!("  {}", paint(&item.name, Style::new().cyan()));
-    line.push_str(&padding(&item.name, columns.name));
+    let mut line = format!("  {}", paint(&name, Style::new().cyan()));
+    line.push_str(&padding(&name, columns.name));
     line.push(' ');
-    line.push_str(constraint);
+    line.push_str(&constraint);
     if notes.iter().any(|(note, _)| !note.is_empty()) {
-        line.push_str(&padding(constraint, columns.constraint));
+        line.push_str(&padding(&constraint, columns.constraint));
     }
     for (note, style) in notes {
         if !note.is_empty() {
-            line.push_str(&paint(&note, style));
+            line.push_str(&paint(&printable(&note), style));
         }
     }
     line
@@ -232,25 +232,27 @@ fn annotation_style(item: &Item) -> Style {
 /// (a sentinel is also a string a real package could hold). The fact is carried by
 /// the warning on stderr, which every `--format` prints, and by `--format json`'s
 /// `dependencies_unread` and `summary.manifests_unread`. The README says the same.
-fn text(reports: &[ProjectReport]) {
+fn text(reports: &[ProjectReport]) -> std::io::Result<()> {
     for report in reports {
-        let label = report.label();
-        let manifest = posix(&report.relative);
+        // Escaped, so no field can hold a tab or a line break and split its record.
+        let label = printable(&report.label());
+        let manifest = printable(&posix(&report.relative));
         for (i, item) in report.items.iter().enumerate() {
             // The license is emitted unconditionally, so every record keeps the
             // same arity whether or not `--licenses` was passed.
-            println!(
+            outln!(
                 "{label}\t{}\t{manifest}\t{}\t{}\t{}\t{}\t{}\t{}",
                 report.ecosystem.display_name(),
-                item.name,
-                blank_as_dash(&item.version_constraint),
+                printable(&item.name),
+                printable(blank_as_dash(&item.version_constraint)),
                 item.kind.token(),
                 source_token(item.source),
-                item.locked_version.as_deref().unwrap_or("—"),
-                report.licenses.get(&i).map_or("—", String::as_str),
-            );
+                printable(item.locked_version.as_deref().unwrap_or("—")),
+                printable(report.licenses.get(&i).map_or("—", String::as_str)),
+            )?;
         }
     }
+    Ok(())
 }
 
 /// The inventory as a single JSON document.
@@ -310,7 +312,7 @@ fn json(reports: &[ProjectReport], root: &Path) -> anyhow::Result<()> {
         },
         projects,
     };
-    println!("{}", serde_json::to_string_pretty(&output)?);
+    outln!("{}", serde_json::to_string_pretty(&output)?)?;
     Ok(())
 }
 

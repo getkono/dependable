@@ -12,6 +12,43 @@ use owo_colors::{OwoColorize, Stream, Style};
 use crate::cli::CheckFormat;
 use crate::gate::{Base, Verdict};
 
+/// `println!` that a reader which stopped reading does not turn into a panic: see
+/// [`write_stdout`]. Gives a `Result`, for a disk that is full.
+macro_rules! outln {
+    () => {
+        $crate::output::write_stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+pub(crate) use outln;
+
+/// `eprintln!` that gives up quietly. There is nowhere left to say that stderr is gone.
+macro_rules! errln {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+pub(crate) use errln;
+
+/// Write to stdout. A pipe its reader closed (`| head -1`) takes no more, and that is not
+/// a failure: the command still has its own result to give, and `check` its verdict.
+///
+/// # Errors
+/// Any other write failure.
+pub fn write_stdout(text: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout().lock();
+    // Flushed, because what is still buffered when the process exits fails unseen.
+    match stdout.write_fmt(text).and_then(|()| stdout.flush()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        written => written,
+    }
+}
+
 pub mod github;
 pub mod json;
 pub mod list;
@@ -209,6 +246,31 @@ pub fn printable(text: &str) -> String {
             escaped.into_iter().flatten().chain(plain)
         })
         .collect()
+}
+
+/// [`printable`], for an error that is meant to span lines, as a TOML one does. A line that
+/// a GitHub runner would take for a workflow command is prefixed so that it is not one.
+#[must_use]
+pub fn printable_lines(text: &str) -> String {
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let guard = if line.trim_start().starts_with("::") {
+                "| "
+            } else {
+                ""
+            };
+            format!("{guard}{}", printable(line))
+        })
+        .collect();
+    lines.join("\n")
+}
+
+/// A path for a person to read, with every control character escaped. A file name can hold
+/// a newline.
+#[must_use]
+pub fn path_text(path: &Path) -> String {
+    printable(&path.to_string_lossy())
 }
 
 /// `text` in `style` where stdout can show it, and `text` alone where it cannot.

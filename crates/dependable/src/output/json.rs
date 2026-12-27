@@ -243,6 +243,6 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             .collect(),
         results,
     };
-    println!("{}", serde_json::to_string_pretty(&output)?);
+    outln!("{}", serde_json::to_string_pretty(&output)?)?;
     Ok(())
 }

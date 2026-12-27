@@ -13,7 +13,7 @@ use crate::gate::Verdict;
 /// Render all reports as tables, with a combined totals line for multi-manifest runs.
 ///
 /// # Errors
-/// Never fails; returns `Result` to match the renderer signature.
+/// When stdout cannot be written.
 pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> anyhow::Result<()> {
     // `--quiet` means "only the exit code matters" (CI use): print nothing.
     if quiet {
@@ -21,25 +21,25 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict, quiet: bool) -> any
     }
     for (i, report) in reports.iter().enumerate() {
         if i > 0 {
-            println!();
+            outln!()?;
         }
-        render_one(report);
+        render_one(report)?;
     }
     let summary = Summary::of(reports);
     if summary.manifests > 1 {
-        println!();
+        outln!()?;
         // The scope of the rollup, said out loud: how many manifests it spans and
         // how many distinct packages they actually depend on. The totals that
         // follow stay per-declaration, because that is what there is to act on.
-        print!(
-            "Overall ({}, {}) — ",
+        outln!(
+            "Overall ({}, {}) — {}",
             counted(summary.manifests, "manifest", "manifests"),
-            counted(summary.unique_packages, "unique package", "unique packages")
-        );
-        print_totals(&summary);
+            counted(summary.unique_packages, "unique package", "unique packages"),
+            totals(&summary)
+        )?;
     }
-    println!();
-    println!("{}", coverage_line(verdict));
+    outln!()?;
+    outln!("{}", coverage_line(verdict))?;
     Ok(())
 }
 
@@ -75,7 +75,7 @@ fn coverage_line(verdict: &Verdict) -> String {
     line
 }
 
-fn render_one(report: &ManifestReport) {
+fn render_one(report: &ManifestReport) -> std::io::Result<()> {
     if let Some(packages) = report.locked_packages {
         return render_lockfile(report, packages);
     }
@@ -89,12 +89,12 @@ fn render_one(report: &ManifestReport) {
     } else {
         format!("{count} dependenc{}", if count == 1 { "y" } else { "ies" })
     };
-    println!(
+    outln!(
         "{} — {} ({scope})",
-        paint(&super::shown(&report.path), Style::new().bold()),
+        paint(&printable(&super::shown(&report.path)), Style::new().bold()),
         report.ecosystem.display_name(),
-    );
-    println!();
+    )?;
+    outln!()?;
 
     let rows: Vec<(String, String, String, &CheckResult)> = report
         .results
@@ -117,38 +117,39 @@ fn render_one(report: &ManifestReport) {
         "{:<wp$}  {:<wc$}  {:<wl$}  Status",
         "Package", "Current", "Latest"
     );
-    println!("{}", paint(&header, Style::new().bold()));
+    outln!("{}", paint(&header, Style::new().bold()))?;
     for (name, current, latest, result) in &rows {
-        println!(
+        outln!(
             "{:<wp$}  {:<wc$}  {:<wl$}  {}",
             name,
             current,
             latest,
             status_cell(result)
-        );
+        )?;
     }
-    println!();
-    print_totals(&Summary::of(std::slice::from_ref(report)));
+    outln!()?;
+    outln!("{}", totals(&Summary::of(std::slice::from_ref(report))))
 }
 
 /// A lockfile's rows are only its vulnerable packages, so the heading says how many
 /// were looked at and each row says what pulls the package in.
-fn render_lockfile(report: &ManifestReport, packages: usize) {
-    println!(
+fn render_lockfile(report: &ManifestReport, packages: usize) -> std::io::Result<()> {
+    outln!(
         "{} — {} ({} installed)",
-        paint(&super::shown(&report.path), Style::new().bold()),
+        paint(&printable(&super::shown(&report.path)), Style::new().bold()),
         report.ecosystem.display_name(),
         counted(packages, "package", "packages"),
-    );
+    )?;
     for result in &report.results {
-        println!(
+        outln!(
             "  {} {}  {}{}",
             printable(&result.item.name),
             printable(&current_display(result)),
             status_cell(result),
             via_note(result)
-        );
+        )?;
     }
+    Ok(())
 }
 
 /// The Package cell: the name, followed by its kind's label.
@@ -237,7 +238,7 @@ fn counted(count: usize, singular: &str, plural: &str) -> String {
     }
 }
 
-fn print_totals(summary: &Summary) {
+fn totals(summary: &Summary) -> String {
     let mut parts = Vec::new();
     if summary.up_to_date > 0 {
         parts.push(format!("{} up to date", summary.up_to_date));
@@ -270,5 +271,5 @@ fn print_totals(summary: &Summary) {
     if parts.is_empty() {
         parts.push("nothing to check".to_string());
     }
-    println!("Totals: {}", parts.join(" · "));
+    format!("Totals: {}", parts.join(" · "))
 }

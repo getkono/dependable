@@ -20,10 +20,10 @@ pub fn render(
     base: &Base,
     repository: &Base,
 ) -> anyhow::Result<()> {
-    println!(
+    outln!(
         "{}",
         crate::report::sarif::render(&report(reports, verdict, base, repository))?
-    );
+    )?;
     Ok(())
 }
 

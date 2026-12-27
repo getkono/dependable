@@ -39,7 +39,9 @@ use dependable_fetch::{CheckResult, DependencyStatus, Ecosystem, PackageSource};
 
 use crate::cli::AnnotationMode;
 use crate::gate::Verdict;
-use crate::output::{ManifestReport, Summary, current_display, latest_display, via_note};
+use crate::output::{
+    ManifestReport, Summary, current_display, latest_display, printable, via_note,
+};
 
 /// How many annotations of one level are emitted before the rest are elided.
 ///
@@ -164,7 +166,8 @@ impl Finding<'_> {
 
 /// Escape a workflow-command **message** (everything after `::`).
 ///
-/// `%`, CR and LF only — `:` and `,` are left alone, because a message is
+/// `%`, CR, LF and the control characters [`printable`] escapes, which the runner has no
+/// spelling for. `:` and `,` are left alone, because a message is
 /// terminated by end-of-line, not by a delimiter. Advisory summaries routinely
 /// contain both, and escaping them here would render literal `%3A`/`%2C` in the
 /// annotation.
@@ -180,7 +183,7 @@ fn escape_data(value: &str) -> String {
             '%' => out.push_str("%25"),
             '\r' => out.push_str("%0D"),
             '\n' => out.push_str("%0A"),
-            other => out.push(other),
+            other => out.push_str(&printable(other.encode_utf8(&mut [0; 4]))),
         }
     }
     out
@@ -202,7 +205,7 @@ fn escape_property(value: &str) -> String {
             '\n' => out.push_str("%0A"),
             ':' => out.push_str("%3A"),
             ',' => out.push_str("%2C"),
-            other => out.push(other),
+            other => out.push_str(&printable(other.encode_utf8(&mut [0; 4]))),
         }
     }
     out
@@ -1017,7 +1020,7 @@ fn write_summary(
     let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
         Ok(file) => file,
         Err(why) => {
-            eprintln!("warning: could not write GitHub step summary: {why}");
+            errln!("warning: could not write GitHub step summary: {why}");
             return;
         }
     };
@@ -1031,11 +1034,11 @@ fn write_summary(
 
     let markdown = summary_markdown(reports, verdict, budget, workspace, cwd);
     if markdown.is_empty() {
-        eprintln!("warning: GitHub step summary is at its size limit; nothing written");
+        errln!("warning: GitHub step summary is at its size limit; nothing written");
         return;
     }
     if let Err(why) = file.write_all(markdown.as_bytes()) {
-        eprintln!("warning: could not write GitHub step summary: {why}");
+        errln!("warning: could not write GitHub step summary: {why}");
     }
 }
 

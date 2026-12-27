@@ -1068,6 +1068,55 @@ fn a_manifest_reached_by_two_paths_is_written_once_and_the_rest_still_are() {
     assert!(!stdout.contains("a/package.json"), "{stdout}");
 }
 
+/// What `fix` prints about a change and about one it declined is read from the repository.
+#[cfg(unix)]
+#[test]
+fn a_path_or_constraint_cannot_control_the_terminal_or_the_runner() {
+    let (_tmp, dir) = workdir("fix_hostile");
+    let base = registry(vec![
+        (
+            "/lodash".to_string(),
+            packument(&["1.0.0", "1.1.0"], "1.1.0"),
+        ),
+        (
+            "/left-pad".to_string(),
+            packument(&["1.0.0", "2.0.0"], "2.0.0"),
+        ),
+    ]);
+    let config = write_config(&dir, &base);
+    let project = dir.join("a\n::stop-commands::t\u{1b}[31m");
+    fs::create_dir(&project).unwrap();
+    fs::write(
+        project.join("package.json"),
+        "{\"dependencies\": {\"lodash\": \"^1.0.0\", \"left-pad\": \"1.0.0\\n\"}}\n",
+    )
+    .unwrap();
+    fs::write(
+        project.join("package-lock.json"),
+        r#"{"lockfileVersion": 3, "packages": {
+            "": {"dependencies": {"lodash": "^1.0.0", "left-pad": "1.0.0"}},
+            "node_modules/lodash": {"version": "1.0.0"},
+            "node_modules/left-pad": {"version": "1.0.0"}}}"#,
+    )
+    .unwrap();
+
+    let output = run_with_config(&dir, &config, &[]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("lodash ^1.0.0 → ^1.1.0"),
+        "{stdout}{stderr}"
+    );
+    assert!(stderr.contains("left-pad"), "{stdout}{stderr}");
+    for text in [stdout, stderr] {
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+        assert!(
+            !text.lines().any(|line| line.trim_start().starts_with("::")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_named_file_that_is_not_a_manifest_is_an_error_naming_it() {
     let (_tmp, dir) = workdir("fix_not_a_manifest");

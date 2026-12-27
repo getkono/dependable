@@ -1212,6 +1212,30 @@ fn a_vulnerable_package_nobody_declared_fails_the_run_and_names_its_path() {
     );
 }
 
+/// The reader of either stream may leave early. The verdict is still the run's own.
+#[test]
+fn a_closed_pipe_does_not_change_the_verdict() {
+    let (_tmp, dir, config) = nested_project("gate_closed_pipe");
+    for format in ["table", "json", "text"] {
+        for both in [false, true] {
+            let (reader, writer) = std::io::pipe().unwrap();
+            drop(reader);
+            let mut command = Command::new(env!("CARGO_BIN_EXE_dependable"));
+            command.arg("check").arg(&dir).arg("--config").arg(&config);
+            command.args(["--format", format]);
+            if both {
+                command.stderr(writer.try_clone().unwrap());
+            }
+            command.stdout(writer);
+            command.env("DEPENDABLE_NO_CACHE", "1").env("HOME", &dir);
+            command.env_remove("DEPENDABLE_FAIL_ON");
+            command.env_remove("DEPENDABLE_NO_VULN");
+            let (_, stderr, code) = outcome(&command.output().unwrap());
+            assert_eq!(code, 1, "{format} {both}: {stderr}");
+        }
+    }
+}
+
 /// A lockfile says what is installed whether or not its manifest is there.
 #[test]
 fn a_lockfile_is_scanned_on_its_own() {
