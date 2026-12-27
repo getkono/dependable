@@ -406,10 +406,17 @@ async fn an_extra_of_a_build_requirement_is_never_missed() {
         (r#""tool\u005bx]""#, true),
         (r#""tool[x] (>=1)""#, true),
         (r#""tool[x]; python_version > '3'""#, true),
+        // A quote inside the requirement does not open it.
+        (r#""""tool[x] ; python_version > "tool" """"#, true),
+        (r#""""tool[x] ; python_version > ["tool" """"#, true),
+        (r#""tool[x] ; python_version > \"tool;\" ""#, true),
+        (r#""tool['tool[]>=1""#, true),
         // No extra to miss.
         (r#""tool; python_version > '3'""#, false),
         (r#""tool (>=1)""#, false),
         ("'tool'", false),
+        (r#""tool ; python_version > 'tool'""#, false),
+        (r#"'tool ; python_version > "3"', "tool>=1""#, false),
     ];
     for (requirement, expected) in cases {
         let manifest = format!(
