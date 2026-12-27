@@ -358,8 +358,9 @@ fn is_plain_version(c: &str) -> bool {
 /// given ecosystem. NuGet, Hex, Maven, Dart and Composer translate in dedicated
 /// modules; every other ecosystem writes a dialect close enough to Cargo's that
 /// [`normalize_range_constraint`] covers it. Dart's and Composer's modules and npm's arm read
-/// only the bare version themselves (exact to all three, a caret range to Cargo)
-/// and hand every other spelling to [`normalize_range_constraint`].
+/// the bare version themselves (exact to all three, a caret range to Cargo), Composer's
+/// reads `~1.2` as well (up to `2.0.0`, where Cargo stops at `1.3.0`), and all three hand
+/// every other spelling to [`normalize_range_constraint`].
 #[must_use]
 pub fn to_semver_constraint(constraint: &str, ecosystem: Ecosystem) -> String {
     match ecosystem {
@@ -422,7 +423,7 @@ fn npm_constraint_to_semver(constraint: &str) -> String {
 /// produces exactly the confident `up to date` it exists to prevent.
 ///
 /// The remaining ecosystems have no dedicated translator, and Dart's, Composer's and npm's read
-/// only a bare version themselves; none of them signals failure here:
+/// only a bare version themselves, and Composer's a `~1.2`; none of them signals failure here:
 /// [`normalize_range_constraint`] hands an untranslatable range back unchanged, and
 /// [`check_version`](crate::semver::check_version) classifies it.
 #[must_use]
