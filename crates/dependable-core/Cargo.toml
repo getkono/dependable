@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords = ["dependencies", "vulnerabilities", "lockfile", "manifest", "versions"]
+categories = ["development-tools", "parser-implementations"]
 readme = "../../README.md"
 
 [dependencies]

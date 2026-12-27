@@ -108,6 +108,22 @@ cargo +stable generate-lockfile
 cargo +"$msrv" check --locked --workspace --all-targets --all-features
 '''
 
+# MIT asks for its notice in every copy, and a published crate is one. Each crate links to the
+# license files at the root. `cmp` catches a link that was checked out as a text file, or a copy
+# that has drifted. `--allow-dirty` so it can run before a commit.
+[tasks."package:check"]
+description = "Check that every published crate contains both license files"
+run = '''
+set -eu
+for crate in crates/*; do
+  files="$(cargo package --list --allow-dirty --package "${crate#crates/}")"
+  for license in LICENSE-APACHE LICENSE-MIT; do
+    cmp "$license" "$crate/$license"
+    echo "$files" | grep -qx "$license" || { echo "$crate is packaged without $license" >&2; exit 1; }
+  done
+done
+'''
+
 [tasks.coverage]
 description = "Generate a coverage report (informational, no threshold)"
 run = "cargo llvm-cov --workspace"
@@ -117,5 +133,5 @@ description = "Check that commits on this branch follow Conventional Commits"
 run = "convco check master..HEAD"
 
 [tasks.ci]
-description = "Run the full local CI gate: format check, lint, tests (both color modes), and the default-features-off build"
-depends = ["fmt:check", "lint", "test", "test:color", "test:no-default-features"]
+description = "Run the full local CI gate: format check, lint, package contents, tests (both color modes), and the default-features-off build"
+depends = ["fmt:check", "lint", "package:check", "test", "test:color", "test:no-default-features"]
