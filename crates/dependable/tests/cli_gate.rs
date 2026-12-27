@@ -1530,6 +1530,45 @@ fn ignoring_the_lockfile_leaves_the_project_unverified() {
     assert!(!stderr.contains("no lockfile that is read"), "{stderr}");
 }
 
+/// A lockfile above the working directory governs a manifest named relative to it.
+#[test]
+fn a_lockfile_above_the_working_directory_is_found() {
+    let (_tmp, dir) = workdir("gate_member");
+    fs::create_dir(dir.join(".git")).unwrap();
+    let base = registry(vec![(
+        "/api/packages/fine".to_string(),
+        json("{\"versions\":[{\"version\":\"1.0.0\"}]}"),
+    )]);
+    let config = write_config(&dir, &base);
+    let member = dir.join("packages/a");
+    fs::create_dir_all(&member).unwrap();
+    fs::write(
+        member.join("pubspec.yaml"),
+        "name: a\nresolution: workspace\ndependencies:\n  fine: 1.0.0\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pubspec.lock"),
+        "packages:\n  fine:\n    dependency: \"direct main\"\n    description:\n      \
+         name: fine\n      url: \"https://pub.dev\"\n    source: hosted\n    \
+         version: \"1.0.0\"\n",
+    )
+    .unwrap();
+    let from_member = |args: &[&str]| {
+        let mut command = command("check", Path::new("."), &config, args);
+        outcome(&command.current_dir(&member).output().unwrap())
+    };
+
+    let (stdout, stderr, code) = from_member(&[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+
+    let (stdout, stderr, code) = from_member(&["--no-lock-file"]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let ignored = "pubspec.lock: this lockfile was ignored";
+    assert_eq!(stderr.matches(ignored).count(), 1, "{stderr}");
+    assert!(!stderr.contains("no lockfile that is read"), "{stderr}");
+}
+
 /// Exact versions say nothing about what they bring in.
 #[test]
 fn exact_pins_without_a_lockfile_fail_until_it_is_acknowledged() {
