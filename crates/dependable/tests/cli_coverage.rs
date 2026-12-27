@@ -379,6 +379,21 @@ fn an_entry_that_is_not_from_a_registry_fails_by_name() {
             "outside this file",
         ),
         (
+            "mix.exs",
+            "def project, do: [deps: [Shared.package(:plug)]]\n",
+            "outside this file",
+        ),
+        (
+            "mix.exs",
+            "def project, do: [deps: deps()]\ndefp deps, do: Enum.map([:plug], &{&1, \"1.0.0\"})\n",
+            "code this tool does not run",
+        ),
+        (
+            "mix.exs",
+            "def project, do: base()\ndefp base, do: Keyword.new(libs())\n",
+            "code this tool does not run",
+        ),
+        (
             "pyproject.toml",
             "[tool.pdm.dev-dependencies]\ndev = [\"-e git+https://example.com/a.git#egg=forked\"]\n",
             "forked",

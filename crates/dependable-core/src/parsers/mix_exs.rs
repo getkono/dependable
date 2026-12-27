@@ -3,8 +3,9 @@
 //! `mix.exs` is an Elixir program, which nothing here runs. Its dependencies are read from
 //! the text instead: from the `deps:` of `project`, and from each function and module
 //! attribute of the same file that leads to, whatever branch it is in. A tuple anywhere else
-//! is not a dependency, and neither is one in a comment or a string. Where the list is taken
-//! from code outside the file, that is a gap.
+//! is not a dependency, and neither is one in a comment or a string. Every part of the list has
+//! to be accounted for: one taken from code outside the file, and one built by code this does
+//! not follow, is a gap.
 //!
 //! An entry is `{:app, "requirement"}`, `{:app, options}` or `{:app, "requirement", options}`,
 //! or `app: …` in a keyword list. `git:` and `github:` make it [`PackageSource::Git`],
@@ -35,6 +36,9 @@ pub struct MixExsParser;
 
 /// How deep strings may nest in each other through `#{…}`.
 const MAX_DEPTH: usize = 64;
+
+/// How many bytes of code may be looked at, over and over, on the way to the list.
+const MAX_WORK: usize = 1 << 22;
 
 /// The options Mix has for a dependency. A list with one of these describes a dependency, and
 /// is not a list of them.
@@ -117,19 +121,28 @@ impl Parser for MixExsParser {
             source: &source,
             starts: line_starts(content),
             found: Vec::new(),
+            places: HashSet::new(),
             elsewhere: false,
+            computed: false,
         };
         read.project();
         read.found.sort_by_key(|(at, _)| *at);
-        let elsewhere = read.elsewhere;
+        let (elsewhere, computed) = (read.elsewhere, read.computed);
         let items = read.found.into_iter().map(|(_, item)| item).collect();
         let mut parsed = ParsedManifest::new(ManifestKind::MixExs, items);
-        if elsewhere {
-            parsed.gaps.push(Gap::new(
-                GapKind::PartialTree,
-                "",
+        for (applies, why) in [
+            (
+                elsewhere,
                 "takes dependencies from code outside this file, which this tool does not run",
-            ));
+            ),
+            (
+                computed,
+                "builds a part of its dependency list with code this tool does not run",
+            ),
+        ] {
+            if applies {
+                parsed.gaps.push(Gap::new(GapKind::PartialTree, "", why));
+            }
         }
         Ok(parsed)
     }
@@ -146,10 +159,10 @@ struct Source<'a> {
     shape: String,
     /// The closing bracket of each opening one, and the other way around.
     pairs: HashMap<usize, usize>,
-    /// How many brackets enclose each byte.
-    depth: Vec<usize>,
     /// The bodies of each function, one per clause.
     functions: HashMap<&'a str, Vec<Range<usize>>>,
+    /// The parameters of each of those clauses, and its body.
+    clauses: Vec<(Range<usize>, Range<usize>)>,
     /// The values given to each module attribute.
     attributes: HashMap<&'a str, Vec<Range<usize>>>,
 }
@@ -159,7 +172,6 @@ impl<'a> Source<'a> {
         let malformed = |why: &str| ParseError::Structural(format!("mix.exs: {why}"));
         let (code, shape) = masked(text).ok_or_else(|| malformed("a quote is not closed"))?;
         let mut pairs = HashMap::new();
-        let mut depth = Vec::with_capacity(shape.len());
         let mut open: Vec<(usize, u8)> = Vec::new();
         for (at, byte) in shape.bytes().enumerate() {
             if matches!(byte, b')' | b']' | b'}') {
@@ -170,7 +182,6 @@ impl<'a> Source<'a> {
                 pairs.insert(from, at);
                 pairs.insert(at, from);
             }
-            depth.push(open.len());
             match byte {
                 b'(' => open.push((at, b')')),
                 b'[' => open.push((at, b']')),
@@ -186,8 +197,8 @@ impl<'a> Source<'a> {
             code,
             shape,
             pairs,
-            depth,
             functions: HashMap::new(),
+            clauses: Vec::new(),
             attributes: HashMap::new(),
         };
         source.find_functions();
@@ -231,13 +242,15 @@ impl<'a> Source<'a> {
             }
             if let Some(start) = body {
                 let statement = self.end_of_statement(start);
-                // A block goes on past its first line.
-                if one_line
-                    && statement < end
-                    && !regex!(r"\b(?:do|fn)\b").is_match(&shape[start..statement])
-                {
-                    end = statement;
+                if one_line && statement < end {
+                    // A block goes on past its first line.
+                    let block = regex!(r"\b(?:do|fn)\b").is_match(&shape[start..statement]);
+                    end = match self.statements(start..end).first() {
+                        Some(first) if block => first.end,
+                        _ => statement,
+                    };
                 }
+                self.clauses.push((name.end..start, start..end));
                 let bodies = self.functions.entry(&self.text[name.clone()]).or_default();
                 bodies.push(start..end);
             }
@@ -282,7 +295,12 @@ impl<'a> Source<'a> {
             match bytes[at] {
                 b'(' | b'[' | b'{' => at = self.pairs[&at],
                 b')' | b']' | b'}' => break,
-                b'\n' if !self.shape[start..at].trim_end().ends_with(['+', ',', '=']) => break,
+                b'\n'
+                    if !self.shape[start..at].trim_end().ends_with(['+', ',', '='])
+                        && !continues(&self.shape[at..]) =>
+                {
+                    break;
+                }
                 _ => {}
             }
             at += 1;
@@ -319,6 +337,170 @@ impl<'a> Source<'a> {
         parts
     }
 
+    /// `range` with the inside of every bracket and block in it blanked out, so what is left
+    /// is its own. It ends early at a bracket or an `end` that closes something around it.
+    fn surface(&self, range: Range<usize>) -> String {
+        let bytes = self.shape.as_bytes();
+        let mut surface = self.shape[range.clone()].to_owned().into_bytes();
+        let mut blank = |from: usize, to: usize| {
+            surface[from - range.start..to.min(range.end) - range.start].fill(b' ');
+        };
+        let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+        let (mut blocks, mut inside) = (0usize, 0);
+        let mut at = range.start;
+        while at < range.end {
+            match bytes[at] {
+                b'(' | b'[' | b'{' => {
+                    let close = self.pairs[&at];
+                    blank(at + 1, close);
+                    at = close;
+                }
+                b')' | b']' | b'}' => break,
+                b if is_word(&b) => {
+                    let end = at + bytes[at..].iter().take_while(|b| is_word(b)).count();
+                    let is_own = bytes.get(end) != Some(&b':')
+                        && (at == 0 || !matches!(bytes[at - 1], b'.' | b':' | b'@'));
+                    match &self.shape[at..end] {
+                        "do" | "fn" if is_own => {
+                            if blocks == 0 {
+                                inside = end;
+                            }
+                            blocks += 1;
+                        }
+                        "end" if is_own => {
+                            if blocks == 0 {
+                                break;
+                            }
+                            blocks -= 1;
+                            if blocks == 0 {
+                                blank(inside, at);
+                            }
+                        }
+                        _ => {}
+                    }
+                    at = end - 1;
+                }
+                _ => {}
+            }
+            at += 1;
+        }
+        surface.truncate(at.min(range.end) - range.start);
+        // Only ASCII was replaced, by ASCII.
+        String::from_utf8(surface).unwrap_or_default()
+    }
+
+    /// The statements of `range`, without the blanks around each.
+    fn statements(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        let surface = self.surface(range.clone());
+        let mut statements = Vec::new();
+        let mut from = 0;
+        for (at, end) in surface.match_indices(['\n', ';']) {
+            let before = surface[from..at].trim_end();
+            // What an operator or a comma is at the end of goes on.
+            let tail = &before[before.len().saturating_sub(4)..];
+            let goes_on = regex!(r"(?:[-+*/=,|&<>.:]|\b(?:and|or|not|in|when))$").is_match(tail);
+            if end == "\n" && (goes_on || continues(&surface[at..])) {
+                continue;
+            }
+            statements.push(self.trimmed(range.start + from..range.start + at));
+            from = at + 1;
+        }
+        statements.push(self.trimmed(range.start + from..range.start + surface.len()));
+        statements.retain(|statement| !statement.is_empty());
+        statements
+    }
+
+    /// The expressions `code` can give: the last of its statements, or of each branch.
+    fn results(&self, code: Range<usize>) -> Vec<Range<usize>> {
+        let surface = self.surface(code.clone());
+        let mut sections = Vec::new();
+        let mut from = 0;
+        for word in regex!(r"\b(?:else|rescue|catch|after)\b").find_iter(&surface) {
+            let before = surface[..word.start()].chars().next_back();
+            if !surface[word.end()..].starts_with(':')
+                && before.is_none_or(|c| c.is_whitespace() || c == ';')
+            {
+                sections.push(code.start + from..code.start + word.start());
+                from = word.end();
+            }
+        }
+        sections.push(code.start + from..code.start + surface.len());
+        let mut results = Vec::new();
+        for section in sections {
+            let mut last = None;
+            for statement in self.statements(section) {
+                // `pattern -> …` starts another branch.
+                if let Some(arrow) = self.surface(statement.clone()).find("->") {
+                    results.extend(last.take());
+                    last = Some(self.trimmed(statement.start + arrow + 2..statement.end));
+                } else {
+                    last = Some(statement);
+                }
+            }
+            results.extend(last);
+        }
+        results.retain(|result| !result.is_empty());
+        results
+    }
+
+    /// The value at `start`, up to the comma, the bracket or the line that ends it.
+    fn value(&self, start: usize, limit: usize) -> Range<usize> {
+        let surface = self.surface(start..limit);
+        let end = start + surface.find(',').unwrap_or(surface.len());
+        let first = self.statements(start..end).into_iter().next();
+        first.unwrap_or(start..start)
+    }
+
+    /// The values the variable `name` is given in the function around `at`, and whether it is
+    /// also given one that is only a part of something, as a parameter is. `None` where there
+    /// is no such variable.
+    fn variable(&self, name: &str, at: usize) -> Option<(Vec<Range<usize>>, bool)> {
+        let around = self
+            .clauses
+            .iter()
+            .find(|(head, body)| head.start <= at && at < body.end);
+        let (from, body, end) = match around {
+            Some((head, body)) => (head.start, body.start, body.end),
+            None => (0, 0, self.shape.len()),
+        };
+        let shape = &self.shape[..end];
+        let bytes = shape.as_bytes();
+        let is_match = |rest: &str| {
+            rest.starts_with('=') && !["==", "=~", "=>"].iter().any(|op| rest.starts_with(op))
+        };
+        let is_pattern = |rest: &str| regex!(r"^[\w \t,]*(?:->|<-|\bwhen\b)").is_match(rest);
+        let (mut values, mut is_part) = (Vec::new(), false);
+        // Where the brackets around a pattern end.
+        let mut pattern = from;
+        for token in regex!(r"[\[({]|\b[a-z_]\w*[?!]?").find_iter(&shape[from..]) {
+            let (start, stop) = (from + token.start(), from + token.end());
+            if let Some(close) = self.pairs.get(&start) {
+                let rest = shape.get(close + 1..).unwrap_or_default();
+                if is_match(rest.trim_start()) || is_pattern(rest) {
+                    pattern = pattern.max(*close);
+                }
+                continue;
+            }
+            if token.as_str() != name
+                || (start > 0 && matches!(bytes[start - 1], b'.' | b':' | b'@' | b'^'))
+                || matches!(bytes.get(stop), Some(b':' | b'('))
+            {
+                continue;
+            }
+            let rest = shape[stop..].trim_start();
+            if start < body || start < pattern || is_pattern(&shape[stop..]) {
+                is_part = true;
+            } else if is_match(rest) {
+                values.extend(
+                    self.statements(end - rest.len() + 1..end)
+                        .into_iter()
+                        .next(),
+                );
+            }
+        }
+        (is_part || !values.is_empty()).then_some((values, is_part))
+    }
+
     /// The name and the value of `name: value`.
     fn keyword(&self, part: &Range<usize>) -> Option<(&'a str, Range<usize>)> {
         let caps =
@@ -328,6 +510,11 @@ impl<'a> Source<'a> {
         Some((name, self.trimmed(part.start + caps[0].len()..part.end)))
     }
 
+    /// Whether `part`, the last of a list, is followed by `| rest`.
+    fn has_tail(&self, part: &Range<usize>) -> bool {
+        regex!(r"[^|]\|(?:[^|>]|$)").is_match(&self.surface(part.clone()))
+    }
+
     /// Where the text of the string at `part` is, when it is all there is and says what it
     /// means: it has no escape in it and nothing is put into it.
     fn literal(&self, part: &Range<usize>) -> Option<Range<usize>> {
@@ -335,6 +522,11 @@ impl<'a> Source<'a> {
         let inside = part.start + 1..part.end.saturating_sub(1);
         (whole && !self.text[inside.clone()].contains(['\\', '#'])).then_some(inside)
     }
+}
+
+/// Whether `rest` starts with an operator, so it goes on with the line above it.
+fn continues(rest: &str) -> bool {
+    regex!(r"^\s*(?:\|\|?|\|>|\+\+|--|<>|&&|=|->|<-|\.|(?:and|or|when|in)\b)").is_match(rest)
 }
 
 /// `text` with its comments blanked out, and that with its strings filled in as well. `None`
@@ -491,68 +683,141 @@ fn interpolated(bytes: &[u8], mut at: usize, depth: usize) -> Option<usize> {
     None
 }
 
+/// What a piece of code is on the way to the list.
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    /// A function or an attribute that gives a part of the list.
+    List,
+    /// The same, for one that is only named in code that does, as a condition is.
+    Named,
+    /// An expression inside a piece that has been read.
+    Expression,
+}
+
 /// The way from `project` to every dependency.
 struct Read<'a> {
     source: &'a Source<'a>,
     starts: Vec<usize>,
     /// Each dependency, with where it is.
     found: Vec<(usize, Item)>,
+    /// Where each of those is.
+    places: HashSet<usize>,
     /// Some of the list comes from code that is not in this file.
     elsewhere: bool,
+    /// Some of the list is built in a way that is not followed here.
+    computed: bool,
 }
 
 impl Read<'_> {
     fn project(&mut self) {
         let source = self.source;
         let bodies = |name| source.functions.get(name).into_iter().flatten().cloned();
-        let project: Vec<Range<usize>> = bodies("project").collect();
-        // `docs: [deps: …]` is another option of the same name, further in.
-        let keys: Vec<usize> = project
-            .iter()
-            .flat_map(|body| {
-                regex!(r"\bdeps:\s")
-                    .find_iter(&source.shape[body.clone()])
-                    .map(|key| body.start + key.end())
-            })
-            .collect();
-        let outermost = keys.iter().map(|key| source.depth[key - 1]).min();
-        let mut lists: Vec<Range<usize>> = keys
-            .into_iter()
-            .filter(|key| Some(source.depth[key - 1]) == outermost)
-            .map(|key| source.trimmed(key..self.end_of_value(key)))
-            .collect();
+        let mut lists = Vec::new();
+        let mut is_whole = true;
+        for body in bodies("project") {
+            let given = self.lists(&body);
+            is_whole &= !given.is_empty() || self.is_plain(&body);
+            lists.extend(given);
+        }
         if lists.is_empty() {
             lists.extend(bodies("deps"));
-            if lists.is_empty() {
-                self.elsewhere |= project.iter().any(|body| self.leads_elsewhere(body));
-            }
         }
-        // Not a project, but a piece of one.
         if lists.is_empty() && source.functions.is_empty() {
+            // Not a project, but a piece of one.
             lists.push(0..source.shape.len());
+        } else if lists.is_empty() && bodies("project").next().is_none() {
+            is_whole = false;
         }
-        // Each piece of code, and whether it gives a part of the list or is only named in
-        // code that does, as a condition is.
-        let mut code: Vec<_> = lists.into_iter().map(|list| (list, true)).collect();
-        let (mut read, mut checked) = (HashSet::new(), HashSet::new());
-        while let Some((range, is_list)) = code.pop() {
-            let mut next = Vec::new();
-            if is_list && checked.insert(range.start) {
-                self.elsewhere |= self.leads_elsewhere(&range);
-                for operand in self.operands(&range) {
-                    let Some(name) = self.name(&operand) else {
-                        continue;
-                    };
-                    next.extend(self.mentioned(name, &[]).into_iter().map(|at| (at, true)));
+        self.computed |= !is_whole;
+
+        let mut code: Vec<_> = lists.into_iter().map(|list| (list, Role::List)).collect();
+        let (mut read, mut given) = (HashSet::new(), HashSet::new());
+        let mut work = 0usize;
+        while let Some((range, role)) = code.pop() {
+            work += range.len();
+            if work > MAX_WORK {
+                self.computed = true;
+                break;
+            }
+            let key = (range.start, range.end);
+            if role != Role::Expression && read.insert(key) {
+                let entries = self.entries(range.clone());
+                let named = self.mentioned(range.clone(), &entries);
+                code.extend(named.into_iter().map(|at| (at, Role::Named)));
+            }
+            if role != Role::Named && given.insert(key) {
+                self.elsewhere |= role == Role::List && self.names_other_lists(&range);
+                for result in source.results(range) {
+                    self.give(result, &mut code);
                 }
             }
-            if read.insert(range.start) {
-                let entries = self.entries(range.clone());
-                let named = self.mentioned(range, &entries);
-                next.extend(named.into_iter().map(|at| (at, false)));
-            }
-            code.extend(next);
         }
+    }
+
+    /// The values `deps:` has in the project that `body` gives, itself or through the
+    /// functions and attributes it names.
+    fn lists(&mut self, body: &Range<usize>) -> Vec<Range<usize>> {
+        let source = self.source;
+        let mut lists = Vec::new();
+        let mut seen = HashSet::new();
+        let mut code = vec![body.clone()];
+        while let Some(piece) = code.pop() {
+            if !seen.insert(piece.start) {
+                continue;
+            }
+            let shape = &source.shape[piece.clone()];
+            let (mut keys, mut others) = (Vec::new(), Vec::new());
+            // `name: value` and `{:name, value}`.
+            for caps in regex!(r#"(\w+)[?!]?"?:\s|\{\s*:"?(\w+)"?\s*,"#).captures_iter(shape) {
+                let Some(name) = caps.get(1).or_else(|| caps.get(2)) else {
+                    continue;
+                };
+                let value = piece.start + caps[0].len() + caps.get(0).map_or(0, |all| all.start());
+                match &source.text[piece.start + name.start()..piece.start + name.end()] {
+                    "do" | "else" => {}
+                    "deps" => keys.push(value),
+                    _ => others.push(value..self.end_of_value(value)),
+                }
+            }
+            // `Keyword.put(…, :deps, …)`, and anything else done to it.
+            for atom in regex!(r":deps\b(?:\s*,)?").find_iter(shape) {
+                let before = shape[..atom.start()].trim_end();
+                if !before.ends_with(['{', ':']) {
+                    let after = piece.start + atom.end();
+                    if !others.iter().any(|other| other.contains(&after)) {
+                        self.computed = true;
+                        keys.push(after);
+                    }
+                }
+            }
+            // `docs: [deps: …]` is another option of the same name, further in.
+            keys.retain(|key| !others.iter().any(|other| other.contains(key)));
+            for key in keys {
+                let list = source.value(key, piece.end);
+                others.push(key..list.end);
+                lists.push(list);
+            }
+            others.sort_by_key(|other| (other.start, std::cmp::Reverse(other.end)));
+            code.extend(self.mentioned(piece, &others));
+        }
+        lists
+    }
+
+    /// Whether `body` gives one list that is written out, so what is not in it is not there.
+    fn is_plain(&self, body: &Range<usize>) -> bool {
+        let source = self.source;
+        let Some(last) = source.statements(body.clone()).pop() else {
+            return false;
+        };
+        source.shape[last.clone()].starts_with('[')
+            && source.pairs[&last.start] == last.end - 1
+            && source
+                .split(last.start + 1..last.end - 1)
+                .iter()
+                .all(|part| {
+                    (source.keyword(part).is_some() && !source.has_tail(part))
+                        || regex!(r"^\{\s*:\w+\s*,[^|]*$").is_match(&source.shape[part.clone()])
+                })
     }
 
     /// Where the value at `start` ends: at the comma or the bracket after it.
@@ -596,96 +861,187 @@ impl Read<'_> {
         found
     }
 
-    /// Whether a part of the list `code` gives comes from other code.
-    fn leads_elsewhere(&self, code: &Range<usize>) -> bool {
-        // Named for what it gives, wherever it is called.
+    /// Whether `code` calls something in another module that is named for giving dependencies.
+    fn names_other_lists(&self, code: &Range<usize>) -> bool {
+        regex!(r"\b([A-Z]\w*)\.(?:[A-Z]\w*\.)*\w*dep\w*")
+            .captures_iter(&self.source.shape[code.clone()])
+            .any(|caps| &caps[1] != "Mix")
+    }
+
+    /// Account for `code`, one expression that gives a dependency or a list of them. What it
+    /// takes them from goes in `next`, and what is not followed is a gap.
+    fn give(&mut self, code: Range<usize>, next: &mut Vec<(Range<usize>, Role)>) {
         let source = self.source;
-        let others = regex!(r"\b([A-Z]\w*)\.(?:[A-Z]\w*\.)*\w*dep\w*");
-        let mut others = others.captures_iter(&source.shape[code.clone()]);
-        if others.any(|caps| &caps[1] != "Mix") {
-            return true;
-        }
-        // What each variable is set to.
-        let mut set: HashMap<&str, Vec<Range<usize>>> = HashMap::new();
-        for caps in regex!(r"\b(\w+)\s*=\s*([^=~>\s])").captures_iter(&source.shape[code.clone()]) {
-            if let (Some(name), Some(value)) = (caps.get(1), caps.get(2)) {
-                let start = code.start + value.start();
-                let value = start..source.end_of_line(start).min(code.end);
-                set.entry(name.as_str()).or_default().push(value);
+        let mut surface = source.surface(code.clone());
+        let mut push = |range: Range<usize>| next.push((range, Role::Expression));
+
+        if let Some(word) =
+            regex!(r"^(?:if|unless|case|cond|with|for|try|receive)\b").find(&surface)
+        {
+            let (branches, end) = self.branches(&code, &surface, word.end());
+            self.computed |= branches.is_empty();
+            branches.into_iter().for_each(&mut push);
+            if end == code.end {
+                return;
             }
+            // `if … end ++ …`: what the branch gives was just taken, and the rest goes on.
+            surface.replace_range(..end - code.start, &"x".repeat(end - code.start));
         }
-        self.operands(code).iter().any(|operand| {
-            let variable = self
-                .name(operand)
-                .and_then(|name| set.get(&source.shape[name]));
-            match variable {
-                Some(values) => values.iter().any(|value| self.is_elsewhere(value)),
-                None => self.is_elsewhere(operand),
+
+        // The loosest operator first.
+        if let Some(sign) = regex!(r"[^=!<>~|&+*/^.:-]=(?:[^=~>]|$)").find(&surface) {
+            return push(code.start + sign.start() + 2..code.end);
+        }
+        for operator in [
+            regex!(r"\s\|\s"),
+            regex!(r"\|\||\bor\b"),
+            regex!(r"&&|\band\b"),
+            regex!(r"\|>"),
+            regex!(r"\+\+|--"),
+        ] {
+            let signs: Vec<_> = operator.find_iter(&surface).map(|m| m.range()).collect();
+            if signs.is_empty() {
+                continue;
             }
-        })
+            let is_pipe = &surface[signs[0].clone()] == "|>";
+            let mut from = 0;
+            let ends = signs.iter().map(|sign| (sign.start, sign.end));
+            for (i, (end, start)) in ends.chain([(surface.len(), 0)]).enumerate() {
+                let operand = source.trimmed(code.start + from..code.start + end);
+                from = start;
+                if is_pipe && i > 0 {
+                    self.call(operand, true, next);
+                } else {
+                    next.push((operand, Role::Expression));
+                }
+            }
+            return;
+        }
+
+        let is_whole = source.pairs.get(&code.start) == Some(&(code.end - 1));
+        let inside = code.start + 1..code.end.saturating_sub(1);
+        match source.shape.as_bytes()[code.start] {
+            b'[' if is_whole => {
+                for part in source.split(inside) {
+                    if source.keyword(&part).is_none() {
+                        push(part);
+                    } else if !self.places.contains(&part.start) || source.has_tail(&part) {
+                        self.computed = true;
+                    }
+                }
+            }
+            b'(' if is_whole => push(inside),
+            b'{' if is_whole && self.places.contains(&code.start) => {}
+            _ => self.call(code, false, next),
+        }
     }
 
-    /// The name `operand` starts with.
-    fn name(&self, operand: &Range<usize>) -> Option<Range<usize>> {
-        let operand = self.source.trimmed(operand.clone());
-        let name = regex!(r"^@?[A-Za-z_][\w.]*[?!]?").find(&self.source.shape[operand.clone()])?;
-        Some(operand.start..operand.start + name.end())
+    /// What each branch of the `if`, `case` or the like at the start of `code` gives, and
+    /// where it ends. `keyword` is how long that word is.
+    fn branches(
+        &self,
+        code: &Range<usize>,
+        surface: &str,
+        keyword: usize,
+    ) -> (Vec<Range<usize>>, usize) {
+        let source = self.source;
+        let inline = |parts: Vec<Range<usize>>| {
+            let values = parts.iter().filter_map(|part| source.keyword(part));
+            values
+                .filter(|(name, _)| matches!(*name, "do" | "else"))
+                .map(|(_, value)| value)
+                .collect()
+        };
+        let key = regex!(r"\bdo:\s").find(surface).map(|key| key.start());
+        let block = regex!(r"\bdo\s").find(surface).map(|word| word.end() - 1);
+        if let Some(start) = block.filter(|block| key.is_none_or(|key| *block < key)) {
+            let Some(end) = regex!(r"\bend\b").find_at(surface, start) else {
+                return (Vec::new(), code.end);
+            };
+            let inside = code.start + start..code.start + end.start();
+            return (source.results(inside), code.start + end.end());
+        }
+        if key.is_some() {
+            return (inline(source.split(code.clone())), code.end);
+        }
+        match source.pairs.get(&(code.start + keyword)) {
+            Some(close) => {
+                let inside = code.start + keyword + 1..*close;
+                (inline(source.split(inside)), close + 1)
+            }
+            None => (Vec::new(), code.end),
+        }
     }
 
-    /// What `code` ends in, and each side of every `++` in it, as far as the call or name
-    /// next to the operator goes.
-    fn operands(&self, code: &Range<usize>) -> Vec<Range<usize>> {
+    /// Account for `code`, a name or a call, which is given what is before it when it is
+    /// `piped`.
+    fn call(&mut self, code: Range<usize>, piped: bool, next: &mut Vec<(Range<usize>, Role)>) {
         let source = self.source;
         let shape = &source.shape[code.clone()];
-        let last = shape.trim_end();
-        let last = code.start + last.rfind('\n').map_or(0, |at| at + 1)..code.start + last.len();
-        let mut operands = vec![last.clone()];
-        for sum in regex!(r"\+\+").find_iter(shape) {
-            let (from, to) = (code.start + sum.start(), code.start + sum.end());
-            let left = source.trimmed(code.start..from);
-            let name = match source.shape.as_bytes()[left.clone()].last() {
-                Some(b')') => source.pairs[&(left.end - 1)],
-                _ => left.end,
-            };
-            let word = source.shape[code.start..name.max(code.start)]
-                .bytes()
-                .rev()
-                .take_while(|b| b.is_ascii_alphanumeric() || b"_.@?!".contains(b))
-                .count();
-            operands.push(name - word..left.end);
-            let right = source.trimmed(to..code.end);
-            let call = regex!(r"^@?[\w.]+[?!]?").find(&source.shape[right.clone()]);
-            let end = call.map_or(right.start, |call| right.start + call.end());
-            let end = match source.shape.as_bytes().get(end) {
-                Some(b'(') => source.pairs[&end] + 1,
-                _ => end,
-            };
-            operands.push(right.start..end);
-        }
-        operands
-    }
-
-    /// Whether `operand` is one call or name that this file does not say the value of.
-    fn is_elsewhere(&self, operand: &Range<usize>) -> bool {
-        let source = self.source;
-        let Some(name) = self.name(operand) else {
-            return false;
+        let Some(name) = regex!(r"^@?[A-Za-z_][\w.]*[?!]?").find(shape) else {
+            self.computed |= !code.is_empty();
+            return;
         };
-        let end = source.trimmed(operand.clone()).end;
-        let is_call = source.pairs.get(&name.end) == Some(&(end - 1));
-        if name.end != end && !is_call {
-            return false;
-        }
-        let name = &source.shape[name];
+        let (name, rest) = (name.as_str(), code.start + name.end()..code.end);
+        let after = &source.shape[rest.clone()];
+        let is_call = source.pairs.get(&rest.start) == Some(&(code.end - 1));
+        let arguments = if is_call {
+            source.split(rest.start + 1..rest.end - 1)
+        } else if after.is_empty() || after.starts_with(char::is_whitespace) {
+            source.split(rest)
+        } else {
+            self.computed = true;
+            return;
+        };
+        let is_bare = !is_call && arguments.is_empty();
         if let Some(attribute) = name.strip_prefix('@') {
-            return !source.attributes.contains_key(attribute);
+            match source.attributes.get(attribute) {
+                Some(values) => next.extend(values.iter().cloned().map(|at| (at, Role::List))),
+                None => self.elsewhere = true,
+            }
+            self.computed |= !is_bare;
+            return;
         }
-        if let Some((module, _)) = name.split_once('.') {
-            // These only rearrange what they are given, which is read where it is.
-            return !matches!(module, "Enum" | "Keyword" | "List" | "Kernel") || !is_call;
+        if let Some((module, function)) = name.split_once('.') {
+            if module == "Mix" && function == "raise" {
+                return;
+            }
+            if !matches!(module, "Enum" | "Keyword" | "List" | "Stream" | "Kernel") {
+                self.elsewhere = true;
+                return;
+            }
+            // These give what they are given, or less of it.
+            let taken = match function {
+                "concat" | "merge" | "flatten" => arguments.len(),
+                "dedup" | "dedup_by" | "delete" | "drop" | "drop_while" | "filter" | "reject"
+                | "reverse" | "shuffle" | "slice" | "sort" | "sort_by" | "take" | "take_while"
+                | "to_list" | "uniq" | "uniq_by" | "wrap" => usize::from(!piped),
+                _ => {
+                    self.computed = true;
+                    return;
+                }
+            };
+            let taken = arguments.into_iter().take(taken);
+            next.extend(taken.map(|at| (at, Role::Expression)));
+            return;
         }
-        !matches!(name, "end" | "nil" | "if" | "unless" | "case" | "cond")
-            && !source.functions.contains_key(name)
+        if matches!(name, "nil" | "true" | "false" | "raise" | "throw") {
+            return;
+        }
+        // These are Elixir's own, and change what they are given.
+        if matches!(name, "elem" | "hd" | "put_elem" | "then" | "tl") {
+            self.computed = true;
+            return;
+        }
+        let variable = is_bare.then(|| source.variable(name, code.start)).flatten();
+        let function = source.functions.get(name);
+        self.elsewhere |= variable.is_none() && function.is_none();
+        if let Some((values, is_part)) = variable {
+            self.computed |= is_part;
+            next.extend(values.into_iter().map(|at| (at, Role::List)));
+        }
+        let bodies = function.into_iter().flatten().cloned();
+        next.extend(bodies.map(|at| (at, Role::List)));
     }
 
     /// Read every dependency written in `code`, and return where the tuples are.
@@ -847,7 +1203,9 @@ impl Read<'_> {
         if let Some((text, _)) = requirement {
             item.version_constraint = source.text[text].to_owned();
         }
-        self.found.push((at, item));
+        if self.places.insert(at) {
+            self.found.push((at, item));
+        }
         true
     }
 }
@@ -1142,6 +1500,106 @@ end
         assert!(parse(none).gaps.is_empty());
     }
 
+    /// A project whose functions are `functions`.
+    fn module(functions: &str) -> String {
+        format!("defmodule A.MixProject do\n  use Mix.Project\n{functions}\nend\n")
+    }
+
+    #[test]
+    fn the_list_is_found_where_project_does_not_write_it() {
+        let libs = "\n  defp libs, do: [{:plug, \"1.0.0\"}]";
+        for project in [
+            "def project, do: base()\n  defp base, do: [app: :a, deps: libs()]",
+            "def project, do: [app: :a] ++ [{:deps, libs()}]",
+            "def project, do: [{:app, :a}, {:deps, libs()}]",
+            "def project, do: [\"app\": :a, \"deps\": libs()]",
+            "def project, do: Keyword.merge(base(), docs: [deps: [ecto: \"url\"]])\n  \
+             defp base, do: [deps: libs()]",
+            "def project, do: @project\n  @project [app: :a, deps: [{:plug, \"1.0.0\"}]]",
+            "def project do\n    list = libs()\n    [app: :a, deps: list]\n  end",
+            "def project do\n    [app: :a, docs: docs(), deps: libs()]\n  end\n  \
+             defp docs, do: [deps: [ecto: \"url\"]]",
+        ] {
+            let content = module(&format!("  {project}{libs}"));
+            assert_eq!(names(&content), ["plug"], "{project}");
+            assert!(parse(&content).gaps.is_empty(), "{project}");
+        }
+        for project in [
+            "def project, do: [app: :a] ++ options()\n  defp options, do: [version: \"1\"]",
+            "def project, do: Keyword.put([app: :a], :deps, libs())",
+            "def project, do: [app: :a, docs: [deps: libs()]] ++ Shared.options()",
+            "def project, do: project(Mix.env())\n  defp project(_), do: Shared.options()",
+            "def project(:a), do: [deps: []]\n  def project(_), do: Shared.options()",
+            "def project, do: [app: :a, version: \"1\" | base()]\n  defp base, do: [deps: libs()]",
+            "def other, do: [app: :a]",
+        ] {
+            let content = module(&format!("  {project}{libs}"));
+            assert_eq!(parse(&content).gaps.len(), 1, "{project}");
+        }
+        assert_eq!(parse(&module("  use Shared.Project")).gaps.len(), 1);
+    }
+
+    #[test]
+    fn an_entry_whose_name_cannot_be_read_is_a_gap() {
+        for deps in [
+            "for app <- @apps, do: {app, \"~> 1.0\"}",
+            "for app <- @apps do\n      {app, \"~> 1.0\"}\n    end",
+            "Enum.map([:plug, :ecto], &{&1, \"~> 1.0\"})",
+            "[:plug, :ecto] |> Enum.map(fn app -> {app, \"~> 1.0\"} end)",
+            "[dep(:plug, \"~> 1.0\")]\n  end\n  defp dep(name, v) do\n    {name, v}",
+            "[{:a, \"1.0.0\"}, {name(), \"1.0.0\"}]",
+            "[{:a, \"1.0.0\"}, {:\"a#{x()}\", \"1.0.0\"} | tail()]",
+            "[a: \"1.0.0\", b: version()]",
+            "[:plug]",
+            "[a: \"1.0.0\", b: \"1.0.0\" | tail()]",
+            "for dep <- [{:a, \"1.0.0\"}], do: put_elem(dep, 0, name())",
+        ] {
+            let gaps = parse(&project(deps)).gaps;
+            assert!(!gaps.is_empty(), "{deps}");
+        }
+        let named = "[dep(\"~> 1.0\")]\n  end\n  defp dep(v) do\n    {:plug, v}";
+        assert_eq!(names(&project(named)), ["plug"]);
+        assert!(parse(&project(named)).gaps.is_empty());
+    }
+
+    #[test]
+    fn every_part_of_the_list_is_accounted_for() {
+        for deps in [
+            "[Shared.package(:plug), Shared.package(:ecto)]",
+            "[{:a, \"1.0.0\"}, Shared.package(:ecto)]",
+            "{deps, _} = Code.eval_file(\"deps.exs\")\n    deps",
+            "[deps | _] = Shared.all()\n    deps",
+            "%{list: deps} = Shared.all()\n    [{:a, \"1.0.0\"}] ++ deps",
+            "deps = Shared.all()\n    deps",
+            "deps =\n      if ci?() do\n        Shared.all()\n      end\n    deps",
+            "case Shared.all() do\n      {:ok, deps} -> deps\n      _ -> []\n    end",
+            "with {:ok, deps} <- Shared.all(), do: deps",
+            "Shared.all() |> Enum.reject(&is_nil/1)",
+            "[{:a, \"1.0.0\"}] |> Enum.concat(Shared.all())",
+            "[{:a, \"1.0.0\"}] |> Shared.more()",
+            "if ci?() do\n      Shared.all()\n    else\n      []\n    end",
+            "if ci?(), do: [], else: Shared.all()",
+            "case ci?() do\n      true ->\n        x = 1\n        Shared.all()\n      _ -> []\n    end",
+            "@list ++ []\n  end\n  @list Shared.all()\n  def a do\n    []",
+            "all([])\n  end\n  defp all(deps) do\n    deps",
+            "[{:a, \"1.0.0\"}]\n    |> Enum.map(&rename/1)",
+        ] {
+            assert_eq!(parse(&project(deps)).gaps.len(), 1, "{deps}");
+        }
+        for deps in [
+            "deps = [{:a, \"1.0.0\"}]\n    deps = if ci?(), do: deps ++ [{:b, nil}], else: deps\n    deps",
+            "[{:a, \"1.0.0\"}, if(ci?(), do: {:b, nil})]\n    |> Enum.reject(&is_nil/1)",
+            "[{:a, \"1.0.0\"}, b()] |> List.flatten()\n  end\n  defp b do\n    [{:b, nil}]",
+            "[\n      {:a, \"1.0.0\"}\n      | @more\n    ]\n  end\n  @more [b: \"1.0.0\"]\n  def c do\n    []",
+            "case ci?() do\n      true -> [{:a, \"1.0.0\"}]\n      _ ->\n        x = Shared.any()\n        [{:b, x}]\n    end",
+            "@list\n  end\n  @list [{:a, \"1.0.0\"}]\n        ++ [{:b, \"1.0.0\"}]\n  def c do\n    []",
+        ] {
+            let content = project(deps);
+            assert_eq!(names(&content), ["a", "b"], "{deps}");
+            assert!(parse(&content).gaps.is_empty(), "{deps}");
+        }
+    }
+
     #[test]
     fn text_that_is_not_elixir_is_an_error() {
         for bad in [
@@ -1162,5 +1620,9 @@ end
         }
         let deep = format!("{}{}", "{:a,".repeat(20_000), "}".repeat(20_000));
         assert!(parse(&deep).items.is_empty());
+        for (open, close) in [("[", "]"), ("(", ")"), ("if a do ", " end")] {
+            let deep = format!("{}{}", open.repeat(20_000), close.repeat(20_000));
+            let _ = MixExsParser.parse(&deep);
+        }
     }
 }
