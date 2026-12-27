@@ -82,16 +82,16 @@ Looked up only for `[policy] allowed_licenses` and `list --licenses`. Each packa
 about where its versions come from, and one its lockfile takes from elsewhere is not asked
 about at all, for the reasons under [Privacy](#privacy). Its license is then unknown, and so is
 that of a crate a `[patch]` replaced with local code, where the manifest declares it or a
-published crate depends on it. One that only path dependencies of an unscanned manifest use
-looks like any other path dependency in `Cargo.lock`, and is exempt as they are. An answer is kept by registry, name and
-version, so two packages that share a name never share a license.
+published crate depends on it. If only path dependencies depend on it, `Cargo.lock` shows it as
+one more of them, and it is exempt as they are. An answer is kept by registry, name and version,
+so two packages that share a name never share a license.
 
 The version in use is what counts, since a package can change its license. crates.io, npm and
 Packagist state one for each version, and PyPI on each release's own page. Hex keeps one for
 the package, which is that of the release published last, so any other version is unknown.
 
-Requests are retried like any other, and one that still fails is a gap. Those to the crates.io web API are at least a second
-apart, which its crawler policy asks for.
+Requests are retried like any other, and one that still fails is a gap. Those to the crates.io
+web API are at least a second apart, which its crawler policy asks for.
 
 ## Several Maven repositories
 
