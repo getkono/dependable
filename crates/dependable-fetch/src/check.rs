@@ -2848,13 +2848,14 @@ fn unlisted_build_tree(
     if kind != ManifestKind::PyprojectToml {
         return None;
     }
-    let mut unlisted: Vec<String> = items
+    let mut named = HashSet::new();
+    let unlisted: Vec<String> = items
         .iter()
         .filter(|item| item.kind == DependencyKind::Build && item.source != PackageSource::Local)
         .filter(|item| !locked_for_the_project(manifest, items, item))
+        .filter(|item| named.insert(python_name(&item.name)))
         .map(|item| format!("`{}`", item.name))
         .collect();
-    unlisted.dedup();
     (!unlisted.is_empty()).then(|| {
         format!(
             "{lockfile} does not record what these build requirements bring in, so those \
@@ -2867,6 +2868,9 @@ fn unlisted_build_tree(
 /// Whether the lockfile describes the Python build requirement `item`, because the project
 /// depends on the same package and the locked version is one a build may use.
 fn locked_for_the_project(manifest: &str, items: &[Item], item: &Item) -> bool {
+    let Some(wanted) = extras(manifest, item) else {
+        return false;
+    };
     // `poetry.lock` does not say which packages the project itself asks for.
     let declared = items.iter().any(|other| {
         !matches!(
@@ -2875,7 +2879,7 @@ fn locked_for_the_project(manifest: &str, items: &[Item], item: &Item) -> bool {
         ) && python_name(&other.name) == python_name(&item.name)
             && other.source == item.source
             && other.registry == item.registry
-            && ["", extras(manifest, other)].contains(&extras(manifest, item))
+            && (wanted.is_empty() || extras(manifest, other) == Some(wanted))
     });
     let fits = || {
         let locked = Constraint::parse(&format!("=={}", item.locked_version.as_deref()?))?;
@@ -2886,16 +2890,28 @@ fn locked_for_the_project(manifest: &str, items: &[Item], item: &Item) -> bool {
 }
 
 /// The extras in a requirement such as `coverage[toml]>=7`, which an [`Item`] leaves out.
-fn extras<'a>(manifest: &'a str, item: &Item) -> &'a str {
-    let line = manifest.lines().nth(item.version_line).unwrap_or_default();
-    let before = line.get(..item.version_col_start).unwrap_or_default();
-    before
-        .rfind(&item.name)
-        .and_then(|at| {
-            let after = before[at + item.name.len()..].trim_start();
-            Some(after.strip_prefix('[')?.split_once(']')?.0.trim())
-        })
-        .unwrap_or_default()
+/// Empty when it has none. `None` when the file does not spell the requirement as it reads,
+/// as in a multi-line string or one with an escape.
+fn extras<'a>(manifest: &'a str, item: &Item) -> Option<&'a str> {
+    let line = manifest.lines().nth(item.version_line)?;
+    let (before, after) = line.split_at_checked(item.version_col_start)?;
+    let start = if item.version_constraint.is_empty() {
+        // Without a version, the position is where the string ends.
+        let quote = after.chars().next().filter(|c| ['"', '\''].contains(c))?;
+        before.rfind(quote)?
+    } else if item.version_col_end - item.version_col_start == item.version_constraint.len() {
+        before.rfind(['"', '\''])?
+    } else {
+        return None;
+    };
+    let rest = before[start + 1..].trim_start();
+    let rest = rest.strip_prefix(item.name.as_str())?.trim_start();
+    let (extras, rest) = match rest.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?,
+        None => ("", rest),
+    };
+    let rest = rest.trim_start();
+    (rest.is_empty() || rest.starts_with(['(', ';', '@'])).then(|| extras.trim())
 }
 
 /// Whether any of `items` is a package from elsewhere that this manifest installs, and not
@@ -4061,6 +4077,16 @@ impl CheckerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_requirement_is_named_once() {
+        let kind = ManifestKind::PyprojectToml;
+        let manifest =
+            "[build-system]\nrequires = [\"numpy<2\", \"cython\", \"NumPy>=2\", \"numpy\"]\n";
+        let items = parse(kind, manifest).unwrap().items;
+        let why = unlisted_build_tree(kind, manifest, &items, "uv.lock").unwrap();
+        assert!(why.ends_with(": `numpy`, `cython`"), "{why}");
+    }
 
     /// Every ecosystem's default fetcher has to scope its cache key when it is pointed
     /// somewhere other than the public registry.

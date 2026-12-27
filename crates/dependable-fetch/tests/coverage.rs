@@ -271,6 +271,7 @@ async fn a_build_requirement_the_lockfile_leaves_out_is_a_partial_tree() {
     let overridden = "[tool.uv]\noverride-dependencies = [\"tool\"]\n";
     let constrained = "[tool.uv]\nconstraint-dependencies = [\"tool\"]\n";
     let from_git = "[tool.poetry.dependencies]\ntool = { git = \"https://example.invalid/t\" }\n";
+    let from_index = "[tool.poetry.dependencies]\ntool = { version = \"*\", source = \"own\" }\n[[tool.poetry.source]]\nname = \"own\"\nurl = \"https://example.invalid/simple\"\npriority = \"explicit\"\n";
     let group = "[dependency-groups]\ndev = [\"tool\"]\n";
     let cases = [
         // Not in the lockfile at all, however many there are and however exact.
@@ -342,6 +343,12 @@ async fn a_build_requirement_the_lockfile_leaves_out_is_a_partial_tree() {
             POETRY,
             true,
         ),
+        (
+            builds("", r#""tool""#) + from_index,
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
         // An extra brings in more than the package does.
         (
             builds(r#""tool""#, r#""tool[x]>=1""#),
@@ -369,6 +376,12 @@ async fn a_build_requirement_the_lockfile_leaves_out_is_a_partial_tree() {
         ),
         // A project beside this one is checked where it is.
         (builds(r#""tool""#, r#""tool""#), "uv.lock", &sibling, false),
+        (
+            builds("", r#""tool @ file:///x/tool""#),
+            "uv.lock",
+            UV,
+            false,
+        ),
         (builds("", ""), "uv.lock", UV, false),
         (app(""), "uv.lock", UV, false),
     ];
@@ -377,6 +390,35 @@ async fn a_build_requirement_the_lockfile_leaves_out_is_a_partial_tree() {
         let expected: &[&str] = if expected { &["pyproject.toml"] } else { &[] };
         let found = partial(&files, "pyproject.toml", true).await;
         assert_eq!(found, expected, "{manifest}");
+    }
+}
+
+/// However TOML spells a requirement on a package the project locks, its extras count.
+#[tokio::test]
+async fn an_extra_of_a_build_requirement_is_never_missed() {
+    let locked = format!("{UV}{UV_TOOL}");
+    let cases = [
+        (r#""tool[tool-x]>=1""#, true),
+        (r#""""tool[x]>=1""""#, true),
+        (r#""""tool[x]""""#, true),
+        ("\"\"\"\ntool[x]>=1\"\"\"", true),
+        (r#""tool\u005bx]>=1""#, true),
+        (r#""tool\u005bx]""#, true),
+        (r#""tool[x] (>=1)""#, true),
+        (r#""tool[x]; python_version > '3'""#, true),
+        // No extra to miss.
+        (r#""tool; python_version > '3'""#, false),
+        (r#""tool (>=1)""#, false),
+        ("'tool'", false),
+    ];
+    for (requirement, expected) in cases {
+        let manifest = format!(
+            "[project]\nname = \"app\"\ndependencies = [\"tool\"]\n[build-system]\nrequires = [{requirement}]\n"
+        );
+        let files = [("pyproject.toml", manifest.as_str()), ("uv.lock", &locked)];
+        let expected: &[&str] = if expected { &["pyproject.toml"] } else { &[] };
+        let found = partial(&files, "pyproject.toml", true).await;
+        assert_eq!(found, expected, "{requirement}");
     }
 }
 
