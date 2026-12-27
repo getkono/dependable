@@ -4,7 +4,7 @@ use dependable_fetch::PackageSource;
 use dependable_fetch::osv::Advisory;
 use serde::Serialize;
 
-use super::{ManifestReport, Summary, current_display};
+use super::{ManifestReport, Summary, current_display, inert_json};
 use crate::gate::{Accepted, AdvisoryData, PolicyReport, Verdict};
 use dependable_fetch::core::Gap;
 
@@ -251,6 +251,6 @@ pub fn render(reports: &[ManifestReport], verdict: &Verdict) -> anyhow::Result<(
             .collect(),
         results,
     };
-    outln!("{}", serde_json::to_string_pretty(&output)?)?;
+    outln!("{}", inert_json(&serde_json::to_string_pretty(&output)?))?;
     Ok(())
 }

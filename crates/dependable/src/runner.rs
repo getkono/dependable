@@ -2162,7 +2162,7 @@ pub async fn run_report(args: crate::cli::ReportArgs) -> anyhow::Result<ExitCode
             errln!("wrote {}", path_text(&path));
         }
         None => {
-            output::write_stdout(format_args!("{document}"))
+            output::write_stdout(format_args!("{}", output::inert_html(&document)))
                 .context("writing the report to stdout")?;
         }
     }

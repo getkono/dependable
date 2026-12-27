@@ -701,7 +701,7 @@ fn assert_inert(output: &str) {
     assert!(
         !output
             .lines()
-            .any(|line| line.trim_start().starts_with("::")),
+            .any(|line| line.trim_start().starts_with("::") || line.contains("##[")),
         "{output}"
     );
 }
@@ -713,14 +713,16 @@ fn names_and_constraints_cannot_control_the_terminal_or_the_runner() {
     let tmp = tempfile::TempDir::new().expect("temp dir");
     std::fs::write(
         tmp.path().join("package.json"),
-        r#"{"name": "app\n::stop-commands::t", "version": "1\u001b[2J",
-            "dependencies": {"evil\n::stop-commands::t\t\u001b[31m": "1.0\n::error::x"}}"#,
+        r###"{"name": "app\n::stop-commands::t", "version": "1\u001b[2J",
+            "dependencies": {"evil\n::stop-commands::t\t\u001b[31m": "1.0\n::error::x",
+                "##[stop-commands]t": "1.0 ##[error]x"}}"###,
     )
     .expect("write the manifest");
     std::fs::write(
         tmp.path().join("Cargo.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
-         [dependencies]\n\"evil\\n::stop-commands::t\\u001b\\\\\" = \"1.0\"\n",
+         [dependencies]\n\"evil\\n::stop-commands::t\\u001b\\\\\" = \"1.0\"\n\
+         \"##[stop-commands]t\" = \"1.0\"\n",
     )
     .expect("write the manifest");
     let path = tmp.path().to_str().expect("a UTF-8 path");
@@ -731,6 +733,15 @@ fn names_and_constraints_cannot_control_the_terminal_or_the_runner() {
         assert!(
             stdout.contains(r"evil\n::stop-commands::t\t\u{1b}[31m"),
             "{stdout}"
+        );
+    }
+    for command in ["list", "tree"] {
+        let stdout = run(&[command, path, "--format", "json"]);
+        assert_inert(&stdout);
+        let document: Value = serde_json::from_str(&stdout).expect("JSON");
+        assert!(
+            document.to_string().contains("\"##[stop-commands]t\""),
+            "the document no longer says what the name is: {stdout}"
         );
     }
     let text = run(&["list", path, "--format", "text"]);

@@ -232,21 +232,57 @@ pub fn render(
     }
 }
 
-/// `text` with every control character escaped.
+/// How GitHub's older workflow commands begin. Its runner looks for them anywhere in a line,
+/// where it takes a `::command` only at the start.
+const BRACKET_COMMAND: &str = "##[";
+
+/// `text` with every control character escaped, and no GitHub `##[command]` in it.
 ///
 /// Package names, paths and constraints come from files this tool does not control. One
 /// carrying an escape sequence could repaint the terminal, and one carrying a newline
 /// could forge a line of output or a GitHub workflow command.
 #[must_use]
 pub fn printable(text: &str) -> String {
-    text.chars()
+    let escaped: String = text
+        .chars()
         .flat_map(|c| {
             let escape = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
             let escaped = escape.then(|| c.escape_default());
             let plain = (!escape).then_some(c);
             escaped.into_iter().flatten().chain(plain)
         })
-        .collect()
+        .collect();
+    escaped.replace(BRACKET_COMMAND, "#\\u{23}[")
+}
+
+/// A JSON document that means the same and holds no GitHub `##[command]`. A `#` can only be
+/// inside a string there.
+#[must_use]
+pub fn inert_json(document: &str) -> String {
+    document.replace(BRACKET_COMMAND, "#\\u0023[")
+}
+
+/// An HTML document that reads the same and holds no GitHub workflow command, for a report
+/// written to stdout. What a repository wrote is only in the body, after the styles.
+#[cfg(feature = "report")]
+#[must_use]
+pub fn inert_html(document: &str) -> String {
+    let body = document
+        .rfind("</style>")
+        .map_or(0, |at| at + "</style>".len());
+    let (head, body) = document.split_at(body);
+    let mut out = head.to_owned();
+    for line in body.split_inclusive(['\n', '\r']) {
+        let text = line.trim_start();
+        if text.starts_with("::") {
+            out.push_str(&line[..line.len() - text.len()]);
+            out.push_str("&#58;");
+            out.push_str(&text[1..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out.replace(BRACKET_COMMAND, "#&#35;[")
 }
 
 /// [`printable`], for an error that is meant to span lines, as a TOML one does. A line that
@@ -404,6 +440,30 @@ mod tests {
             locked_packages: None,
             installed: Vec::new(),
         }
+    }
+
+    /// The runner acts on `##[` wherever it is, and on `::` at the start of a line.
+    #[test]
+    fn no_output_can_hold_a_workflow_command() {
+        assert_eq!(printable("a###[stop]"), r"a##\u{23}[stop]");
+        assert_eq!(printable("C## [x] #[y]"), "C## [x] #[y]");
+        let lines = printable_lines("in ##[stop]\n ::stop::t");
+        assert_eq!(lines, "in #\\u{23}[stop]\n|  ::stop::t");
+
+        let json = inert_json(r###"{"name": "##[stop]"}"###);
+        assert!(!json.contains("##["), "{json}");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("still JSON");
+        assert_eq!(value["name"], "##[stop]");
+    }
+
+    #[cfg(feature = "report")]
+    #[test]
+    fn html_on_stdout_cannot_hold_a_workflow_command() {
+        let html = "<style>\n::selection {}\n</style>\n<p>a::b\n ::stop::t\r::x ##[stop]</p>\n";
+        assert_eq!(
+            inert_html(html),
+            "<style>\n::selection {}\n</style>\n<p>a::b\n &#58;:stop::t\r&#58;:x #&#35;[stop]</p>\n"
+        );
     }
 
     #[test]

@@ -51,6 +51,26 @@ fn hermetic_tree(name: &str) -> (TempDir, PathBuf, PathBuf) {
     (tmp, dir, config)
 }
 
+/// A CI job that prints the report has its runner read every line of it.
+#[test]
+fn a_report_on_stdout_cannot_control_the_runner() {
+    let (_tmp, dir) = workdir("report_hostile");
+    fs::write(
+        dir.join("package.json"),
+        r###"{"dependencies": {"evil\n::stop-commands::t": "file:x", "##[stop-commands]t": "file:y"}}"###,
+    )
+    .unwrap();
+    let output = run(&["report", dir.to_str().unwrap(), "--no-vuln"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("&#58;:stop-commands::t"), "{stdout}");
+    assert!(stdout.contains("#&#35;[stop-commands]t"), "{stdout}");
+    for line in stdout.lines() {
+        assert!(!line.contains("##["), "{line}");
+        assert!(!line.trim_start().starts_with("::"), "{line}");
+    }
+}
+
 #[test]
 fn report_writes_a_document_to_stdout() {
     let (_tmp, dir, config) = hermetic_tree("report_stdout");

@@ -439,7 +439,7 @@ fn the_document_tells_a_policy_that_passed_from_one_that_was_not_evaluated() {
 
 #[test]
 fn a_policy_message_cannot_control_the_terminal_or_the_runner() {
-    let hostile = r"evil\n::stop-commands::t\u001b[31m";
+    let hostile = r"evil\n::stop-commands::t\u001b[31m ##[stop-commands]t";
     let (tmp, config) = config(
         "policy_hostile",
         &format!(
@@ -454,11 +454,19 @@ fn a_policy_message_cannot_control_the_terminal_or_the_runner() {
         format!("{{\"dependencies\": {{\"{hostile}\": \"git+https://git.example/x.git\"}}}}"),
     )
     .expect("write the manifest");
-    for annotations in ["never", "always"] {
+    for (annotations, format) in [
+        ("never", "table"),
+        ("never", "text"),
+        ("never", "json"),
+        ("never", "sarif"),
+        ("always", "table"),
+    ] {
         let output = dependable()
             .args([
                 "check",
                 "--no-vuln",
+                "--format",
+                format,
                 "--annotations",
                 annotations,
                 "--config",
@@ -477,6 +485,14 @@ fn a_policy_message_cannot_control_the_terminal_or_the_runner() {
         );
         assert!(stderr.contains("policy not evaluated"), "{stderr}");
         assert!(!stderr.contains('\u{1b}'), "{stderr:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("[stop-commands]t"), "{stdout}");
+        // An annotation is itself a command, and the runner looks for no second one in it.
+        let printed = stderr.lines().filter(|line| !line.starts_with("::error "));
+        for line in stdout.lines().chain(printed) {
+            assert!(!line.contains("##["), "{format}: {line}");
+            assert!(!line.trim_start().starts_with("::"), "{format}: {line}");
+        }
         // The only commands the runner may see are the annotations asked for.
         let commands: Vec<_> = stderr
             .lines()

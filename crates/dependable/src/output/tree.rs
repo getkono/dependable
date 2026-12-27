@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 use dependable_fetch::{DependencyGraph, NodeKind, Placement, TreeNode, TreeOptions};
 use owo_colors::Style;
 
-use super::{paint, printable, write_stdout};
+use super::{inert_json, paint, printable, write_stdout};
 use serde::Serialize;
 
 use crate::cli::TreeFormat;
@@ -31,7 +31,7 @@ pub fn render(
 ) -> anyhow::Result<()> {
     let mut text = match format {
         TreeFormat::Tree => ascii(graph, nested, opts),
-        TreeFormat::Json => json(graph, nested, opts)?,
+        TreeFormat::Json => inert_json(&json(graph, nested, opts)?),
         TreeFormat::Dot => dot(graph, nested, opts),
     };
     if !text.ends_with('\n') {

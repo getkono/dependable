@@ -4,7 +4,7 @@
 use crate::gate::{Base, Unverified, Verdict};
 use crate::report::Report;
 
-use super::ManifestReport;
+use super::{ManifestReport, inert_json};
 
 /// Render `reports` as a SARIF v2.1.0 log on stdout.
 ///
@@ -22,7 +22,9 @@ pub fn render(
 ) -> anyhow::Result<()> {
     outln!(
         "{}",
-        crate::report::sarif::render(&report(reports, verdict, base, repository))?
+        inert_json(&crate::report::sarif::render(&report(
+            reports, verdict, base, repository
+        ))?)
     )?;
     Ok(())
 }

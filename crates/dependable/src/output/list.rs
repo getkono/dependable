@@ -14,7 +14,7 @@ use owo_colors::Style;
 use serde::Serialize;
 
 use crate::cli::Format;
-use crate::output::{kind_annotation, paint, path_text, posix, printable};
+use crate::output::{inert_json, kind_annotation, paint, path_text, posix, printable};
 
 /// The identifier of the JSON document's shape. Consumers can pin on it; any
 /// incompatible change to the shape takes a new version.
@@ -312,7 +312,7 @@ fn json(reports: &[ProjectReport], root: &Path) -> anyhow::Result<()> {
         },
         projects,
     };
-    outln!("{}", serde_json::to_string_pretty(&output)?)?;
+    outln!("{}", inert_json(&serde_json::to_string_pretty(&output)?))?;
     Ok(())
 }
 
