@@ -1,9 +1,23 @@
 //! Parser for Dart and Flutter's `pubspec.lock`. It records no edges.
 
 use crate::error::ParseError;
-use crate::lockfiles::json::{entries, text};
+use crate::lockfiles::json::{entries, text, web_address};
 use crate::lockfiles::resolved::{LockedPackage, ResolvedLockfile};
 use crate::yaml::documents;
+
+/// The registry source recorded for packages from pub.dev.
+const PUB_SOURCE: &str = "registry+https://pub.dev";
+
+/// Where a hosted package came from. pub.dev's address before its rename is still in older
+/// lockfiles, and so are entries that give a bare name, which is always a package there.
+fn hosted_source(entry: &serde_json::Value) -> String {
+    let url = entry.get("description").and_then(|d| text(d, "url"));
+    match url.map(|url| (url, web_address(url))) {
+        None | Some((_, Some((_, "pub.dev" | "pub.dartlang.org", _)))) => PUB_SOURCE.to_owned(),
+        Some((_, Some((scheme, host, path)))) => format!("registry+{scheme}://{host}{path}"),
+        Some((url, None)) => format!("registry+{url}"),
+    }
+}
 
 /// Parse `pubspec.lock`.
 ///
@@ -19,7 +33,7 @@ pub fn parse_dart_pubspec_lock(content: &str) -> Result<ResolvedLockfile, ParseE
     let packages = entries(root, "packages")
         .map(|(name, entry)| {
             let source = match text(entry, "source") {
-                Some("hosted") | None => Some("registry+https://pub.dev".to_owned()),
+                Some("hosted") | None => Some(hosted_source(entry)),
                 // Part of the Flutter or Dart SDK, or of this repository.
                 Some("sdk" | "path") => None,
                 Some(other) => Some(format!("{other}+")),
@@ -64,5 +78,32 @@ sdks:
             ]
         );
         assert!(parse_dart_pubspec_lock("").is_err());
+    }
+
+    #[test]
+    fn a_hosted_package_keeps_the_server_it_is_hosted_on() {
+        let lock = parse_dart_pubspec_lock(
+            "packages:
+  bare: {description: bare, source: hosted, version: \"1.0.0\"}
+  internal:
+    description: {name: internal, url: \"https://u:p@pub.corp.example/dart/\"}
+    source: hosted
+    version: \"1.0.0\"
+  renamed:
+    description: {name: renamed, url: \"https://pub.dartlang.org\"}
+    source: hosted
+    version: \"1.0.0\"
+",
+        )
+        .unwrap();
+        let sources: Vec<_> = lock.packages.iter().map(|p| p.source.as_deref()).collect();
+        assert_eq!(
+            sources,
+            [
+                Some(PUB_SOURCE),
+                Some("registry+https://pub.corp.example/dart/"),
+                Some(PUB_SOURCE),
+            ]
+        );
     }
 }
