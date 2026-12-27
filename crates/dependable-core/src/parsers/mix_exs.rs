@@ -5,7 +5,7 @@
 //! attribute of the same file that leads to, whatever branch it is in. A tuple anywhere else
 //! is not a dependency, and neither is one in a comment or a string. Every part of the list has
 //! to be accounted for: one taken from code outside the file, and one built by code this does
-//! not follow, is a gap.
+//! not follow, is a gap. So is a project that such code can give another list.
 //!
 //! An entry is `{:app, "requirement"}`, `{:app, options}` or `{:app, "requirement", options}`,
 //! or `app: …` in a keyword list. `git:` and `github:` make it [`PackageSource::Git`],
@@ -71,6 +71,31 @@ const OPTIONS: &[&str] = &[
     "warn_if_outdated",
 ];
 
+/// The modules of Elixir's own whose functions are followed.
+const LIST_MODULES: &[&str] = &["Enum", "Keyword", "Kernel", "List", "Stream"];
+
+/// The functions of those that give the first thing they are given, or less of it.
+const SIFTS: &[&str] = &[
+    "dedup",
+    "dedup_by",
+    "delete",
+    "drop",
+    "drop_while",
+    "filter",
+    "reject",
+    "reverse",
+    "shuffle",
+    "slice",
+    "sort",
+    "sort_by",
+    "take",
+    "take_while",
+    "to_list",
+    "uniq",
+    "uniq_by",
+    "wrap",
+];
+
 /// A regular expression compiled once.
 macro_rules! regex {
     ($pattern:expr) => {{
@@ -127,6 +152,7 @@ impl Parser for MixExsParser {
             computed: false,
             variables: HashMap::new(),
             work: 0,
+            active: HashSet::new(),
         };
         read.project();
         read.found.sort_by_key(|(at, _)| *at);
@@ -176,8 +202,10 @@ struct Source<'a> {
 /// What a variable of one function is given.
 struct Variable {
     values: Vec<Range<usize>>,
-    /// It is also given a value that is only a part of something, as a parameter is, or one
-    /// that [`MAX_WORK`] left no room to look for.
+    /// Where it is a parameter of the function, if it is one.
+    parameter: Option<usize>,
+    /// It is also given a value that is only a part of something, or one that [`MAX_WORK`]
+    /// left no room to look for.
     is_part: bool,
 }
 
@@ -501,7 +529,7 @@ impl<'a> Source<'a> {
         let is_match = |rest: &str| {
             rest.starts_with('=') && !["==", "=~", "=>"].iter().any(|op| rest.starts_with(op))
         };
-        let (mut values, mut is_part) = (Vec::new(), false);
+        let (mut values, mut parameter, mut is_part) = (Vec::new(), None, false);
         // Where the brackets around a pattern end.
         let mut pattern = from;
         for token in regex!(r"[\[({]|\b[a-z_]\w*[?!]?").find_iter(&shape[from..]) {
@@ -520,7 +548,9 @@ impl<'a> Source<'a> {
                 continue;
             }
             let rest = shape[stop..].trim_start();
-            if start < body || start < pattern || self.is_pattern(stop) {
+            if start < body {
+                parameter.get_or_insert(start);
+            } else if start < pattern || self.is_pattern(stop) {
                 is_part = true;
             } else if is_match(rest) {
                 *work += rest.len();
@@ -532,7 +562,79 @@ impl<'a> Source<'a> {
                 values.extend(value.into_iter().next());
             }
         }
-        (is_part || !values.is_empty()).then_some(Variable { values, is_part })
+        (is_part || parameter.is_some() || !values.is_empty()).then_some(Variable {
+            values,
+            parameter,
+            is_part,
+        })
+    }
+
+    /// Where in the arguments of its function the parameter at `at` is. `None` where that does
+    /// not say which argument it stands for.
+    fn position(&self, at: usize) -> Option<usize> {
+        let (head, _) = self.clause(at)?;
+        let open = self.trimmed(head.clone()).start;
+        // A default value moves the ones after it.
+        if self.shape.as_bytes()[open] != b'(' || self.shape[head.clone()].contains("\\\\") {
+            return None;
+        }
+        let parts = self.split(open + 1..self.pairs[&open]);
+        parts.iter().position(|part| part.contains(&at))
+    }
+
+    /// What the loosest operator in `code` is between, each with the sign before it, or only
+    /// the side that gives the value. `surface` is the surface of `code`.
+    fn operands<'s>(
+        &self,
+        code: &Range<usize>,
+        surface: &'s str,
+    ) -> Option<Vec<(&'s str, Range<usize>)>> {
+        let part = |from: usize, to: usize| self.trimmed(code.start + from..code.start + to);
+        if let Some(sign) = regex!(r"[^=!<>~|&+*/^.:-]=(?:[^=~>]|$)").find(surface) {
+            return Some(vec![("=", part(sign.start() + 2, surface.len()))]);
+        }
+        for operator in [
+            regex!(r"\s\|\s"),
+            regex!(r"\|\||\bor\b"),
+            regex!(r"&&|\band\b"),
+            regex!(r"\|>"),
+            regex!(r"\+\+|--"),
+        ] {
+            let mut operands = Vec::new();
+            let (mut before, mut from) = ("", 0);
+            for sign in operator.find_iter(surface) {
+                operands.push((before, part(from, sign.start())));
+                (before, from) = (sign.as_str(), sign.end());
+            }
+            if operands.is_empty() {
+                continue;
+            }
+            if matches!(before, "&&" | "and") {
+                // What is before the last of these is only given when it is nil or false.
+                operands.clear();
+            }
+            operands.push((before, part(from, surface.len())));
+            return Some(operands);
+        }
+        None
+    }
+
+    /// The name at the start of `code`, a name or a call, with the arguments, and whether it
+    /// is only a name. `None` where it is neither.
+    fn called(&self, code: &Range<usize>) -> Option<(&str, Vec<Range<usize>>, bool)> {
+        let name = regex!(r"^@?[A-Za-z_][\w.]*[?!]?").find(&self.shape[code.clone()])?;
+        let rest = code.start + name.end()..code.end;
+        let after = &self.shape[rest.clone()];
+        let is_call = self.pairs.get(&rest.start) == Some(&(code.end - 1));
+        let arguments = if is_call {
+            self.split(rest.start + 1..rest.end - 1)
+        } else if after.is_empty() || after.starts_with(char::is_whitespace) {
+            self.split(rest)
+        } else {
+            return None;
+        };
+        let is_bare = !is_call && arguments.is_empty();
+        Some((name.as_str(), arguments, is_bare))
     }
 
     /// The name and the value of `name: value`.
@@ -544,9 +646,16 @@ impl<'a> Source<'a> {
         Some((name, self.trimmed(part.start + caps[0].len()..part.end)))
     }
 
+    /// The rest in `part | rest`, where `part` is the last of a list.
+    fn tail(&self, part: &Range<usize>) -> Option<Range<usize>> {
+        let surface = self.surface(part.clone());
+        let sign = regex!(r"[^|]\|(?:[^|>]|$)").find(&surface)?;
+        Some(self.trimmed(part.start + sign.start() + 2..part.end))
+    }
+
     /// Whether `part`, the last of a list, is followed by `| rest`.
     fn has_tail(&self, part: &Range<usize>) -> bool {
-        regex!(r"[^|]\|(?:[^|>]|$)").is_match(&self.surface(part.clone()))
+        self.tail(part).is_some()
     }
 
     /// Where the text of the string at `part` is, when it is all there is and says what it
@@ -556,6 +665,12 @@ impl<'a> Source<'a> {
         let inside = part.start + 1..part.end.saturating_sub(1);
         (whole && !self.text[inside.clone()].contains(['\\', '#'])).then_some(inside)
     }
+}
+
+/// The word at the start of `code` that has one value for each of its branches.
+fn branch_word(code: &str) -> Option<&str> {
+    let word = regex!(r"^(?:if|unless|case|cond|with|for|try|receive)\b").find(code)?;
+    Some(word.as_str())
 }
 
 /// Whether `rest` starts with an operator, so it goes on with the line above it.
@@ -744,17 +859,48 @@ struct Read<'a> {
     variables: HashMap<(Option<usize>, &'a str), Option<Rc<Variable>>>,
     /// How much of [`MAX_WORK`] has been done.
     work: usize,
+    /// The functions and values that [`Read::origin`] is in the middle of.
+    active: HashSet<(usize, usize)>,
+}
+
+/// Where the `deps:` of a piece of a project comes from. Of several that a piece may be, the
+/// greatest counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Origin {
+    /// The piece is one that is being looked at already, or is never given.
+    Nothing,
+    /// This file, whatever comes after it in the same list.
+    Here,
+    /// It has none.
+    Absent,
+    /// Code outside this file can give one, or replace the one there is.
+    Outside,
+}
+
+impl Origin {
+    /// That of a list where this one's `deps:` counts before that of `other`.
+    fn before(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Here | Self::Outside, _) => self,
+            (_, Self::Here | Self::Outside) => other,
+            _ => self.min(other),
+        }
+    }
 }
 
 impl<'a> Read<'a> {
     fn project(&mut self) {
         let source = self.source;
         let bodies = |name| source.functions.get(name).into_iter().flatten().cloned();
-        let mut lists = Vec::new();
+        let (mut lists, mut holders) = (Vec::new(), Vec::new());
         let mut is_whole = true;
         for body in bodies("project") {
             let given = self.lists(&body);
-            is_whole &= !given.is_empty() || self.is_plain(&body);
+            if given.is_empty() {
+                is_whole &= self.is_plain(&body);
+            } else {
+                holders.push(body);
+            }
             lists.extend(given);
         }
         if lists.is_empty() {
@@ -789,6 +935,11 @@ impl<'a> Read<'a> {
                 }
             }
         }
+        // Last, so that it takes nothing from the work of reading the lists.
+        self.computed = self.computed
+            || holders
+                .iter()
+                .any(|body| self.origin_of_body(body, &[], 0) == Origin::Outside);
     }
 
     /// The values `deps:` has in the project that `body` gives, itself or through the
@@ -838,6 +989,233 @@ impl<'a> Read<'a> {
             code.extend(self.mentioned(piece, &others));
         }
         lists
+    }
+
+    /// Where the `deps:` of what `body` gives comes from, when it is given `arguments`.
+    fn origin_of_body(
+        &mut self,
+        body: &Range<usize>,
+        arguments: &[Origin],
+        depth: usize,
+    ) -> Origin {
+        let key = (body.start, body.end);
+        if !self.active.insert(key) {
+            return Origin::Nothing;
+        }
+        self.work += body.len();
+        let results = self.source.results(body.clone());
+        let origin = match results.is_empty() {
+            true => Origin::Absent,
+            false => self.origin_of_any(&results, arguments, depth),
+        };
+        self.active.remove(&key);
+        origin
+    }
+
+    /// The same for what may be any of `pieces`.
+    fn origin_of_any(
+        &mut self,
+        pieces: &[Range<usize>],
+        arguments: &[Origin],
+        depth: usize,
+    ) -> Origin {
+        let origins = pieces.iter().map(|at| self.origin(at, arguments, depth));
+        origins.max().unwrap_or(Origin::Outside)
+    }
+
+    /// The same for `code`, one expression.
+    fn origin(&mut self, code: &Range<usize>, arguments: &[Origin], depth: usize) -> Origin {
+        let source = self.source;
+        self.work += code.len() + 1;
+        if code.is_empty() || depth > MAX_DEPTH || self.work > MAX_WORK {
+            return Origin::Outside;
+        }
+        let depth = depth + 1;
+        // Arguments without the brackets of the list they are.
+        if source.keyword(code).is_some() {
+            return self.origin_in_list(code.clone(), arguments, depth);
+        }
+        let mut surface = source.surface(code.clone());
+        if let Some(word) = branch_word(&surface) {
+            let (branches, end) = self.branches(code, &surface, word.len());
+            if end == code.end {
+                // `for` gives a list of what its branch gives.
+                return match word {
+                    "for" => Origin::Outside,
+                    _ => self.origin_of_any(&branches, arguments, depth),
+                };
+            }
+            surface.replace_range(..end - code.start, &"x".repeat(end - code.start));
+        }
+        if let Some(operands) = source.operands(code, &surface) {
+            let mut origin = Origin::Nothing;
+            for (i, (sign, operand)) in operands.iter().enumerate() {
+                origin = match *sign {
+                    // It only takes from what is before it.
+                    "--" => continue,
+                    "|>" => self.origin_of_call(operand, Some(origin), arguments, depth),
+                    "||" | "or" => origin.max(self.origin(operand, arguments, depth)),
+                    _ if i == 0 => self.origin(operand, arguments, depth),
+                    _ => origin.before(self.origin(operand, arguments, depth)),
+                };
+            }
+            return origin;
+        }
+
+        let shape = &source.shape[code.clone()];
+        let is_whole = source.pairs.get(&code.start) == Some(&(code.end - 1));
+        let inside = code.start + 1..code.end.saturating_sub(1);
+        match shape.as_bytes()[0] {
+            b'[' if is_whole => self.origin_in_list(inside, arguments, depth),
+            b'(' if is_whole => self.origin_of_body(&inside, arguments, depth),
+            b'{' if is_whole => {
+                match regex!(r#"^\{\s*:"?(\w+)"?\s*,"#)
+                    .captures(shape)
+                    .and_then(|caps| caps.get(1))
+                {
+                    Some(name) if &source.text[code.start..][name.range()] == "deps" => {
+                        Origin::Here
+                    }
+                    Some(_) => Origin::Absent,
+                    None => Origin::Outside,
+                }
+            }
+            _ if regex!(r#"^(?::\w+[?!]?|"[^"]*"|\d+)$"#).is_match(shape) => Origin::Absent,
+            _ => self.origin_of_call(code, None, arguments, depth),
+        }
+    }
+
+    /// The same for the list with `inside` in its brackets, where the first `deps:` counts.
+    fn origin_in_list(
+        &mut self,
+        inside: Range<usize>,
+        arguments: &[Origin],
+        depth: usize,
+    ) -> Origin {
+        let source = self.source;
+        let mut origin = Origin::Absent;
+        for part in source.split(inside) {
+            origin = match source.keyword(&part) {
+                Some(("deps", _)) => Origin::Here,
+                Some(_) => match source.tail(&part) {
+                    Some(tail) => self.origin(&tail, arguments, depth),
+                    None => continue,
+                },
+                None => origin.before(self.origin(&part, arguments, depth)),
+            };
+            if matches!(origin, Origin::Here | Origin::Outside) {
+                break;
+            }
+        }
+        origin
+    }
+
+    /// The same for `code`, a name or a call, which is given `piped` first.
+    fn origin_of_call(
+        &mut self,
+        code: &Range<usize>,
+        piped: Option<Origin>,
+        arguments: &[Origin],
+        depth: usize,
+    ) -> Origin {
+        let source = self.source;
+        let Some((name, given, is_bare)) = source.called(code) else {
+            return Origin::Outside;
+        };
+        if let Some(attribute) = name.strip_prefix('@') {
+            let values = source.attributes.get(attribute);
+            return match values.filter(|_| is_bare && piped.is_none()) {
+                Some(values) => {
+                    let origins = values.iter().map(|at| self.origin_of_body(at, &[], depth));
+                    origins.max().unwrap_or(Origin::Outside)
+                }
+                None => Origin::Outside,
+            };
+        }
+        if matches!(name, "raise" | "throw" | "Mix.raise") {
+            return Origin::Nothing;
+        }
+        if matches!(name, "nil" | "true" | "false") {
+            return Origin::Absent;
+        }
+
+        if let Some((module, function)) = name.split_once('.') {
+            if !LIST_MODULES.contains(&module) {
+                return Origin::Outside;
+            }
+            let mut given = given.iter();
+            let first = piped.or_else(|| {
+                let first = given.next()?;
+                Some(self.origin(first, arguments, depth))
+            });
+            let (Some(first), second) = (first, given.next()) else {
+                return Origin::Outside;
+            };
+            return match (function, second) {
+                ("merge" | "concat" | "flatten", None) => first,
+                ("merge" | "concat" | "flatten", Some(second)) => {
+                    // `merge(project, name: value, …)`.
+                    let last = given.next_back();
+                    let is_keyword = source.keyword(second).is_some();
+                    let end = last.filter(|_| is_keyword).unwrap_or(second).end;
+                    let second = self.origin(&(second.start..end), arguments, depth);
+                    match function {
+                        // A function chooses between the two of each name.
+                        "merge" if last.is_some() && !is_keyword && second != Origin::Absent => {
+                            Origin::Outside
+                        }
+                        "merge" => second.before(first),
+                        _ => first.before(second),
+                    }
+                }
+                // What is left of a list may be without its `deps:`.
+                _ if SIFTS.contains(&function) => first.max(Origin::Absent),
+                (
+                    "put" | "put_new" | "put_new_lazy" | "replace" | "replace!" | "replace_lazy"
+                    | "update" | "update!",
+                    Some(key),
+                ) if module == "Keyword" => match &source.shape[key.clone()] {
+                    ":deps" => Origin::Here,
+                    key if regex!(r"^:\w+[?!]?$").is_match(key) => first,
+                    _ => Origin::Outside,
+                },
+                _ => Origin::Outside,
+            };
+        }
+
+        let mut origin = None;
+        let is_variable = is_bare && piped.is_none();
+        let variable = is_variable.then(|| self.variable(name, code.start));
+        if let Some(variable) = variable.flatten() {
+            let mut of = match variable.is_part {
+                true => Origin::Outside,
+                false => Origin::Nothing,
+            };
+            if let Some(at) = variable.parameter {
+                let argument = source.position(at).and_then(|at| arguments.get(at));
+                of = of.max(argument.copied().unwrap_or(Origin::Outside));
+            }
+            for value in &variable.values {
+                of = of.max(self.origin_of_body(value, arguments, depth));
+            }
+            origin = Some(of);
+        }
+        if let Some(bodies) = source.functions.get(name) {
+            let mut passed: Vec<_> = piped.into_iter().collect();
+            for argument in &given {
+                passed.push(self.origin(argument, arguments, depth));
+            }
+            for body in bodies {
+                // One that calls itself is not read again, but what it is given may be new.
+                if self.active.contains(&(body.start, body.end))
+                    && passed.contains(&Origin::Outside)
+                {
+                    return Origin::Outside;
+                }
+                origin = origin.max(Some(self.origin_of_body(body, &passed, depth)));
+            }
+        }
+        origin.unwrap_or(Origin::Outside)
     }
 
     /// Whether `body` gives one list that is written out, so what is not in it is not there.
@@ -912,10 +1290,8 @@ impl<'a> Read<'a> {
         let mut surface = source.surface(code.clone());
         let mut push = |range: Range<usize>| next.push((range, Role::Expression));
 
-        if let Some(word) =
-            regex!(r"^(?:if|unless|case|cond|with|for|try|receive)\b").find(&surface)
-        {
-            let (branches, end) = self.branches(&code, &surface, word.end());
+        if let Some(word) = branch_word(&surface) {
+            let (branches, end) = self.branches(&code, &surface, word.len());
             self.computed |= branches.is_empty();
             branches.into_iter().for_each(&mut push);
             if end == code.end {
@@ -925,37 +1301,11 @@ impl<'a> Read<'a> {
             surface.replace_range(..end - code.start, &"x".repeat(end - code.start));
         }
 
-        // The loosest operator first.
-        if let Some(sign) = regex!(r"[^=!<>~|&+*/^.:-]=(?:[^=~>]|$)").find(&surface) {
-            return push(code.start + sign.start() + 2..code.end);
-        }
-        for operator in [
-            regex!(r"\s\|\s"),
-            regex!(r"\|\||\bor\b"),
-            regex!(r"&&|\band\b"),
-            regex!(r"\|>"),
-            regex!(r"\+\+|--"),
-        ] {
-            let signs: Vec<_> = operator.find_iter(&surface).map(|m| m.range()).collect();
-            if signs.is_empty() {
-                continue;
-            }
-            let first = &surface[signs[0].clone()];
-            if matches!(first, "&&" | "and") {
-                // What is before the last of these is only given when it is nil or false.
-                let last = signs[signs.len() - 1].end;
-                return push(source.trimmed(code.start + last..code.start + surface.len()));
-            }
-            let is_pipe = first == "|>";
-            let mut from = 0;
-            let ends = signs.iter().map(|sign| (sign.start, sign.end));
-            for (i, (end, start)) in ends.chain([(surface.len(), 0)]).enumerate() {
-                let operand = source.trimmed(code.start + from..code.start + end);
-                from = start;
-                if is_pipe && i > 0 {
-                    self.call(operand, true, next);
-                } else {
-                    next.push((operand, Role::Expression));
+        if let Some(operands) = source.operands(&code, &surface) {
+            for (sign, operand) in operands {
+                match sign {
+                    "|>" => self.call(operand, true, next),
+                    _ => next.push((operand, Role::Expression)),
                 }
             }
             return;
@@ -1030,23 +1380,10 @@ impl<'a> Read<'a> {
     /// `piped`.
     fn call(&mut self, code: Range<usize>, piped: bool, next: &mut Vec<(Range<usize>, Role)>) {
         let source = self.source;
-        let shape = &source.shape[code.clone()];
-        let Some(name) = regex!(r"^@?[A-Za-z_][\w.]*[?!]?").find(shape) else {
+        let Some((name, arguments, is_bare)) = source.called(&code) else {
             self.computed |= !code.is_empty();
             return;
         };
-        let (name, rest) = (name.as_str(), code.start + name.end()..code.end);
-        let after = &source.shape[rest.clone()];
-        let is_call = source.pairs.get(&rest.start) == Some(&(code.end - 1));
-        let arguments = if is_call {
-            source.split(rest.start + 1..rest.end - 1)
-        } else if after.is_empty() || after.starts_with(char::is_whitespace) {
-            source.split(rest)
-        } else {
-            self.computed = true;
-            return;
-        };
-        let is_bare = !is_call && arguments.is_empty();
         if let Some(attribute) = name.strip_prefix('@') {
             match source.attributes.get(attribute) {
                 Some(values) => next.extend(values.iter().cloned().map(|at| (at, Role::List))),
@@ -1059,16 +1396,14 @@ impl<'a> Read<'a> {
             if module == "Mix" && function == "raise" {
                 return;
             }
-            if !matches!(module, "Enum" | "Keyword" | "List" | "Stream" | "Kernel") {
+            if !LIST_MODULES.contains(&module) {
                 self.elsewhere = true;
                 return;
             }
             // These give what they are given, or less of it.
             let taken = match function {
                 "concat" | "merge" | "flatten" => arguments.len(),
-                "dedup" | "dedup_by" | "delete" | "drop" | "drop_while" | "filter" | "reject"
-                | "reverse" | "shuffle" | "slice" | "sort" | "sort_by" | "take" | "take_while"
-                | "to_list" | "uniq" | "uniq_by" | "wrap" => usize::from(!piped),
+                _ if SIFTS.contains(&function) => usize::from(!piped),
                 _ => {
                     self.computed = true;
                     return;
@@ -1090,7 +1425,7 @@ impl<'a> Read<'a> {
         let function = source.functions.get(name);
         self.elsewhere |= variable.is_none() && function.is_none();
         if let Some(variable) = variable {
-            self.computed |= variable.is_part;
+            self.computed |= variable.is_part || variable.parameter.is_some();
             next.extend(variable.values.iter().map(|at| (at.clone(), Role::List)));
         }
         let bodies = function.into_iter().flatten().cloned();
@@ -1651,6 +1986,75 @@ end
             assert_eq!(names(&content), ["a", "b"], "{deps}");
             assert!(parse(&content).gaps.is_empty(), "{deps}");
         }
+    }
+
+    #[test]
+    fn a_list_that_other_code_can_replace_is_a_gap() {
+        const LIST: &str = "[app: :a, deps: [{:plug, \"1.0.0\"}]]";
+        for project in [
+            "Keyword.merge(LIST, Shared.options())",
+            "LIST |> Shared.with_deps()",
+            "LIST |> Keyword.merge(Shared.options())",
+            "LIST |> Keyword.put(:version, \"1\") |> Shared.finish()",
+            "Shared.finish(LIST)",
+            "Shared.options() ++ LIST",
+            "[Shared.option(), {:deps, [{:plug, \"1.0.0\"}]}]",
+            "[{name(), []}, {:deps, [{:plug, \"1.0.0\"}]}]",
+            "[app: :a] ++ Shared.options() ++ LIST",
+            "Enum.reject(LIST, &is_nil/1) ++ Shared.options()",
+            "LIST |> Enum.map(&Shared.option/1)",
+            "Keyword.put(LIST, Shared.key(), [])",
+            "Keyword.merge(LIST, [deps: []], &Shared.pick/3)",
+            "Shared.options() || LIST",
+            "if(ci?(), do: LIST, else: Shared.project())",
+            "Keyword.merge(LIST, @undefined)",
+            "for option <- LIST, do: Shared.option(option)",
+            "with_docs(LIST)\n  defp with_docs(base), do: Keyword.merge(base, Shared.options())",
+            "LIST |> with_docs()\n  defp with_docs(base), do: Shared.finish(base)",
+            "with_docs(1, Shared.project())\n  defp with_docs(_, base), do: base ++ LIST",
+            "with_docs()\n  defp with_docs(base \\\\ Shared.project()), do: base ++ LIST",
+            "again(LIST)\n  defp again(base), do: if(ci?(), do: base, else: again(Shared.all()))",
+            "(\n    {:ok, base} = Shared.project()\n    Keyword.merge(LIST, base)\n  )",
+            "(\n    base = LIST\n    base = Keyword.merge(base, Shared.options())\n    base\n  )",
+        ] {
+            let content = module(&format!("  def project, do: {project}").replace("LIST", LIST));
+            let parsed = parse(&content);
+            assert_eq!(names(&content), ["plug"], "{project}");
+            assert_eq!(parsed.gaps.len(), 1, "{project}: {:?}", parsed.gaps);
+        }
+        for project in [
+            "LIST ++ Shared.options()",
+            "LIST -- Shared.options()",
+            "Keyword.merge(Shared.options(), LIST)",
+            "Keyword.merge(LIST, version: Shared.version(), docs: docs())",
+            "Keyword.merge(LIST, [version: \"1\"], &Shared.pick/3)",
+            "[{:app, :a} | LIST]",
+            "[app: :a, version: \"1\"] ++ LIST ++ Shared.options()",
+            "Enum.concat([[app: :a], LIST])",
+            "LIST |> Keyword.put(:version, Shared.version()) |> Keyword.delete(:docs)",
+            "@base ++ [docs: []]\n  @base LIST",
+            "base(Mix.env())\n  defp base(_), do: LIST",
+            "base(Mix.env())\n  defp base(:test), do: LIST\n  defp base(_), do: raise(\"no\")",
+            "LIST |> with_docs(Mix.env())\n  \
+             defp with_docs(base, env), do: Keyword.merge(base, docs: docs(env))",
+            "ci?() && LIST || nil",
+            "case Mix.env() do\n    :test -> LIST\n    _ -> [app: :a]\n  end",
+            "(\n    base = LIST\n    base = Keyword.merge(base, version: \"1\")\n    base\n  )",
+        ] {
+            let content = module(&format!("  def project, do: {project}").replace("LIST", LIST));
+            let parsed = parse(&content);
+            assert_eq!(names(&content), ["plug"], "{project}");
+            assert!(parsed.gaps.is_empty(), "{project}: {:?}", parsed.gaps);
+        }
+        // However deep it is, there is an end to it.
+        let deep = format!("{}{LIST}{}", "(".repeat(20_000), ")".repeat(20_000));
+        let deep = parse(&module(&format!("  def project, do: {deep}")));
+        assert_eq!((deep.items.len(), deep.gaps.len()), (1, 1));
+        let calls: String = (0..200)
+            .map(|i| format!("  defp f{i}, do: f{0}() ++ f{0}()\n", i + 1))
+            .collect();
+        let calls = format!("  def project, do: f0() ++ {LIST}\n{calls}  defp f200, do: []");
+        assert_eq!(parse(&module(&calls)).gaps.len(), 1);
     }
 
     #[test]
