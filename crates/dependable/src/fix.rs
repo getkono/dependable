@@ -492,14 +492,19 @@ fn plan_fixes(
         // with or without the flag. Every refusal `rewrite_constraint` makes reads
         // only the constraint, never the version it would write, so asking it with
         // the constraint itself as the version answers the question.
-        if item.is_pinned(ecosystem) && !all {
-            let reason = rewrite_constraint(
-                &item.version_constraint,
-                &item.version_constraint,
-                ecosystem,
-            )
-            .err()
-            .unwrap_or(DeclineReason::Pinned);
+        //
+        // A bare partial Composer version (`3.0`) is a pin `is_pinned` does not count.
+        // Its best compatible release is the one it pins, or none where that release does
+        // not exist, so it takes the newest release from here too.
+        let refusal = rewrite_constraint(
+            &item.version_constraint,
+            &item.version_constraint,
+            ecosystem,
+        )
+        .err();
+        let is_pin = item.is_pinned(ecosystem) || refusal == Some(DeclineReason::PartialPin);
+        if is_pin && !all {
+            let reason = refusal.unwrap_or(DeclineReason::Pinned);
             declined.push(Declined {
                 name: item.name.clone(),
                 constraint: item.version_constraint.clone(),
@@ -1388,6 +1393,37 @@ mod tests {
                     [(DeclineReason::EqualsPartial, Some(target))],
                     "{kind:?} all={all}: {declined:?}"
                 );
+            }
+        }
+    }
+
+    /// A partial Composer version is a pin, so its best compatible release is the pinned one,
+    /// or none where that release does not exist. Neither is an update to name: the note
+    /// names the newest release, whichever way the pin is written.
+    #[test]
+    fn a_partial_composer_pin_names_the_newest_release() {
+        let kind = ManifestKind::ComposerJson;
+        for constraint in ["3.0", "v3", "=3.0"] {
+            let content = format!(r#"{{ "require": {{ "twig/twig": "{constraint}" }} }}"#);
+            for compatible in [Some("3.0.0"), None] {
+                let mut results = results_for(kind, &content, &[("twig/twig", "3.28.0")]);
+                assert_eq!(results.len(), 1, "{constraint}: one item expected");
+                results[0].latest_compatible = compatible.map(str::to_string);
+                for all in [false, true] {
+                    let (updated, records, declined) =
+                        plan_fixes(&content, &results, all, false, Some(kind.ecosystem()))
+                            .expect("the plan applies");
+                    assert_eq!(updated, content, "{constraint} all={all}");
+                    assert!(records.is_empty(), "{constraint} all={all}: {records:?}");
+                    assert_eq!(
+                        declined
+                            .iter()
+                            .map(|item| (item.reason, item.target.as_deref()))
+                            .collect::<Vec<_>>(),
+                        [(DeclineReason::PartialPin, Some("3.28.0"))],
+                        "{constraint} all={all} compatible={compatible:?}"
+                    );
+                }
             }
         }
     }
