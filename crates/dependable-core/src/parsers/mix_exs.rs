@@ -207,6 +207,7 @@ impl<'a> Source<'a> {
             let mut body = None;
             let mut blocks = 0usize;
             let mut end = limit;
+            let mut one_line = false;
             for word in regex!(r"\b(?:do|fn|end)\b").find_iter(&shape[name.end..limit]) {
                 let (from, to) = (name.end + word.start(), name.end + word.end());
                 let is_key = shape[to..].starts_with(':');
@@ -214,7 +215,10 @@ impl<'a> Source<'a> {
                     continue;
                 }
                 match (word.as_str(), body) {
-                    ("do", None) => body = Some(to + usize::from(is_key)),
+                    ("do", None) => {
+                        body = Some(to + usize::from(is_key));
+                        one_line = is_key;
+                    }
                     (_, None) => {}
                     _ if is_key => {}
                     ("end", _) if blocks == 0 => {
@@ -226,9 +230,34 @@ impl<'a> Source<'a> {
                 }
             }
             if let Some(start) = body {
+                let statement = self.end_of_statement(start);
+                // A block goes on past its first line.
+                if one_line
+                    && statement < end
+                    && !regex!(r"\b(?:do|fn)\b").is_match(&shape[start..statement])
+                {
+                    end = statement;
+                }
                 let bodies = self.functions.entry(&self.text[name.clone()]).or_default();
                 bodies.push(start..end);
             }
+        }
+    }
+
+    /// Where the statement at `start` ends: before a line that starts with a word, unless the
+    /// line above it goes on.
+    fn end_of_statement(&self, start: usize) -> usize {
+        let bytes = self.shape.as_bytes();
+        let mut at = self.trimmed(start..bytes.len()).start;
+        loop {
+            at = self.end_of_line(at);
+            let next = self.shape[at..].trim_start();
+            if bytes.get(at) != Some(&b'\n')
+                || next.starts_with(|c: char| c.is_ascii_alphabetic() || c == '@')
+            {
+                return at;
+            }
+            at = self.shape.len() - next.len();
         }
     }
 
@@ -726,6 +755,20 @@ impl Read<'_> {
         }
     }
 
+    /// The requirements that `name`, an attribute or a function of this file, can stand for.
+    /// `None` when it can be anything else.
+    fn named_requirement(&self, name: &str) -> Option<Vec<Range<usize>>> {
+        let source = self.source;
+        let values = match name.strip_prefix('@') {
+            Some(name) => source.attributes.get(name),
+            None => source
+                .functions
+                .get(name.strip_suffix("()").unwrap_or(name)),
+        }?;
+        let literal = |value: &Range<usize>| source.literal(&source.trimmed(value.clone()));
+        values.iter().map(literal).collect()
+    }
+
     /// Read the dependency at `at` on `app`, given what follows its name: a requirement,
     /// options, or both. False when that is neither.
     fn dependency(&mut self, at: usize, app: &str, values: &[Range<usize>]) -> bool {
@@ -743,13 +786,11 @@ impl Read<'_> {
             requirement = source.literal(first).map(|at| (at, true));
         } else if shape.starts_with([':', '{', '%', '_']) || shape.as_bytes()[0].is_ascii_digit() {
             return false;
-        } else if let Some([value]) = shape
-            .strip_prefix('@')
-            .and_then(|name| source.attributes.get(name).map(Vec::as_slice))
-            && let Some(literal) = source.literal(&source.trimmed(value.clone()))
-        {
+        } else if let Some(literals) = self.named_requirement(shape) {
             // Written elsewhere, where it may not be this dependency's alone.
-            requirement = Some((literal, false));
+            if let [literal] = &literals[..] {
+                requirement = Some((literal.clone(), false));
+            }
         } else if shape != "nil" && !shape.starts_with('~') {
             // It may as well be the options.
             unread = true;
@@ -1043,6 +1084,33 @@ end
         );
         assert!(m.gaps.is_empty(), "{:?}", m.gaps);
         assert!(!m.items[3].is_rewritable(), "the attribute may be shared");
+    }
+
+    #[test]
+    fn a_requirement_a_function_gives_is_not_taken_for_options() {
+        let content = r#"
+  defp deps, do: [{:one, one()}, {:two, two()}, {:other, other()}]
+  defp one, do: "~> 1.0"
+  if Version.match?(System.version(), "~> 1.17") do
+    defp two, do: "~> 1.0 or ~> 2.0"
+  else
+    defp two, do: "~> 1.0"
+  end
+  defp other, do: [organization: "acme"]
+"#;
+        let row = |name: &str, version: &str, source| (name.to_owned(), version.to_owned(), source);
+        assert_eq!(
+            read(content),
+            [
+                row("one", "~> 1.0", PackageSource::Registry),
+                row("two", "", PackageSource::Registry),
+                row("other", "", PackageSource::Unidentified),
+            ]
+        );
+        assert!(parse(content).items.iter().all(|i| !i.is_rewritable()));
+
+        let block = "defp deps, do: if ci?() do\n  a()\nelse\n  [{:b, nil}]\nend\ndefp a, do: [\n  {:a, nil}\n]\n++ [{:c, nil}]\n";
+        assert_eq!(names(block), ["b", "a", "c"]);
     }
 
     #[test]
