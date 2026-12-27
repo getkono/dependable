@@ -10,14 +10,19 @@
 //!
 //! Hermetic. The fixture declares nothing but path dependencies, so no registry
 //! fetch task and no OSV query is built — yet every declared dependency still
-//! yields a result for the policy engine to judge.
+//! yields a result for the policy engine to judge. The license tests have a local
+//! server stand in for the registry.
 //!
 //! Exit codes under test: `0` clean, `1` policy violation (the same code
 //! `--fail-on` already produces), `2` a policy that cannot be enforced.
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use tempfile::TempDir;
 
@@ -319,6 +324,158 @@ fn json_output_stays_machine_readable_while_findings_go_to_stderr() {
         "findings belong on stderr; stdout: {stdout}"
     );
     assert!(stderr.contains("denied_packages"), "stderr: {stderr}");
+}
+
+/// Serve `documents`, given as `(path, body)`, and 404 for anything else. Returns the
+/// address and the paths asked for.
+fn registry(
+    documents: &'static [(&'static str, &'static str)],
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = format!("http://{}", listener.local_addr().expect("local addr"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+            let found = documents.iter().find(|(at, _)| *at == path);
+            log.lock().expect("log").push(path);
+            let (code, body) = found.map_or((404, ""), |(_, body)| (200, body));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (address, asked)
+}
+
+/// `direct` is MIT since 2.0.0 and was GPL before, `copyleft` is GPL, and nothing is known of
+/// `mystery`.
+const PACKAGES: &[(&str, &str)] = &[
+    (
+        "/direct",
+        r#"{"versions": {"1.0.0": {}, "2.0.0": {}}, "license": "MIT"}"#,
+    ),
+    ("/direct/1.0.0", r#"{"license": "GPL-3.0"}"#),
+    ("/direct/2.0.0", r#"{"license": "MIT"}"#),
+    ("/copyleft/1.0.0", r#"{"license": {"type": "GPL-3.0"}}"#),
+    ("/mystery/1.0.0", r"{}"),
+];
+
+/// Check an npm project that installs `direct` at the version given, a path and a git
+/// dependency, and `transitive` below them, allowing only MIT. `unknown` is
+/// `unknown_licenses`.
+fn check_licenses(direct: &str, transitive: &str, unknown: &str) -> (i32, String, Vec<String>) {
+    let (url, asked) = registry(PACKAGES);
+    let (tmp, config) = config(
+        "policy_licenses",
+        &format!(
+            "[npm]\nregistry = \"{url}\"\n\n[policy]\nallowed_licenses = [\"MIT\"]\n\
+             unknown_licenses = \"{unknown}\"\n"
+        ),
+    );
+    let project = tmp.path().join("project");
+    fs::create_dir_all(project.join("local")).expect("create the project");
+    fs::write(
+        project.join("package.json"),
+        r#"{"name": "app", "dependencies": {"direct": ">=1", "local": "file:local",
+            "forked": "git+https://git.example/forked.git"}}"#,
+    )
+    .expect("write the manifest");
+    fs::write(
+        project.join("package-lock.json"),
+        format!(
+            r#"{{"lockfileVersion": 3, "packages": {{
+                "": {{"name": "app", "dependencies": {{"direct": ">=1", "local": "file:local",
+                    "forked": "git+https://git.example/forked.git"}}}},
+                "local": {{"version": "1.0.0"}},
+                "node_modules/local": {{"resolved": "local", "link": true}},
+                "node_modules/forked": {{"version": "1.0.0",
+                    "resolved": "git+https://git.example/forked.git#abc"}},
+                "node_modules/direct": {{"version": "{direct}",
+                    "resolved": "https://registry.npmjs.org/direct/-/direct-{direct}.tgz"}},
+                "node_modules/{transitive}": {{"version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/x/-/x-1.0.0.tgz"}}}}}}"#
+        ),
+    )
+    .expect("write the lockfile");
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["check", "--no-vuln", "--config"])
+        .arg(&config)
+        .arg(&project)
+        .env("DEPENDABLE_NO_CACHE", "1")
+        .env("NO_PROXY", "127.0.0.1")
+        .env_remove("DEPENDABLE_NO_POLICY")
+        .env_remove("DEPENDABLE_FAIL_ON")
+        .output()
+        .expect("run dependable");
+    let asked = asked.lock().expect("log").clone();
+    (code(&output), stderr(&output), asked)
+}
+
+/// The lines of `stderr` the license rule wrote about `package`.
+fn about<'a>(stderr: &'a str, package: &str) -> Vec<&'a str> {
+    stderr
+        .lines()
+        .filter(|line| line.contains("allowed_licenses  ") && line.contains(package))
+        .collect()
+}
+
+#[test]
+fn a_transitive_package_with_a_disallowed_license_fails_the_check() {
+    let (code, stderr, asked) = check_licenses("2.0.0", "copyleft", "ignore");
+
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(about(&stderr, "copyleft 1.0.0").len(), 1, "{stderr}");
+    assert!(stderr.contains("license `GPL-3.0` is not in"), "{stderr}");
+    assert!(about(&stderr, "direct").is_empty(), "{stderr}");
+    assert!(
+        !asked
+            .iter()
+            .any(|path| path.contains("local") || path.contains("forked")),
+        "{asked:?}"
+    );
+}
+
+#[test]
+fn an_unknown_license_follows_the_setting_wherever_the_package_is() {
+    let (failed, stderr, _) = check_licenses("2.0.0", "mystery", "fail");
+    assert_eq!(failed, 1, "{stderr}");
+    assert_eq!(about(&stderr, "mystery 1.0.0").len(), 1, "{stderr}");
+    let forked = about(&stderr, "forked");
+    assert_eq!(forked.len(), 1, "once, not once for each file: {stderr}");
+    assert!(
+        forked[0].contains("comes from a git repository"),
+        "{stderr}"
+    );
+    assert!(about(&stderr, "local").is_empty(), "{stderr}");
+
+    let (warned, stderr, _) = check_licenses("2.0.0", "mystery", "warn");
+    assert_eq!(warned, 0, "{stderr}");
+    assert!(about(&stderr, "mystery")[0].contains("warning"), "{stderr}");
+
+    let (ignored, stderr, _) = check_licenses("2.0.0", "mystery", "ignore");
+    assert_eq!(ignored, 0, "{stderr}");
+}
+
+#[test]
+fn a_relicensed_package_is_judged_on_the_version_in_use() {
+    let (code, stderr, _) = check_licenses("1.0.0", "mystery", "ignore");
+
+    assert_eq!(code, 1, "{stderr}");
+    assert_eq!(about(&stderr, "direct 1.0.0").len(), 1, "{stderr}");
 }
 
 /// Live: enrichment → CVSS → gate, end to end against crates.io and OSV.

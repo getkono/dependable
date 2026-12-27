@@ -1,9 +1,14 @@
 //! End-to-end: `dependable list` reports the projects in a repository and the
 //! dependencies each declares. Hermetic — `list` parses manifests and lockfiles from
-//! disk and never touches the network unless `--features` is passed.
+//! disk and never touches the network unless `--features` or `--licenses` is passed, and
+//! then a local server stands in for the registry.
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
 
 use serde_json::Value;
 
@@ -176,18 +181,130 @@ fn licenses_are_absent_and_offline_unless_asked_for() {
 }
 
 /// The opt-in path end to end. Ignored by default: it reaches the real registry.
+///
+/// `sample-workspace` locks a `leftpad` that was never published, so nothing states its
+/// license, whatever that of the newest release is.
 #[test]
 #[ignore = "network"]
 fn licenses_are_reported_when_asked_for() {
+    let doc = list_json(&fixture("sample-rust"), &["--licenses"]);
+    let tokio = dependency(project(&doc, "sample-rust"), "tokio");
+    assert_eq!(tokio["license"], "MIT", "{tokio:?}");
+
     let doc = list_json(&fixture("sample-workspace"), &["--licenses"]);
-    let app = project(&doc, "app");
+    let leftpad = dependency(project(&doc, "app"), "leftpad");
+    assert_eq!(leftpad.get("license"), None, "{leftpad:?}");
+}
+
+/// Serve `documents`, given as `(path, body)`, and 404 for anything else. Returns the
+/// address and the paths asked for.
+fn registry(
+    documents: &'static [(&'static str, &'static str)],
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = format!("http://{}", listener.local_addr().expect("local addr"));
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            while !request.ends_with(b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(read) if read > 0 => request.extend_from_slice(&buffer[..read]),
+                    _ => break,
+                }
+            }
+            let text = String::from_utf8_lossy(&request).into_owned();
+            let path = text.split(' ').nth(1).unwrap_or_default().to_owned();
+            let found = documents.iter().find(|(at, _)| *at == path);
+            log.lock().expect("log").push(path);
+            let (code, body) = found.map_or((404, ""), |(_, body)| (200, body));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {code} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (address, asked)
+}
+
+/// `list --features --licenses` asks the configured registry about the version in use, and
+/// never about a package that comes from another one.
+#[test]
+fn what_is_looked_up_comes_from_each_packages_own_registry() {
+    let (url, asked) = registry(&[
+        (
+            "/shared",
+            r#"{"versions": {"1.0.0": {}, "2.0.0": {}}, "license": "MIT"}"#,
+        ),
+        ("/shared/1.0.0", r#"{"license": "GPL-3.0"}"#),
+        (
+            "/sh/ar/shared",
+            r#"{"vers": "1.0.0", "features": {"public": []}}"#,
+        ),
+    ]);
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("scratch directory");
+    let write = |name: &str, content: &str| {
+        std::fs::write(tmp.path().join(name), content).expect("write the project");
+    };
+    write(
+        ".dependable.toml",
+        &format!("[npm]\nregistry = \"{url}\"\n[rust]\nregistry = \"{url}\"\n"),
+    );
+    write(
+        "package.json",
+        r#"{"name": "web", "dependencies": {"shared": ">=1", "secret": "1"}}"#,
+    );
+    write(
+        "package-lock.json",
+        r#"{"lockfileVersion": 3, "packages": {
+            "": {"name": "web", "dependencies": {"shared": ">=1", "secret": "1"}},
+            "node_modules/shared": {"version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/shared/-/shared-1.0.0.tgz"},
+            "node_modules/secret": {"version": "1.0.0",
+                "resolved": "https://npm.corp.example/secret/-/secret-1.0.0.tgz"}}}"#,
+    );
+    write(
+        "Cargo.toml",
+        "[package]\nname = \"core\"\n[dependencies]\nshared = \"1\"\n\
+         secret = { version = \"1\", registry = \"corp\" }\n\
+         [dev-dependencies]\nshared = { version = \"1\", registry = \"corp\" }\n",
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_dependable"))
+        .args(["list", "--features", "--licenses", "--format", "json"])
+        .arg(tmp.path())
+        .env("DEPENDABLE_NO_CACHE", "1")
+        .env("NO_PROXY", "127.0.0.1")
+        .env("CARGO_HOME", tmp.path())
+        .output()
+        .expect("run dependable");
+    let doc: Value = serde_json::from_slice(&output.stdout).expect("valid JSON");
+
+    let web = project(&doc, "web");
+    assert_eq!(dependency(web, "shared")["license"], "GPL-3.0");
+    assert_eq!(dependency(web, "secret").get("license"), None);
+    let features: Vec<_> = project(&doc, "core")["dependencies"]
+        .as_array()
+        .expect("dependencies")
+        .iter()
+        .map(|d| (d["name"].as_str(), d["kind"].as_str(), d.get("features")))
+        .collect();
+    let public = Value::from(vec!["public"]);
+    assert_eq!(
+        features,
+        [
+            (Some("shared"), Some("normal"), Some(&public)),
+            (Some("secret"), Some("normal"), None),
+            (Some("shared"), Some("dev"), None),
+        ]
+    );
+    let asked = asked.lock().expect("log").clone();
     assert!(
-        dependency(app, "leftpad")
-            .get("license")
-            .and_then(Value::as_str)
-            .is_some_and(|l| l == "BSD-2-Clause"),
-        "{:?}",
-        dependency(app, "leftpad")
+        !asked.iter().any(|path| path.contains("secret")),
+        "{asked:?}"
     );
 }
 

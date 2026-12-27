@@ -162,6 +162,12 @@ A `[policy]` rule whose data is missing is not met. By default an advisory with 
 a package whose licence cannot be read, counts as a violation. Set `unrated_advisories` or
 `unknown_licenses` to `"warn"` or `"ignore"` to change that.
 
+`allowed_licenses` covers everything a lockfile installs, each judged on the version in use.
+Your own path dependencies are exempt. Go, NuGet, pub.dev, JSR and Maven licences cannot be
+read, and neither can those of private registries or git repositories, so all of these are
+unknown. Hex states only the licence of the release published last. crates.io allows one
+request a second, so expect about a second for each crate.
+
 `DEPENDABLE_FAIL_ON`, `DEPENDABLE_CONCURRENCY`, `DEPENDABLE_NO_VULN` and
 `DEPENDABLE_NO_CACHE` override the file, and flags override both.
 

@@ -1179,6 +1179,7 @@ mod eco_opt {
 mod tests {
     use dependable_core::result::{Advisory, AdvisorySeverity};
     use dependable_core::{DependencyStatus, Item, ManifestKind, parse};
+    use dependable_fetch::InstalledPackage;
 
     use super::*;
     use crate::report::model::ManifestResults;
@@ -1902,6 +1903,32 @@ reason = "CVE-2023-xxxx fix"
         let mut ignore = allowlist();
         ignore.unknown_licenses = UnknownLicensePolicy::Ignore;
         assert!(evaluate(&report, &ignore).findings.is_empty());
+    }
+
+    #[test]
+    fn code_in_this_repository_needs_no_license() {
+        let report = rust(vec![checked("app = { path = \"../app\" }")]);
+        let outcome = evaluate(&report, &allowlist());
+        assert!(outcome.findings.is_empty(), "{:?}", messages(&outcome));
+        assert!(outcome.notes.is_empty(), "{:?}", outcome.notes);
+    }
+
+    #[test]
+    fn one_version_from_two_sources_is_judged_for_each() {
+        let mut denied = InstalledPackage::new("shared", Some("1.0.0".to_string()));
+        denied.license = Some("GPL-3.0".to_string());
+        let mut report = rust(Vec::new());
+        report.manifests[0].installed = vec![
+            InstalledPackage::new("shared", Some("1.0.0".to_string())),
+            denied,
+        ];
+        let mut warn = allowlist();
+        warn.unknown_licenses = UnknownLicensePolicy::Warn;
+
+        let outcome = evaluate(&report, &warn);
+
+        assert_eq!(outcome.warnings().count(), 1);
+        assert_eq!(outcome.violation_count(), 1, "the warning must not hide it");
     }
 
     #[test]
