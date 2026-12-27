@@ -97,6 +97,9 @@ pub enum Direction {
     Backward,
 }
 
+/// Said when the notices are asked for before discovery has reported any.
+const SEARCH_UNFINISHED: &str = "no notices yet: the search is not finished";
+
 /// The whole UI state.
 pub struct App {
     /// Discovered projects and their graphs.
@@ -240,6 +243,10 @@ impl App {
         }
         self.expanded = (0..self.projects.len()).map(|i| vec![i]).collect();
         self.scanning = false;
+        // No longer true, and it would cover the count of notices in the status bar.
+        if self.message.as_deref() == Some(SEARCH_UNFINISHED) {
+            self.message = None;
+        }
         self.rebuild();
     }
 
@@ -378,7 +385,14 @@ impl App {
                 self.mode = match self.mode {
                     Mode::Notices => Mode::Browse,
                     _ if self.notices.is_empty() => {
-                        self.message = Some("no notices: everything found was read".to_owned());
+                        // Notices arrive only when discovery ends, so until then having
+                        // none says nothing about what was read.
+                        let message = if self.scanning {
+                            SEARCH_UNFINISHED
+                        } else {
+                            "no notices: everything found was read"
+                        };
+                        self.message = Some(message.to_owned());
                         Mode::Browse
                     }
                     _ => Mode::Notices,
