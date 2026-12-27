@@ -5,6 +5,7 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+  workflow_call: # release-plz.yml runs these jobs before it publishes
 
 env:
   CARGO_TERM_COLOR: always

@@ -20,7 +20,14 @@ cargo install --locked dependable          # needs Rust 1.88 or newer
 ```
 
 Or download a binary for Linux, macOS or Windows from the
-[latest release](https://github.com/getkono/dependable/releases/latest).
+[latest release](https://github.com/getkono/dependable/releases/latest). For releases after
+v0.2.0, `gh` can check that this repository built it:
+
+```sh
+gh attestation verify dependable-x86_64-unknown-linux-musl.tar.gz \
+  --repo getkono/dependable \
+  --signer-workflow getkono/dependable/.github/workflows/release-plz.yml
+```
 
 ## Use
 
@@ -228,8 +235,8 @@ dependable check --snapshot advisories.json     # the same advisories, no OSV re
 
 It annotates the pull request and writes a job summary.
 [Its inputs and outputs](.github/actions/dependable-check/README.md). Anywhere else, run
-`dependable check`. `--format` gives `json`, `text` or `sarif`, the last for GitHub's
-Security tab. Each of them reports broken `[policy]` rules too.
+`dependable check`. `--format` gives `json`, `text` or `sarif`, the last for
+[GitHub's Security tab](.github/actions/dependable-check/README.md#findings-in-the-security-tab). Each of them reports broken `[policy]` rules too.
 
 ## Updating
 
@@ -261,5 +268,7 @@ mise install && mise run hooks   # once
 mise run ci                      # format, lint and every offline test
 mise run test:live               # against the real registries and OSV
 ```
+
+[How a release is made, and finished when it stops halfway](docs/RELEASING.md).
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

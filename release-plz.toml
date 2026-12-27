@@ -3,8 +3,9 @@
 # release-plz opens a "Release" PR that bumps the version and updates the
 # changelog from the Conventional Commits landed on `master` (the convco gate in
 # CI + hooks keeps those well-formed). When that PR is merged, the `release` job
-# tags the commit and creates the GitHub Release — which the later jobs of
-# release-plz.yml attach binaries to.
+# publishes the crates and tags the commit. release-plz.yml creates the GitHub
+# Release itself, as a draft it publishes once the binaries are attached: see
+# docs/RELEASING.md.
 #
 # crates.io publishing is enabled: every crate is published so both library
 # consumers (dependable-core, dependable-fetch) and `cargo install dependable`
@@ -19,8 +20,8 @@
 # subsequent release automatically.
 
 [workspace]
-# Maintain changelogs and publish every crate, but tag/release only the CLI (the
-# user-facing product) so there's a single `v{version}` tag + GitHub Release.
+# Maintain changelogs and publish every crate, but tag only the CLI (the
+# user-facing product) so there's a single `v{version}` tag.
 changelog_update = true
 git_tag_enable = false
 git_release_enable = false
@@ -29,11 +30,10 @@ publish = true
 # in a CLI's changelog.
 dependencies_update = false
 
-# The CLI is the user-facing product: one tag `v{version}` and one GitHub Release.
+# The CLI is the user-facing product: one tag `v{version}`.
 # It also publishes to crates.io (inherits `publish = true`) so `cargo install
 # dependable` works.
 [[package]]
 name = "dependable"
 git_tag_enable = true
 git_tag_name = "v{{ version }}"
-git_release_enable = true
