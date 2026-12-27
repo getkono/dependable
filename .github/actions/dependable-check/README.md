@@ -4,7 +4,7 @@ A composite action that installs the released `dependable` binary and runs
 `dependable check`, annotating the pull request and writing a job summary.
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@v7
 - uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
   with:
     fail-on: vulnerable
@@ -53,7 +53,8 @@ interpolated into the script text.
 | Output | Meaning |
 | --- | --- |
 | `exit-code` | The CLI's exit code, always set — captured before the step re-exits with it, so a `continue-on-error` caller can branch on it. |
-| `json-path` | Path to the captured JSON document. Set only when `format: json`. |
+| `json-path` | Path to the captured JSON document. Set only when `format: json` and the tool wrote one. |
+| `sarif-path` | Path to the captured SARIF document. Set only when `format: sarif` and the tool wrote one. Needs a release after v0.2.0. |
 
 Counts are deliberately not outputs: they would duplicate the JSON schema and
 drift from it.
@@ -68,10 +69,32 @@ drift from it.
   if: steps.deps.outputs.exit-code != '2'
 ```
 
+### Findings in the Security tab
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v7
+  - uses: getkono/dependable/.github/actions/dependable-check@vX.Y.Z # after v0.2.0
+    id: deps
+    with:
+      format: sarif
+  - uses: github/codeql-action/upload-sarif@v4
+    if: ${{ !cancelled() && steps.deps.outputs.sarif-path != '' }}
+    with:
+      sarif_file: ${{ steps.deps.outputs.sarif-path }}
+      category: dependable
+```
+
+`!cancelled()` uploads the findings of a check that failed, which is when there are any.
+A pull request from a fork gets no `security-events: write`, so the upload fails there.
+
 ## Permissions
 
-None beyond the default. Annotations are produced by the runner from the
-binary's own output and need no token.
+None beyond the default, unless you upload SARIF. Annotations are produced by the runner
+from the binary's own output and need no token.
 
 `version: latest` reads the releases API and therefore needs `contents: read`
 (the default). A workflow that sets `permissions: {}` must pin `version:` to a
@@ -89,14 +112,19 @@ uses: getkono/dependable/.github/actions/dependable-check@v0.2.0
 That installs the same version of the tool. Pinned to a branch or a commit instead, the
 action installs the newest release unless `version` names one.
 
-## What the checksum does and does not buy
+## How the download is verified
 
-Every archive is downloaded with its sibling `.sha256` and verified before it is
-extracted. That buys **integrity, not authenticity**: the checksum is published
-in the same release as the archive, so it defends against a corrupted download,
-not against a compromised release. Real provenance needs signing and build
-attestation, which releases do not have yet. Pin `version:` to a
-tag you have reviewed if that distinction matters to you.
+Every archive is checked twice before it is extracted:
+
+- **Its `.sha256`**, published beside it. That catches a corrupted download, not a replaced
+  one, since whoever replaces the archive can replace the checksum.
+- **Its build attestation**, which says that this repository's release workflow built it.
+  It is checked with `gh attestation verify` where a recent `gh` is installed, as on every
+  GitHub-hosted runner, and a missing or wrong attestation fails the step. Without `gh`, or
+  on GitHub Enterprise Server, the step prints a notice and goes on.
+
+Releases up to v0.2.0 have no attestation, so only their checksum is checked. The action
+checks attestations from the release after v0.2.0.
 
 ## Platforms
 
@@ -120,8 +148,8 @@ is fully usable by path, as above. A root `action.yml` would land in the
 crates.io package tarball and would relabel the repository as "an action" in
 GitHub's UI, so listing would be better served by a separate repository.
 
-## Not used in this repository's own CI
+## How it is tested
 
-The action installs a *released* binary, so dogfooding it on a pull request
-would test the last release rather than the change under review. `ci.yml` runs
-the workspace's own gates instead.
+[`action-test.yml`](../../workflows/action-test.yml) runs the action on Linux, macOS and
+Windows whenever it changes. It installs a *released* binary, so it tests the action and
+not the tool: `ci.yml` tests that.

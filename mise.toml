@@ -2,12 +2,13 @@
 #
 # The Rust toolchain itself is owned by `rust-toolchain.toml` (rustup), which is
 # the canonical source for the channel + components and is what CI honors. mise
-# manages the auxiliary tools below and the task runner.
+# manages the auxiliary tools below and the task runner. Dependabot does not read this
+# file: `mise outdated --bump` lists newer versions, and `mise upgrade --bump` takes them.
 
 [tools]
-hk = "latest"                            # git hooks manager (reads tool versions from mise)
-"aqua:taiki-e/cargo-llvm-cov" = "latest" # coverage
-"cargo:convco" = "latest"                # conventional-commit checker (commit-msg hook + PR CI)
+hk = "2.18.0"                           # git hooks manager (reads tool versions from mise)
+"aqua:taiki-e/cargo-llvm-cov" = "0.9.4" # coverage
+"cargo:convco" = "0.7.2"                # conventional-commit checker (commit-msg hook + PR CI)
 
 [tasks.hooks]
 description = "Install the hk git hooks (routed through mise)"

@@ -1,0 +1,116 @@
+name: Action test
+
+# Runs the dependable-check action the way a workflow would, on each system it supports.
+# It installs a released binary and asks the real registry and OSV, so it runs only when
+# the action changes and is not part of the gate for every pull request.
+on:
+  pull_request:
+    paths:
+      - .github/actions/dependable-check/**
+      - .github/action-fixtures/**
+      - .github/workflows/action-test.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag to install
+        default: v0.2.0
+
+permissions:
+  contents: read
+
+jobs:
+  action:
+    name: Action (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Pinned, so a new release cannot break this. A dispatch can name another.
+      VERSION: ${{ inputs.version || 'v0.2.0' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check the clean fixture
+        id: clean
+        uses: ./.github/actions/dependable-check
+        with:
+          path: .github/action-fixtures/clean
+          version: ${{ env.VERSION }}
+      - name: It passes, installs the pinned version and sets no document path
+        env:
+          CODE: ${{ steps.clean.outputs.exit-code }}
+          JSON: ${{ steps.clean.outputs.json-path }}
+          SARIF: ${{ steps.clean.outputs.sarif-path }}
+        run: |
+          set -euxo pipefail
+          test "${CODE}" = 0
+          test -z "${JSON}${SARIF}"
+          test "$(dependable --version)" = "dependable ${VERSION#v}"
+
+      - name: Check the vulnerable fixture as JSON
+        id: json
+        continue-on-error: true
+        uses: ./.github/actions/dependable-check
+        with:
+          path: .github/action-fixtures/vulnerable
+          version: ${{ env.VERSION }}
+          format: json
+          annotations: never
+      - name: It fails with exit code 1 and json-path holds the findings
+        env:
+          OUTCOME: ${{ steps.json.outcome }}
+          CODE: ${{ steps.json.outputs.exit-code }}
+          JSON: ${{ steps.json.outputs.json-path }}
+          SARIF: ${{ steps.json.outputs.sarif-path }}
+        run: |
+          set -euxo pipefail
+          test "${OUTCOME}" = failure
+          test "${CODE}" = 1
+          test -z "${SARIF}"
+          jq -e '.results[] | select(.name == "minimist") | .vulnerabilities | length > 0' "${JSON}"
+
+      - name: Check the vulnerable fixture as SARIF
+        id: sarif
+        continue-on-error: true
+        uses: ./.github/actions/dependable-check
+        with:
+          path: .github/action-fixtures/vulnerable
+          version: ${{ env.VERSION }}
+          format: sarif
+          annotations: never
+      - name: It fails with exit code 1 and sarif-path holds the findings
+        env:
+          CODE: ${{ steps.sarif.outputs.exit-code }}
+          JSON: ${{ steps.sarif.outputs.json-path }}
+          SARIF: ${{ steps.sarif.outputs.sarif-path }}
+        run: |
+          set -euxo pipefail
+          test "${CODE}" = 1
+          test -z "${JSON}"
+          jq -e '.version == "2.1.0" and (.runs[0].results | length > 0)' "${SARIF}"
+
+      # `args` has to arrive as four arguments. Passed whole, or with the wildcard expanded
+      # to the two files made here, the tool would exit 2. Not passed at all, it would find
+      # the vulnerable fixture and exit 1.
+      - name: Make files the wildcard would match
+        run: mkdir clean && touch clean/a clean/b
+      - name: Check with extra arguments
+        id: args
+        continue-on-error: true
+        uses: ./.github/actions/dependable-check
+        with:
+          path: .github/action-fixtures
+          version: ${{ env.VERSION }}
+          annotations: never
+          args: |
+            --ecosystem   npm
+            --manifest-glob clean/*
+      - name: The arguments were split at whitespace and nothing was expanded
+        env:
+          CODE: ${{ steps.args.outputs.exit-code }}
+        run: test "${CODE}" = 0
