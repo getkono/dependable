@@ -23,6 +23,7 @@ pub(crate) enum Match {
 pub(crate) fn canonical_name(ecosystem: Ecosystem, name: &str) -> String {
     match ecosystem {
         Ecosystem::Python => dependable_core::python_name(name),
+        Ecosystem::Php => name.to_ascii_lowercase(),
         _ => name.to_owned(),
     }
 }
@@ -173,6 +174,16 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn a_composer_name_matches_whatever_its_case() {
+        let record = vuln(
+            r#"{"package":{"name":"guzzlehttp/psr7","ecosystem":"Packagist"},"versions":["1.0.0"]}"#,
+        );
+        let name = "GuzzleHttp/psr7";
+        assert_eq!(canonical_name(Ecosystem::Php, name), "guzzlehttp/psr7");
+        assert_eq!(affects(&record, Ecosystem::Php, name, "1.0.0"), Match::Yes);
     }
 
     #[test]

@@ -34,7 +34,8 @@ enum Keys {
 /// the project's; both are installed, so both are read.
 ///
 /// # Errors
-/// When it is not YAML, or any document is a version this does not read.
+/// When it is not YAML, any document is a version this does not read, or a list in one is not
+/// one.
 pub fn parse_pnpm_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let mut read = Read::default();
     let documents = documents(content)?;
@@ -72,7 +73,7 @@ impl Read {
         let split = keys == Keys::V9 && document.get("snapshots").is_some();
         let instances = if split { "snapshots" } else { "packages" };
         let mut index: HashMap<&str, usize> = HashMap::new();
-        for (key, _) in entries(document, instances) {
+        for (key, _) in entries(document, instances)? {
             let entry = match split {
                 true => document
                     .get("packages")
@@ -86,16 +87,14 @@ impl Read {
             self.packages.push(package(key, entry, keys));
             self.edges.push(Vec::new());
         }
-        for (key, instance) in entries(document, instances) {
-            self.edges[index[key.as_str()]] =
-                ["dependencies", "optionalDependencies", "peerDependencies"]
-                    .iter()
-                    .flat_map(|table| entries(instance, table))
-                    .filter_map(|(name, to)| {
-                        let to = to.as_str().or_else(|| text(to, "version"))?;
-                        find(name, to, keys, &index)
-                    })
-                    .collect();
+        for (key, instance) in entries(document, instances)? {
+            let edges = &mut self.edges[index[key.as_str()]];
+            for table in ["dependencies", "optionalDependencies", "peerDependencies"] {
+                edges.extend(entries(instance, table)?.filter_map(|(name, to)| {
+                    let to = to.as_str().or_else(|| text(to, "version"))?;
+                    find(name, to, keys, &index)
+                }));
+            }
         }
 
         // Projects come after every package, so a link between two can point either way.
@@ -104,7 +103,7 @@ impl Read {
             .into_iter()
             .find(|key| document.get(key).is_some());
         let projects: Vec<(String, Value)> = match listed {
-            Some(key) => entries(document, key)
+            Some(key) => entries(document, key)?
                 .map(|(dir, project)| (dir.clone(), project.clone()))
                 .collect(),
             None => root.into(),
@@ -118,7 +117,11 @@ impl Read {
         for (dir, project) in &projects {
             let dir = own_dir(dir);
             let mut dependencies = Vec::new();
-            for (name, stated) in DEP_TABLES.iter().flat_map(|t| entries(project, t)) {
+            let mut asked_for = Vec::new();
+            for table in DEP_TABLES {
+                asked_for.extend(entries(project, table)?);
+            }
+            for (name, stated) in asked_for {
                 // A bare version in v5 and `{specifier, version}` since, except that v13
                 // leaves out a version the specifier implies.
                 let to = match (text(stated, "version"), stated.as_str()) {
@@ -295,6 +298,22 @@ mod tests {
             .find(|(declared, _)| declared == name)
             .expect("the dependency");
         lock.packages[*at].label()
+    }
+
+    #[test]
+    fn a_list_that_is_not_one_is_an_error() {
+        for body in [
+            "packages: [a@1.0.0]",
+            "snapshots: none",
+            "importers: [.]",
+            "importers: {.: {dependencies: [a]}}",
+            "packages: {a@1.0.0: {}}\nsnapshots: {a@1.0.0: {dependencies: b}}",
+        ] {
+            let lock = format!("lockfileVersion: '9.0'\n{body}\n");
+            assert!(parse_pnpm_lock(&lock).is_err(), "{body}");
+        }
+        let empty = "lockfileVersion: '9.0'\nimporters:\n  .: {}\npackages: {}\nsnapshots: {}\n";
+        assert!(parse_pnpm_lock(empty).is_ok());
     }
 
     #[test]

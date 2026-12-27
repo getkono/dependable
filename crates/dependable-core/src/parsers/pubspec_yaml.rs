@@ -1,154 +1,152 @@
 //! Parser for Dart / Flutter `pubspec.yaml`.
 //!
-//! A focused block-style scanner (no general YAML dependency, mirroring
-//! [`super::pnpm_workspace`]): it reads the `dependencies` and `dev_dependencies`
-//! maps, recording each version value's position for `fix`. Only direct,
-//! 2-space-indented entries with an inline version constraint are checked; nested
-//! maps (`sdk:` / `path:` / `git:` / `hosted:`) introduce a package header with no
-//! inline value and are skipped, as is the `environment` block.
+//! Reads `dependencies`, `dev_dependencies` and `dependency_overrides`. Every entry gives an
+//! item: one from the Flutter SDK or a path is [`PackageSource::Local`], one from git is
+//! [`PackageSource::Git`], and one hosted anywhere but pub.dev names that server in
+//! [`Item::registry`], so its name is not looked up. What `environment` asks of the SDK is
+//! not a dependency.
+
+use std::collections::HashMap;
+
+use serde_json::Value;
 
 use super::Parser;
+use super::json_scan::JsonStringValue;
+use super::position::{line_starts, offset_to_line_col};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
 use crate::manifest::{ManifestKind, ParsedManifest};
+use crate::yaml::{documents, strings};
 
 /// Parses `pubspec.yaml`.
 pub struct PubspecYamlParser;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Section {
-    None,
-    /// Inside `dependencies:` or `dev_dependencies:`, carrying which one.
-    Dependencies(DependencyKind),
-}
+const SECTIONS: [(&str, DependencyKind); 3] = [
+    ("dependencies", DependencyKind::Normal),
+    ("dev_dependencies", DependencyKind::Dev),
+    ("dependency_overrides", DependencyKind::Override),
+];
 
 impl Parser for PubspecYamlParser {
     fn parse(&self, content: &str) -> Result<ParsedManifest, ParseError> {
-        let mut items = Vec::new();
-        let mut section = Section::None;
-        for (line_idx, raw) in content.lines().enumerate() {
-            let line = strip_comment(raw);
-            if line.trim().is_empty() {
-                continue;
-            }
-            let indent = line.len() - line.trim_start().len();
-            if indent == 0 {
-                section = match top_level_key(line) {
-                    "dependencies" => Section::Dependencies(DependencyKind::Normal),
-                    "dev_dependencies" => Section::Dependencies(DependencyKind::Dev),
-                    _ => Section::None,
-                };
-                continue;
-            }
-            let Section::Dependencies(kind) = section else {
+        let documents = documents(content)?;
+        let nothing = Value::Null;
+        let root = match &documents[..] {
+            [] => &nothing,
+            [root] if root.is_object() || is_blank(root) => root,
+            _ => return Err(malformed("it is not one map".to_owned())),
+        };
+        // Where each entry starts, and where its version is. Only `documents` shows a map with
+        // nothing in it.
+        let texts = strings(content)?;
+        let mut places: HashMap<(&str, &str), (&JsonStringValue, bool)> = HashMap::new();
+        for text in &texts {
+            let [section, name, rest @ ..] = &text.path[..] else {
                 continue;
             };
-            // Only direct children (2-space indent) are dependency entries. Deeper
-            // lines belong to a nested map (`sdk:`/`path:`/`git:`) — skip them.
-            if indent != 2 {
-                continue;
-            }
-            // A `pkg:` header with no inline value introduces a nested map (SDK /
-            // path / git / hosted) — `parse_entry` returns `None`, so it is skipped.
-            if let Some((name, value_col, version)) = parse_entry(line)
-                && is_version_value(version)
-            {
-                items.push(Item {
-                    name,
-                    version_constraint: version.to_string(),
-                    source: PackageSource::Registry,
-                    version_line: line_idx,
-                    version_col_start: value_col,
-                    version_col_end: value_col + version.len(),
-                    registry: None,
-                    alias: None,
-                    locked_version: None,
-                    kind,
-                });
+            let is_version = rest.is_empty() || (rest.len() == 1 && rest[0] == "version");
+            let place = places.entry((section, name)).or_insert((text, is_version));
+            if is_version {
+                *place = (text, true);
             }
         }
+        let starts = line_starts(content);
+        let mut items = Vec::new();
+        for (section, kind) in SECTIONS {
+            let entries = match root.get(section) {
+                None => continue,
+                Some(blank) if is_blank(blank) => continue,
+                Some(Value::Object(entries)) => entries,
+                Some(_) => return Err(malformed(format!("`{section}` is not a map"))),
+            };
+            for (name, entry) in entries {
+                let mut item = item(name, entry)?;
+                item.kind = kind;
+                if let Some((place, is_version)) = places.get(&(section, name.as_str())) {
+                    let (line, start) = offset_to_line_col(&starts, place.content_start);
+                    let length = place.content_end - place.content_start;
+                    item.version_line = line;
+                    item.version_col_start = start;
+                    item.version_col_end = start + if *is_version { length } else { 0 };
+                }
+                items.push(item);
+            }
+        }
+        // In the order of the file, which the maps do not keep.
+        items.sort_by_key(|item| (item.version_line, item.version_col_start));
         Ok(ParsedManifest::new(ManifestKind::PubspecYaml, items))
     }
 }
 
-/// The top-level key of an indent-0 line (`dependencies:` → `dependencies`).
-fn top_level_key(line: &str) -> &str {
-    line.split(':').next().unwrap_or("").trim()
+fn malformed(why: String) -> ParseError {
+    ParseError::Structural(format!("pubspec.yaml: {why}"))
 }
 
-/// Parse a `key: value` entry, returning the key, the byte column where the
-/// (unquoted) value starts within the line, and the value. Returns `None` for a
-/// header line (`pkg:` with no inline value).
-fn parse_entry(line: &str) -> Option<(String, usize, &str)> {
-    let colon = line.find(':')?;
-    let key = line[..colon].trim();
-    if key.is_empty() {
-        return None;
-    }
-    let after = &line[colon + 1..];
-    let lead_ws = after.len() - after.trim_start().len();
-    let value = after.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let mut value_col = colon + 1 + lead_ws;
-    let mut value = value;
-    // Strip matching surrounding quotes.
-    if value.len() >= 2
-        && ((value.starts_with('"') && value.ends_with('"'))
-            || (value.starts_with('\'') && value.ends_with('\'')))
-    {
-        value_col += 1;
-        value = &value[1..value.len() - 1];
-    }
-    Some((key.to_string(), value_col, value))
+/// Whether nothing is written where a value belongs.
+fn is_blank(value: &Value) -> bool {
+    value.is_null() || value.as_str() == Some("")
 }
 
-/// Whether a value looks like a single-clause version constraint, matching
-/// `^[<>~=^]?=?\s*\d+(\.\d+)*([-+]?\w+)*$` (or the literal `any`). This filters out
-/// non-version values such as `sdk: flutter` while keeping `^1.2.0`, `>=1.0.0`,
-/// `1.8.3`, and pre-release/build suffixes.
-fn is_version_value(v: &str) -> bool {
-    if v == "any" {
-        return true;
-    }
-    let bytes = v.as_bytes();
-    let mut i = 0;
-    if i < bytes.len() && matches!(bytes[i], b'<' | b'>' | b'~' | b'=' | b'^') {
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'=' {
-        i += 1;
-    }
-    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    // Require at least one leading digit for the version core.
-    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
-        return false;
-    }
-    bytes[i..]
-        .iter()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
-}
-
-/// Strip a YAML line comment (`#` preceded by whitespace or at line start, and
-/// not inside quotes).
-fn strip_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
-                return &line[..i];
-            }
-            _ => {}
+/// The dependency `name: entry` declares, without its place in the file.
+fn item(name: &str, entry: &Value) -> Result<Item, ParseError> {
+    let unreadable = || malformed(format!("`{name}` is not a dependency this tool can read"));
+    let mut item = Item::locked(name, None);
+    item.source = PackageSource::Registry;
+    let settings = match entry {
+        Value::String(version) => {
+            item.version_constraint.clone_from(version);
+            return Ok(item);
         }
+        Value::Object(settings) => settings,
+        _ => return Err(unreadable()),
+    };
+    if let Some(version) = settings.get("version") {
+        item.version_constraint = version.as_str().ok_or_else(unreadable)?.to_owned();
     }
-    line
+    let has = |key: &str| settings.contains_key(key);
+    if has("sdk") || has("path") {
+        item.source = PackageSource::Local;
+    } else if has("git") {
+        item.source = PackageSource::Git;
+    } else if let Some(hosted) = settings.get("hosted") {
+        let (published, url) = match hosted {
+            // One word is a package on pub.dev, and anything else is a server.
+            Value::String(word) if is_package_name(word) => (Some(word.as_str()), None),
+            Value::String(url) => (None, Some(url.as_str())),
+            Value::Object(hosted) => {
+                let field = |key: &str| {
+                    let field = hosted.get(key).map(|v| v.as_str().ok_or_else(unreadable));
+                    field.transpose()
+                };
+                (field("name")?, field("url")?)
+            }
+            _ => return Err(unreadable()),
+        };
+        if let Some(published) = published.filter(|published| *published != name) {
+            item.name = published.to_owned();
+            item.alias = Some(name.to_owned());
+        }
+        item.registry = url.and_then(private_server);
+    } else if settings.keys().any(|key| key != "version") {
+        item.source = PackageSource::Unidentified;
+    }
+    Ok(item)
+}
+
+fn is_package_name(word: &str) -> bool {
+    !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// The host of `url` when that is not pub.dev, without any credential in it.
+fn private_server(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    match host.to_ascii_lowercase().as_str() {
+        "pub.dev" | "pub.dartlang.org" => None,
+        "" => Some("an unknown server".to_owned()),
+        host => Some(host.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -170,7 +168,11 @@ mod tests {
         let m = parse(content);
 
         let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["http", "provider", "test"]); // sdk/env entries skipped
+        assert_eq!(
+            names,
+            ["flutter", "http", "provider", "flutter_test", "test"]
+        );
+        assert_eq!(m.items[0].source, PackageSource::Local); // the SDK has it
 
         let http = m.items.iter().find(|i| i.name == "http").unwrap();
         assert_eq!(http.version_constraint, "^1.1.0");
@@ -191,12 +193,115 @@ mod tests {
         assert_eq!(find("test").kind, DependencyKind::Dev);
     }
 
+    /// Each of these used to be left out without a word.
     #[test]
-    fn skips_path_and_git_dependencies() {
-        let content = "dependencies:\n  http: ^1.1.0\n  local_pkg:\n    path: ../local_pkg\n  git_pkg:\n    git:\n      url: https://example.com/pkg.git\n";
+    fn every_form_of_entry_gives_an_item() {
+        let content = r#"
+dependencies:
+    ranged: ">=0.13.0 <2.0.0"
+    exact: 1.0.0
+    blank:
+    empty: {}
+    local: {path: ../local}
+    forked:
+        git:
+            url: https://example.com/pkg.git
+            ref: main
+    short: {git: "git@example.com:a/b.git", version: ^1.0.0}
+    corp:
+        hosted: https://u:p@pub.corp.example/dart/
+        version: ^2.0.0
+    old:
+        hosted: {name: real, url: "https://pub.corp.example"}
+        version: 3.0.0
+    renamed: {hosted: published, version: ^4.0.0}
+    public: {hosted: {name: public, url: "https://pub.dev"}, version: ^5.0.0}
+    odd: {svn: "https://example.com"}
+dependency_overrides:
+    ranged: 1.5.0
+"#;
         let m = parse(content);
-        let names: Vec<&str> = m.items.iter().map(|i| i.name.as_str()).collect();
-        assert_eq!(names, vec!["http"]);
+        let read: Vec<_> = m
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.declared_name(),
+                    i.name.as_str(),
+                    i.version_constraint.as_str(),
+                    i.source,
+                    i.registry.as_deref(),
+                )
+            })
+            .collect();
+        let corp = Some("pub.corp.example");
+        for expected in [
+            (
+                "ranged",
+                "ranged",
+                ">=0.13.0 <2.0.0",
+                PackageSource::Registry,
+                None,
+            ),
+            ("exact", "exact", "1.0.0", PackageSource::Registry, None),
+            ("blank", "blank", "", PackageSource::Registry, None),
+            ("empty", "empty", "", PackageSource::Registry, None),
+            ("local", "local", "", PackageSource::Local, None),
+            ("forked", "forked", "", PackageSource::Git, None),
+            ("short", "short", "^1.0.0", PackageSource::Git, None),
+            ("corp", "corp", "^2.0.0", PackageSource::Registry, corp),
+            ("old", "real", "3.0.0", PackageSource::Registry, corp),
+            (
+                "renamed",
+                "published",
+                "^4.0.0",
+                PackageSource::Registry,
+                None,
+            ),
+            ("public", "public", "^5.0.0", PackageSource::Registry, None),
+            ("odd", "odd", "", PackageSource::Unidentified, None),
+            ("ranged", "ranged", "1.5.0", PackageSource::Registry, None),
+        ] {
+            assert!(read.contains(&expected), "{expected:?} is not in {read:#?}");
+        }
+        assert_eq!(read.len(), 13);
+        assert_eq!(m.items.last().unwrap().kind, DependencyKind::Override);
+        for item in m.items.iter().filter(|i| i.is_checkable()) {
+            assert_eq!(sliced(content, item), item.version_constraint);
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_pubspec_is_an_error() {
+        for bad in [
+            "dependencies:\n  http: ^1.0.0\n bad: indent\n",
+            "dependencies:\n  http: \"^1.0.0\n",
+            "dependencies:\n  http: ^1.0.0\n  http: ^2.0.0\n",
+            "dependencies: [http]\n",
+            "dependencies: http\n",
+            "dependencies:\n  http: [^1.0.0]\n",
+            "dependencies:\n  http: {version: [1]}\n",
+            "dependencies:\n  http: {hosted: [a]}\n",
+            "- http\n",
+            "name: a\n---\nname: b\n",
+        ] {
+            assert!(PubspecYamlParser.parse(bad).is_err(), "accepted {bad:?}");
+        }
+        for nothing in [
+            "",
+            "# only a comment\n",
+            "name: a\ndependencies:\n",
+            "name: a\ndependencies: {}\n",
+        ] {
+            assert!(parse(nothing).items.is_empty(), "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_with_an_escape_in_it_has_no_span_to_rewrite() {
+        let m = parse("dependencies:\n  http: \"^1\\x2e1.0\"\n");
+        assert_eq!(m.items[0].version_constraint, "^1.1.0");
+        assert!(!m.items[0].is_rewritable());
     }
 
     #[test]

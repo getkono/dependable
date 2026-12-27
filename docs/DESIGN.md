@@ -116,6 +116,10 @@ up on the default registry either, so no updates are shown for it. The same goes
 `mix.exs` dependency whose `organization:`, `repo:` or `hex:` is not a literal, since which
 package it is cannot be read.
 
+PDM and Rye ask every index for every package, so with a private one in `pyproject.toml` any
+package may come from there, and none is looked up as a public one. PDM's `include_packages`
+and `exclude_packages` are followed: a package they keep to PyPI is verified as usual.
+
 A `jsr:` dependency is looked up on JSR only. No advisories are published for JSR, and npm can
 have another package of the same name, so it is always listed as not verified. A run with one
 exits 2 until it is acknowledged.

@@ -2992,6 +2992,40 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
         );
         assert_eq!(records.len(), 2);
     }
+
+    #[test]
+    fn fixes_the_version_of_each_pubspec_form_and_nothing_beside_it() {
+        let content = "dependencies:\n    http: '^1.1.0'\n    corp:\n        version: ^2.0.0\n        hosted: https://pub.corp.example\n    inline: {hosted: real, version: ^3.0.0}\n    ranged: \">=0.13.0 <2.0.0\"\n    blank:\n    forked: {git: https://example.com/a.git, version: ^1.0.0}\n";
+        let results = results_for(
+            ManifestKind::PubspecYaml,
+            content,
+            &[
+                ("http", "1.2.0"),
+                ("corp", "2.1.0"),
+                ("real", "3.1.0"),
+                ("ranged", "1.9.0"),
+                ("blank", "1.0.0"),
+                ("forked", "1.5.0"),
+            ],
+        );
+        let (updated, records, _) = plan_fixes(
+            content,
+            &results,
+            false,
+            false,
+            Some(ManifestKind::PubspecYaml.ecosystem()),
+        )
+        .expect("the plan applies");
+        assert_eq!(
+            updated,
+            content
+                .replace("^1.1.0", "^1.2.0")
+                .replace("^2.0.0", "^2.1.0")
+                .replace("^3.0.0", "^3.1.0")
+        );
+        assert_eq!(records.len(), 3);
+    }
+
     /// The manifest-corruption guard.
     ///
     /// A resolved `dep.workspace = true` passes both of the guards `plan_fixes` used to

@@ -199,6 +199,8 @@ impl ResolvedLockfile {
     ) -> Option<usize> {
         let key = |name: &str| match ecosystem {
             Ecosystem::Python => python_name(name),
+            // `composer.lock` is read with its names in lowercase.
+            Ecosystem::Php => name.to_ascii_lowercase(),
             _ => name.to_owned(),
         };
         let candidates: Vec<usize> = match importer {

@@ -30,10 +30,14 @@ fn parses_pubspec_yaml_and_lockfile() {
     .expect("its lockfile governs it")
     .annotate(&mut parsed.items, ManifestKind::PubspecYaml.ecosystem());
 
-    // Only registry deps — `flutter`/`flutter_test` (SDK) and `local_pkg` (path)
-    // are skipped.
-    let names: Vec<&str> = parsed.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["http", "provider", "test"]);
+    // `flutter`/`flutter_test` (SDK) and `local_pkg` (path) are listed and not looked up.
+    let names = |checkable| -> Vec<&str> {
+        let items = parsed.items.iter();
+        let wanted = items.filter(|i| i.is_checkable() == checkable);
+        wanted.map(|i| i.name.as_str()).collect()
+    };
+    assert_eq!(names(true), ["http", "provider", "test"]);
+    assert_eq!(names(false), ["flutter", "local_pkg", "flutter_test"]);
 
     let http = parsed.items.iter().find(|i| i.name == "http").unwrap();
     assert_eq!(http.version_constraint, "^1.1.0");

@@ -30,9 +30,14 @@ fn parses_mix_exs_and_lockfile() {
     .expect("its lockfile governs it")
     .annotate(&mut parsed.items, ManifestKind::MixExs.ecosystem());
 
-    // Registry deps only — `local_dep` (path) and `my_fork` (github) are skipped.
-    let names: Vec<&str> = parsed.items.iter().map(|i| i.name.as_str()).collect();
-    assert_eq!(names, vec!["phoenix", "ecto_sql", "jason"]);
+    // `local_dep` (path) and `my_fork` (github) are listed and not looked up.
+    let names = |checkable| -> Vec<&str> {
+        let items = parsed.items.iter();
+        let wanted = items.filter(|i| i.is_checkable() == checkable);
+        wanted.map(|i| i.name.as_str()).collect()
+    };
+    assert_eq!(names(true), ["phoenix", "ecto_sql", "jason"]);
+    assert_eq!(names(false), ["local_dep", "my_fork"]);
 
     let phoenix = parsed.items.iter().find(|i| i.name == "phoenix").unwrap();
     assert_eq!(phoenix.version_constraint, "~> 1.7.10");

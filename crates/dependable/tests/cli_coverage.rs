@@ -264,3 +264,154 @@ fn a_manifest_behind_a_symlink_fails_by_name_until_it_is_acknowledged() {
     let (_, stderr, code) = check(repo.path(), &[]);
     assert_eq!(code, 0, "{stderr}");
 }
+
+/// A lockfile that lists its packages in a way this does not read is not an empty one.
+#[test]
+fn a_malformed_lockfile_fails_by_name_and_an_empty_one_passes() {
+    let npm = ("package.json", r#"{"name": "a"}"#);
+    let python = (
+        "pyproject.toml",
+        "[project]\nname = \"a\"\nversion = \"1.0.0\"\n",
+    );
+    let cargo = (
+        "Cargo.toml",
+        "[package]\nname = \"a\"\nversion = \"1.0.0\"\n",
+    );
+    for ((manifest, declares), lockfile, malformed, empty) in [
+        (
+            ("Package.swift", "// swift-tools-version:5.9\n"),
+            "Package.resolved",
+            "{}",
+            r#"{"pins": [], "version": 2}"#,
+        ),
+        (
+            ("Package.swift", "// swift-tools-version:5.9\n"),
+            "Package.resolved",
+            r#"{"pins": [], "version": 9}"#,
+            r#"{"object": {"pins": []}, "version": 1}"#,
+        ),
+        (
+            ("composer.json", "{}"),
+            "composer.lock",
+            r#"{"packages": [{"version": "1.0.0"}], "packages-dev": []}"#,
+            r#"{"packages": [], "packages-dev": []}"#,
+        ),
+        (
+            ("pubspec.yaml", "name: a\n"),
+            "pubspec.lock",
+            "packages: [http]\n",
+            "packages: {}\n",
+        ),
+        (
+            npm,
+            "package-lock.json",
+            r#"{"lockfileVersion": 3, "packages": []}"#,
+            r#"{"lockfileVersion": 3, "packages": {"": {"name": "a"}}}"#,
+        ),
+        (
+            npm,
+            "bun.lock",
+            r#"{"workspaces": {"": {"name": "a"}}, "packages": []}"#,
+            r#"{"workspaces": {"": {"name": "a"}}, "packages": {}}"#,
+        ),
+        (
+            npm,
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\nimporters: {.: {}}\npackages: none\n",
+            "lockfileVersion: '9.0'\nimporters: {.: {}}\n",
+        ),
+        (
+            python,
+            "uv.lock",
+            "version = 1\npackage = \"a\"\n",
+            "version = 1\n[[package]]\nname = \"a\"\nsource = { virtual = \".\" }\n",
+        ),
+        (
+            python,
+            "poetry.lock",
+            "package = \"a\"\n[metadata]\nlock-version = \"2.1\"\n",
+            "package = []\n[metadata]\nlock-version = \"2.1\"\n",
+        ),
+        (
+            cargo,
+            "Cargo.lock",
+            "version = 4\npackage = \"a\"\n",
+            "version = 4\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n",
+        ),
+    ] {
+        let repo = repository();
+        write(repo.path(), manifest, declares);
+        write(repo.path(), lockfile, malformed);
+        let (_, stderr, code) = check(repo.path(), &[]);
+        assert_eq!(code, 2, "{lockfile}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{lockfile}: could not be parsed")),
+            "{lockfile}: {stderr}"
+        );
+        write(repo.path(), lockfile, empty);
+        let (_, stderr, code) = check(repo.path(), &[]);
+        assert_eq!(code, 0, "{lockfile}: {stderr}");
+    }
+}
+
+/// None of these is looked up, so each is known only by the gap it gives.
+#[test]
+fn an_entry_that_is_not_from_a_registry_fails_by_name() {
+    for (manifest, declares, said) in [
+        (
+            "pubspec.yaml",
+            "dependencies:\n    forked:\n        git: https://example.com/a.git\n",
+            "forked",
+        ),
+        (
+            "pubspec.yaml",
+            "dependencies:\n  http: ^1.0.0\n bad: x\n",
+            "could not be parsed",
+        ),
+        (
+            "mix.exs",
+            "defp deps do\n  [{:forked, github: \"a/forked\"}]\nend\n",
+            "forked",
+        ),
+        (
+            "mix.exs",
+            "def project, do: [deps: Shared.deps()]\n",
+            "outside this file",
+        ),
+        (
+            "mix.exs",
+            "def project, do: [deps: [Shared.package(:plug)]]\n",
+            "outside this file",
+        ),
+        (
+            "mix.exs",
+            "def project, do: [deps: deps()]\ndefp deps, do: Enum.map([:plug], &{&1, \"1.0.0\"})\n",
+            "code this tool does not run",
+        ),
+        (
+            "mix.exs",
+            "def project, do: base()\ndefp base, do: Keyword.new(libs())\n",
+            "code this tool does not run",
+        ),
+        (
+            "pyproject.toml",
+            "[tool.pdm.dev-dependencies]\ndev = [\"-e git+https://example.com/a.git#egg=forked\"]\n",
+            "forked",
+        ),
+    ] {
+        let repo = repository();
+        write(repo.path(), manifest, declares);
+        let (_, stderr, code) = check(repo.path(), &[]);
+        assert_eq!(code, 2, "{declares}: {stderr}");
+        assert!(stderr.contains(manifest), "{declares}: {stderr}");
+        assert!(stderr.contains(said), "{declares}: {stderr}");
+    }
+    let repo = repository();
+    write(
+        repo.path(),
+        "mix.exs",
+        "defp deps do\n  [\n    # {:old, \"~> 1.0\"}\n  ]\nend\ndefp f, do: {:error, \"message\"}\n",
+    );
+    let (stdout, stderr, code) = check(repo.path(), &[]);
+    assert_eq!(code, 0, "{stdout}{stderr}");
+}

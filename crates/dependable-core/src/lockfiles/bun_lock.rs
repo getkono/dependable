@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::error::ParseError;
-use crate::lockfiles::json::{NPM_SOURCE, entries, object, strip_jsonc, tarball_source, text};
+use crate::lockfiles::json::{
+    NPM_SOURCE, entries, names, object, strip_jsonc, tarball_source, text,
+};
 use crate::lockfiles::resolved::{Importer, LockedPackage, ResolvedLockfile};
 
 /// The tables whose union forms the graph's edges.
@@ -27,7 +29,8 @@ const NEWEST: i64 = 1;
 /// Parse `bun.lock`.
 ///
 /// # Errors
-/// When it is not JSON (comments and trailing commas aside), or is a newer format.
+/// When it is not JSON (comments and trailing commas aside), is a newer format, or a list in it
+/// is not one.
 pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     let root = object(&strip_jsonc(content), "bun.lock")?;
     match root.get("lockfileVersion").map(Value::as_i64) {
@@ -40,7 +43,7 @@ pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
         }
     }
     let root = Value::Object(root);
-    let projects: Vec<(&String, &Value)> = entries(&root, "workspaces").collect();
+    let projects: Vec<(&String, &Value)> = entries(&root, "workspaces")?.collect();
     // Installed packages, minus the links to projects.
     let mut keys: HashMap<&str, usize> = HashMap::new();
     let mut packages: Vec<LockedPackage> = projects
@@ -66,10 +69,10 @@ pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
             } else {
                 text(projects[i].1, "name").unwrap_or_default()
             };
-            (scope, wanted(project))
+            Ok((scope, names(project, DEP_TABLES)?))
         })
-        .collect();
-    for (key, entry) in entries(&root, "packages") {
+        .collect::<Result<_, ParseError>>()?;
+    for (key, entry) in entries(&root, "packages")? {
         let descriptor = entry.get(0).and_then(Value::as_str).ok_or_else(|| {
             ParseError::Structural(format!("bun.lock: `{key}` does not say what it is"))
         })?;
@@ -102,9 +105,9 @@ pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
             .as_array()
             .into_iter()
             .flatten()
-            .find(|part| part.is_object())
-            .unwrap_or(&Value::Null);
-        wants.push((key, wanted(info)));
+            .find(|part| part.is_object());
+        let wanted = info.map(|info| names(info, DEP_TABLES)).transpose()?;
+        wants.push((key, wanted.unwrap_or_default()));
     }
     let edges: Vec<Vec<usize>> = wants
         .iter()
@@ -131,22 +134,16 @@ pub fn parse_bun_lock(content: &str) -> Result<ResolvedLockfile, ParseError> {
     Ok(ResolvedLockfile::with_edges(packages, edges, importers).describe_edges())
 }
 
-/// Every name `entry` asks for.
-fn wanted(entry: &Value) -> Vec<&String> {
-    DEP_TABLES
-        .iter()
-        .flat_map(|table| entries(entry, table).map(|(name, _)| name))
-        .collect()
-}
-
 /// Split `name@location` at the first `@` that is not a scope's.
-fn split_descriptor(descriptor: &str) -> Option<(&str, &str)> {
-    let at = descriptor.get(1..)?.find('@')? + 1;
-    let (name, location) = (&descriptor[..at], &descriptor[at + 1..]);
-    // `a@npm:real@1.0.0` is `real`, installed as `a`.
-    match location.strip_prefix("npm:") {
-        Some(real) => split_descriptor(real),
-        None => (!location.is_empty()).then_some((name, location)),
+fn split_descriptor(mut descriptor: &str) -> Option<(&str, &str)> {
+    loop {
+        let at = descriptor.get(1..)?.find('@')? + 1;
+        let (name, location) = (&descriptor[..at], &descriptor[at + 1..]);
+        // `a@npm:real@1.0.0` is `real`, installed as `a`.
+        match location.strip_prefix("npm:") {
+            Some(real) => descriptor = real,
+            None => return (!location.is_empty()).then_some((name, location)),
+        }
     }
 }
 
@@ -290,6 +287,32 @@ mod tests {
     fn an_empty_lockfile_is_not_an_error() {
         let resolved = parse_bun_lock("{}").unwrap();
         assert!(resolved.packages.is_empty());
+    }
+
+    #[test]
+    fn a_list_that_is_not_one_is_an_error() {
+        for lock in [
+            r#"{"packages": []}"#,
+            r#"{"packages": null}"#,
+            r#"{"workspaces": "app"}"#,
+            r#"{"workspaces": {"": {"dependencies": ["a"]}}}"#,
+            r#"{"workspaces": {"": "app"}}"#,
+            r#"{"packages": {"a": ["a@1.0.0", "", {"dependencies": "b"}]}}"#,
+        ] {
+            assert!(parse_bun_lock(lock).is_err(), "{lock}");
+        }
+        assert!(parse_bun_lock(r#"{"workspaces": {"": {}}, "packages": {}}"#).is_ok());
+    }
+
+    /// Each alias used to be one more stack frame, which a crafted lockfile could exhaust.
+    #[test]
+    fn an_alias_of_an_alias_is_followed_without_recursion() {
+        assert_eq!(
+            split_descriptor("a@npm:@s/real@1.0.0"),
+            Some(("@s/real", "1.0.0"))
+        );
+        let long = format!("{}real@1.0.0", "a@npm:".repeat(1_000_000));
+        assert_eq!(split_descriptor(&long), Some(("real", "1.0.0")));
     }
 
     #[test]

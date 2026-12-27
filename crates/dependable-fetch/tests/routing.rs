@@ -158,6 +158,14 @@ async fn a_private_name_in_a_project_is_a_gap_and_is_not_sent() {
                 ),
             ],
         ),
+        (
+            "secret",
+            &[(
+                "pyproject.toml",
+                "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"secret==1.0.0\"]\n\n\
+                 [[tool.pdm.source]]\nname = \"corp\"\nurl = \"https://corp.example/simple\"\n",
+            )],
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join(".git")).unwrap();

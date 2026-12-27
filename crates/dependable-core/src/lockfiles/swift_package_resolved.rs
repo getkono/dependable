@@ -31,12 +31,12 @@
 //! variant alongside the written one, which covers every direction but this: the
 //! canonical casing is a fact only the forge holds.
 
-use std::collections::BTreeMap;
+use serde_json::Value;
 
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
+use crate::lockfiles::json::{object, text};
 use crate::lockfiles::resolved::{LockedPackage, ResolvedLockfile};
-use crate::parsers::json_scan::scan_document;
 
 /// URL schemes a Swift package location may carry, longest-prefix first so
 /// `git+https://` is never mistaken for `https://` with a `git+` host.
@@ -83,18 +83,27 @@ struct Pin {
 /// know how to report; a short list is the silent wrong answer.
 #[must_use]
 pub fn swift_package_resolved_items(content: &str) -> Option<Vec<Item>> {
-    Some(pins(content)?.iter().filter_map(pin_item).collect())
+    read(content).ok()
+}
+
+fn read(content: &str) -> Result<Vec<Item>, ParseError> {
+    pins(content)?
+        .iter()
+        .map(|pin| {
+            pin_item(pin).ok_or_else(|| {
+                ParseError::Structural("Package.resolved: a pin names no package".to_owned())
+            })
+        })
+        .collect()
 }
 
 /// Parse `Package.resolved`. It records no edges.
 ///
 /// # Errors
-/// When the JSON does not read to its end.
+/// When it is not JSON, is a format version this does not read, or does not hold a list of
+/// pins that each name a package.
 pub fn parse_swift_package_resolved(content: &str) -> Result<ResolvedLockfile, ParseError> {
-    let items = swift_package_resolved_items(content).ok_or_else(|| {
-        ParseError::Structural("Package.resolved is not well-formed JSON".to_owned())
-    })?;
-    let packages = items
+    let packages = read(content)?
         .into_iter()
         .map(|item| {
             let source = match item.source {
@@ -253,53 +262,42 @@ pub fn swift_package_name_variants(name: &str) -> Vec<String> {
     }
 }
 
-/// Collect every pin in the document, keyed by its array index so the fields of
-/// one pin — which the scanner reports one at a time — reassemble in order.
+/// Every pin in the document, in order.
 ///
-/// `None` when the document is not well-formed JSON: see
-/// [`swift_package_resolved_items`] for why a prefix of the pins is refused here
-/// rather than returned.
-fn pins(content: &str) -> Option<Vec<Pin>> {
-    let scanned = scan_document(content);
-    if !scanned.well_formed {
-        return None;
-    }
-    let mut by_index: BTreeMap<usize, Pin> = BTreeMap::new();
-    for entry in scanned.values {
-        let Some((index, field)) = pin_field(&entry.path) else {
-            continue;
-        };
-        let pin = by_index.entry(index).or_default();
-        match field.as_slice() {
-            // `package` is v1's spelling of `identity`.
-            ["identity"] | ["package"] => pin.identity = Some(entry.value),
-            ["kind"] => pin.kind = Some(entry.value),
-            // `repositoryURL` is v1's spelling of `location`.
-            ["location"] | ["repositoryURL"] => pin.location = Some(entry.value),
-            ["state", "version"] => pin.version = Some(entry.value),
-            ["state", "branch"] => pin.branch = Some(entry.value),
-            ["state", "revision"] => pin.revision = Some(entry.value),
-            _ => {}
+/// The list is `pins` at the root in versions 2 and 3, and `object.pins` in version 1. An
+/// error when it is not there: see [`swift_package_resolved_items`] for why anything short
+/// of the whole list is refused.
+fn pins(content: &str) -> Result<Vec<Pin>, ParseError> {
+    let root = object(content, "Package.resolved")?;
+    let version = root.get("version").unwrap_or(&Value::Null);
+    let list = match version.as_i64() {
+        Some(1) => root.get("object").and_then(|object| object.get("pins")),
+        Some(2 | 3) => root.get("pins"),
+        _ => {
+            return Err(ParseError::Structural(format!(
+                "Package.resolved version {version} is not one this tool reads (1, 2 and 3)"
+            )));
         }
-    }
-    Some(by_index.into_values().collect())
-}
-
-/// Split a scanned path into the pin index and the field path within that pin,
-/// or `None` when the path is not inside a pin list.
-///
-/// Only `pins` at the document root (v2/v3) or directly under `object` (v1) is a
-/// pin list; a `pins` key nested anywhere else belongs to something we are not
-/// reading.
-fn pin_field(path: &[String]) -> Option<(usize, Vec<&str>)> {
-    let at = path.iter().position(|segment| segment == "pins")?;
-    let rooted = at == 0 || (at == 1 && path[0] == "object");
-    if !rooted {
-        return None;
-    }
-    let index: usize = path.get(at + 1)?.parse().ok()?;
-    let field: Vec<&str> = path[at + 2..].iter().map(String::as_str).collect();
-    (!field.is_empty()).then_some((index, field))
+    };
+    let list = list
+        .and_then(Value::as_array)
+        .ok_or_else(|| ParseError::Structural("Package.resolved has no list of pins".to_owned()))?;
+    Ok(list
+        .iter()
+        .map(|pin| {
+            let state = pin.get("state").unwrap_or(&Value::Null);
+            let field = |value, key| text(value, key).map(str::to_owned);
+            Pin {
+                // `package` and `repositoryURL` are v1's spellings.
+                identity: field(pin, "identity").or_else(|| field(pin, "package")),
+                kind: field(pin, "kind"),
+                location: field(pin, "location").or_else(|| field(pin, "repositoryURL")),
+                version: field(state, "version"),
+                branch: field(state, "branch"),
+                revision: field(state, "revision"),
+            }
+        })
+        .collect())
 }
 
 /// Interpret one pin as a dependency, or `None` when it names nothing.
@@ -326,7 +324,8 @@ fn pin_item(pin: &Pin) -> Option<Item> {
             .map(swift_package_name)
             .filter(|name| !name.is_empty())
             .or_else(|| pin.identity.clone())
-    }?;
+    }
+    .filter(|name| !name.is_empty())?;
 
     // An empty string is not a version. SwiftPM writes `null` for a pin with no
     // version, but a hand-edited or third-party-generated file can write `""`, and
@@ -930,8 +929,30 @@ mod tests {
     /// A `pins` key that is not the pin list must not be read as one.
     #[test]
     fn an_unrelated_pins_key_is_not_a_pin_list() {
-        let lock = r#"{ "meta": { "pins": [ { "location": "https://x/y.git" } ] } }"#;
+        let lock = r#"{ "meta": { "pins": [ { "location": "https://x/y.git" } ] },
+            "pins": [], "version": 2 }"#;
         assert!(items(lock).is_empty());
+    }
+
+    #[test]
+    fn a_file_without_a_pin_list_this_reads_is_unread() {
+        for lock in [
+            "{}",
+            r#"{ "version": 2 }"#,
+            r#"{ "pins": [] }"#,
+            r#"{ "pins": [], "version": 4 }"#,
+            r#"{ "pins": [], "version": "2" }"#,
+            r#"{ "pins": {}, "version": 2 }"#,
+            r#"{ "object": { "pins": [] }, "version": 2 }"#,
+            r#"{ "pins": [], "version": 1 }"#,
+            r#"{ "pins": [ { "kind": "remoteSourceControl" } ], "version": 2 }"#,
+            r#"{ "pins": [ "swift-nio" ], "version": 2 }"#,
+        ] {
+            assert!(swift_package_resolved_items(lock).is_none(), "{lock}");
+            assert!(parse_swift_package_resolved(lock).is_err(), "{lock}");
+        }
+        assert!(items(r#"{ "pins": [], "version": 3 }"#).is_empty());
+        assert!(items(r#"{ "object": { "pins": [] }, "version": 1 }"#).is_empty());
     }
 
     /// Malformed input is reported as unread rather than degraded to the pins that

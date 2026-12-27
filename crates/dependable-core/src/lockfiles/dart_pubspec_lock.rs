@@ -30,7 +30,7 @@ pub fn parse_dart_pubspec_lock(content: &str) -> Result<ResolvedLockfile, ParseE
             "pubspec.lock has no packages".to_owned(),
         ));
     };
-    let packages = entries(root, "packages")
+    let packages = entries(root, "packages")?
         .map(|(name, entry)| {
             let source = match text(entry, "source") {
                 Some("hosted") | None => Some(hosted_source(entry)),
@@ -77,7 +77,11 @@ sdks:
                 ("http 1.1.0".to_owned(), Some("registry+https://pub.dev")),
             ]
         );
-        assert!(parse_dart_pubspec_lock("").is_err());
+        for bad in ["", "packages: [http]\n", "packages: none\n", "- packages\n"] {
+            assert!(parse_dart_pubspec_lock(bad).is_err(), "{bad:?}");
+        }
+        let empty = parse_dart_pubspec_lock("packages: {}\n").unwrap();
+        assert!(empty.packages.is_empty());
     }
 
     #[test]
