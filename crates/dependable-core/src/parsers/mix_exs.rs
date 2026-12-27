@@ -940,7 +940,13 @@ impl<'a> Read<'a> {
             if signs.is_empty() {
                 continue;
             }
-            let is_pipe = &surface[signs[0].clone()] == "|>";
+            let first = &surface[signs[0].clone()];
+            if matches!(first, "&&" | "and") {
+                // What is before the last of these is only given when it is nil or false.
+                let last = signs[signs.len() - 1].end;
+                return push(source.trimmed(code.start + last..code.start + surface.len()));
+            }
+            let is_pipe = first == "|>";
             let mut from = 0;
             let ends = signs.iter().map(|sign| (sign.start, sign.end));
             for (i, (end, start)) in ends.chain([(surface.len(), 0)]).enumerate() {
@@ -1644,6 +1650,25 @@ end
             let content = project(deps);
             assert_eq!(names(&content), ["a", "b"], "{deps}");
             assert!(parse(&content).gaps.is_empty(), "{deps}");
+        }
+    }
+
+    #[test]
+    fn a_condition_before_and_gives_no_dependency() {
+        for deps in [
+            "[Mix.env() == :dev && {:jason, \"1.4.4\"}] |> Enum.filter(& &1)",
+            "[System.get_env(\"X\") && {:jason, \"1.4.4\"}] |> Enum.filter(& &1)",
+            "[(ci?() and Mix.env() == :dev and {:jason, \"1.4.4\"}) || nil]",
+        ] {
+            let content = project(deps);
+            assert_eq!(names(&content), ["jason"], "{deps}");
+            assert!(parse(&content).gaps.is_empty(), "{deps}");
+        }
+        for deps in [
+            "[ci?() && Shared.package(:jason)]",
+            "[ci?() and nil || Shared.package(:jason)]",
+        ] {
+            assert_eq!(parse(&project(deps)).gaps.len(), 1, "{deps}");
         }
     }
 
