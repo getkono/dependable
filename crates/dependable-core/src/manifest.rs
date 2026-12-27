@@ -126,7 +126,9 @@ pub enum ManifestKind {
     PubspecYaml,
     /// Mix's `mix.exs`.
     MixExs,
-    /// A NuGet project file: a `*.csproj`, or a central `Directory.Packages.props`.
+    /// A NuGet project file: a `*.csproj`, `*.fsproj` or `*.vbproj`, or an MSBuild file
+    /// they share: `Directory.Packages.props`, which holds central versions, and
+    /// `Directory.Build.props` or `.targets`, which can add packages to every project.
     Csproj,
     /// A Gradle version catalog: a `*.versions.toml`, such as
     /// `gradle/libs.versions.toml`.
@@ -222,6 +224,11 @@ impl ManifestKind {
                          unknown. uv and Poetry lockfiles are supported.",
                 },
             ],
+            ManifestKind::Csproj => &[UnreadableLockfile {
+                file_name: "packages.lock.json",
+                reason: "NuGet's packages.lock.json is not supported, so the installed \
+                         versions, and the packages they depend on, are unknown.",
+            }],
             _ => &[],
         }
     }
@@ -239,6 +246,7 @@ impl ManifestKind {
         match self {
             ManifestKind::GradleVersionCatalog => GRADLE_BUILD_SCRIPTS,
             ManifestKind::PyprojectToml => PYTHON_MANIFESTS,
+            ManifestKind::Csproj => DOTNET_MANIFESTS,
             _ => &[],
         }
     }
@@ -262,6 +270,10 @@ impl ManifestKind {
                 root_names: &[("Cargo.toml", ManifestKind::CargoToml)],
                 self_governing: true,
             }),
+            ManifestKind::Csproj => Some(WorkspaceRoots {
+                root_names: &[("Directory.Packages.props", ManifestKind::Csproj)],
+                self_governing: false,
+            }),
             _ => None,
         }
     }
@@ -276,6 +288,9 @@ impl ManifestKind {
     pub fn declares_workspace(self, content: &str) -> bool {
         match self {
             ManifestKind::CargoToml => parse_workspace(content).is_some(),
+            // The file's name is what makes it one. NuGet reads the nearest and no other,
+            // so one that declares nothing still ends the search.
+            ManifestKind::Csproj => true,
             _ => false,
         }
     }
@@ -298,14 +313,16 @@ impl ManifestKind {
             "pyproject.toml" | "pixi.toml" => ManifestKind::PyprojectToml,
             "pubspec.yaml" => ManifestKind::PubspecYaml,
             "mix.exs" => ManifestKind::MixExs,
-            "Directory.Packages.props" => ManifestKind::Csproj,
+            "Directory.Packages.props" | "Directory.Build.props" | "Directory.Build.targets" => {
+                ManifestKind::Csproj
+            }
             "pom.xml" => ManifestKind::PomXml,
             "Package.swift" => ManifestKind::PackageSwift,
             // Gradle reads every `*.versions.toml` under `gradle/` as a catalog;
             // `libs` is only the conventional name of the default one.
             _ if name.ends_with(".versions.toml") => ManifestKind::GradleVersionCatalog,
             _ if is_requirements_file(path, name) => ManifestKind::RequirementsTxt,
-            _ if name.ends_with(".csproj") => ManifestKind::Csproj,
+            _ if is_dotnet_project(name) => ManifestKind::Csproj,
             _ => return None,
         };
         Some(kind)
@@ -482,6 +499,17 @@ const PYTHON_MANIFESTS: &[UnreadableManifest] = &[
     },
 ];
 
+/// The .NET manifest from before `PackageReference`.
+const DOTNET_MANIFESTS: &[UnreadableManifest] = &[UnreadableManifest {
+    file_name: "packages.config",
+    reason: "packages.config is not supported. Migrate to `PackageReference` in the project \
+             file to have the packages checked.",
+    superseded_by: &[],
+    build_root_markers: &[],
+    subproject_markers: &[],
+    ecosystem: Ecosystem::CSharp,
+}];
+
 /// Every manifest format recognised but unreadable, whichever ecosystem produces it.
 ///
 /// What a directory scan looks for, since it is asking about files on disk rather
@@ -494,6 +522,7 @@ pub const UNREADABLE_MANIFESTS: &[UnreadableManifest] = &[
     PYTHON_MANIFESTS[0],
     PYTHON_MANIFESTS[1],
     PYTHON_MANIFESTS[2],
+    DOTNET_MANIFESTS[0],
 ];
 
 /// A manifest format we recognise but cannot read, and what to do about it.
@@ -657,6 +686,14 @@ impl LockfileKind {
     }
 }
 
+/// Whether `name` is a .NET project's own file, which names the project.
+#[must_use]
+pub fn is_dotnet_project(name: &str) -> bool {
+    [".csproj", ".fsproj", ".vbproj"]
+        .iter()
+        .any(|extension| name.ends_with(extension))
+}
+
 /// Whether `path` is a Python requirements file: `requirements.txt`,
 /// `dev-requirements.in`, `requirements/base.txt`.
 fn is_requirements_file(path: &Path, name: &str) -> bool {
@@ -689,7 +726,11 @@ mod tests {
             ("pubspec.yaml", ManifestKind::PubspecYaml),
             ("mix.exs", ManifestKind::MixExs),
             ("App.csproj", ManifestKind::Csproj),
+            ("src/App.fsproj", ManifestKind::Csproj),
+            ("App.vbproj", ManifestKind::Csproj),
             ("Directory.Packages.props", ManifestKind::Csproj),
+            ("Directory.Build.props", ManifestKind::Csproj),
+            ("Directory.Build.targets", ManifestKind::Csproj),
             (
                 "gradle/libs.versions.toml",
                 ManifestKind::GradleVersionCatalog,
@@ -745,18 +786,25 @@ mod tests {
         assert!(!ManifestKind::GoMod.has_lockfile_support());
     }
 
-    /// Every kind but Cargo declares its versions in place, so the upward walk is
-    /// skipped for all of them — the behaviour the boolean gate this replaced had.
+    /// Every kind but Cargo and NuGet declares its versions in place, so the upward walk
+    /// is skipped for all of them.
     #[test]
-    fn only_cargo_looks_for_a_workspace_root() {
+    fn only_cargo_and_nuget_look_for_a_workspace_root() {
         let cargo = ManifestKind::CargoToml
             .workspace_roots()
             .expect("Cargo inherits");
         assert_eq!(cargo.root_names, [("Cargo.toml", ManifestKind::CargoToml)]);
         assert!(cargo.self_governing, "a Cargo root may be a package too");
 
+        let nuget = ManifestKind::Csproj.workspace_roots().expect("NuGet too");
+        assert_eq!(
+            nuget.root_names,
+            [("Directory.Packages.props", ManifestKind::Csproj)]
+        );
+        assert!(!nuget.self_governing);
+
         for &kind in ALL_KINDS {
-            if kind == ManifestKind::CargoToml {
+            if matches!(kind, ManifestKind::CargoToml | ManifestKind::Csproj) {
                 continue;
             }
             assert!(kind.workspace_roots().is_none(), "{kind:?}");
@@ -867,6 +915,19 @@ mod tests {
         // read in full from `Package.resolved` beside it. What a Swift run cannot
         // establish is currency, which is a different statement and is made per check.
         assert!(ManifestKind::PackageSwift.unreadable_manifests().is_empty());
+    }
+
+    #[test]
+    fn older_nuget_files_are_recognised_but_unreadable() {
+        let [config] = ManifestKind::Csproj.unreadable_manifests() else {
+            panic!("one format")
+        };
+        assert_eq!(config.file_name, "packages.config");
+        assert!(UNREADABLE_MANIFESTS.contains(config));
+        let [lock] = ManifestKind::Csproj.unreadable_lockfiles() else {
+            panic!("one format")
+        };
+        assert_eq!(lock.file_name, "packages.lock.json");
     }
 
     /// Exactly one lockfile supplies the dependency list; the rest annotate one the

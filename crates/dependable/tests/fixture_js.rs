@@ -51,8 +51,10 @@ fn parses_deno_jsonc_imports() {
     let manifest = std::fs::read_to_string(fixture("sample-deno/deno.jsonc")).unwrap();
     let parsed = parse(ManifestKind::DenoJson, &manifest).unwrap();
 
-    // Only jsr:/npm: specifiers survive; URLs and relative paths are dropped.
-    assert_eq!(parsed.items.len(), 2);
+    // A relative path brings in nothing; code from a URL is kept, unidentified.
+    assert_eq!(parsed.items.len(), 3);
+    let remote = parsed.items.iter().find(|i| i.name == "remote").unwrap();
+    assert_eq!(remote.source, PackageSource::Unidentified);
     let path = parsed.items.iter().find(|i| i.name == "@std/path").unwrap();
     assert_eq!(path.source, PackageSource::Jsr);
     assert_eq!(slice(&manifest, path), "^1.0.0");

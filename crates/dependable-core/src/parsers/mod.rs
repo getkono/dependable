@@ -38,7 +38,7 @@ pub use cargo_workspace::{
     workspace_pointer,
 };
 pub use composer_json::ComposerJsonParser;
-pub use csproj::CsprojParser;
+pub use csproj::{CsprojParser, resolve_central_versions};
 pub use deno_json::DenoJsonParser;
 pub use go_mod::{GoMod, GoModParser};
 pub use gradle_catalog::GradleCatalogParser;

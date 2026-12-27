@@ -266,7 +266,8 @@ fn position(lock: &ResolvedLockfile, wanted: impl Fn(&Importer) -> bool) -> Opti
 }
 
 /// The nearest lockfile in a format nothing here reads, and why. Looked for beside the
-/// manifest only, when a lockfile that does read already governs it.
+/// manifest only, when a lockfile that does read already governs it, and for NuGet, which
+/// writes one for each project.
 pub(crate) fn unsupported_lock(
     manifest: &Path,
     kind: ManifestKind,
@@ -288,7 +289,7 @@ pub(crate) fn unsupported_lock(
                 return Some((path, format.reason));
             }
         }
-        if governed || dir.join(".git").exists() {
+        if governed || kind == ManifestKind::Csproj || dir.join(".git").exists() {
             return None;
         }
     }

@@ -85,7 +85,7 @@ which are printed. `--fail-on` changes that:
 | Deno, JSR | `deno.json`, `deno.jsonc` | none | Experimental |
 | PHP | `composer.json` | `composer.lock` | Experimental |
 | Dart, Flutter | `pubspec.yaml` | `pubspec.lock` | Experimental |
-| C#, .NET | `*.csproj`, `Directory.Packages.props` | none | Experimental |
+| C#, .NET | `*.csproj`, `*.fsproj`, `*.vbproj`, `Directory.Packages.props`, `Directory.Build.props`, `Directory.Build.targets` | none | Experimental |
 | Elixir | `mix.exs` | `mix.lock` | Experimental |
 | Kotlin, Java | `gradle/libs.versions.toml`, `pom.xml` | none | Experimental |
 | Swift | none, `Package.swift` is a program | `Package.resolved` | Experimental, vulnerabilities only |
@@ -94,14 +94,28 @@ which are printed. `--fail-on` changes that:
 tests and nothing more.
 
 **`yarn.lock` is not supported**, as new projects rarely use it. Neither are `bun.lockb`,
-`Pipfile`, `pdm.lock` or Gradle build scripts. Each is reported by name and fails the run,
+`Pipfile`, `pdm.lock`, `packages.config`, `packages.lock.json` or Gradle build scripts. Each is reported by name and fails the run,
 so it is never mistaken for a clean result.
 
 In a Gradle catalog, each plugin and each library whose version comes from a platform (BOM)
-is reported as not verified. Acknowledge them by the name printed.
+is reported as not verified. So is each plugin in a `pom.xml`, each dependency inside a Maven
+`<profile>`, each .NET package whose version is set outside its project file and
+`Directory.Packages.props`, and each Deno import from a URL. Acknowledge them by the name
+printed.
 
 A `jsr:` dependency is always reported as not verified, as no advisories are published for
 JSR, so a run that has one exits 2 until you acknowledge it. Its updates are still shown.
+
+**.NET, Maven, Gradle, Deno and `requirements.txt` projects exit 2 until you acknowledge
+them.** No lockfile is read for these, so what your dependencies bring in is not known, even
+where every version is exact. What you declare is still checked. One entry for each manifest
+accepts that:
+
+```toml
+[[acknowledge]]
+path = "pom.xml"
+reason = "Transitive dependencies are scanned elsewhere"
+```
 
 A project without a lockfile has no exact versions, so its ranges are reported as not
 verified. Commit a lockfile, or acknowledge it. A lockfile you switch off, with

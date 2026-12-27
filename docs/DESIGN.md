@@ -38,7 +38,23 @@ checked.
 
 In a Gradle catalog, a library without a version of its own is listed and is a gap. So is each
 `[plugins]` entry: plugins run in the build, but the Plugin Portal they come from is not
-queried. Each is its own gap, so accepting one does not accept the next.
+queried. Each is its own gap, so accepting one does not accept the next. Maven plugins, and
+dependencies inside a `<profile>`, follow the same rule.
+
+.NET, Maven, Gradle, Deno and `requirements.txt` have no lockfile that is read here. A manifest
+of theirs that installs anything is a `partial-tree` gap, because its transitive dependencies
+were never seen, however exact its own versions are. A manifest that installs nothing is not,
+and neither is one whose unreadable lockfile is a gap already. The gap is about the scan, so
+`--no-vuln` leaves it out.
+
+A .NET reference without a version takes the one in the nearest `Directory.Packages.props`
+above it, or each of them where that file has several. A `$(Property)` is resolved only when
+the same file sets it without a condition. A reference still without an exact version is a gap.
+A `packages.lock.json` belongs to the project beside it and to no other.
+
+A Deno import from a URL is listed under the name it is imported by and is a gap, since a URL
+does not say which published package it serves. An `importMap` file is not read, which is a gap
+naming it. Relative, `node:` and `file:` imports bring in nothing.
 
 ## Advisories
 

@@ -64,19 +64,25 @@
 //! A dependency whose version those rules leave unknown is **reported anyway**, with
 //! no constraint and no span — the shape a Cargo member's unresolved
 //! `dep.workspace = true` already has, which the CLI renders as `(unresolved)` and
-//! never fetches, fixes, or claims a status for. Dropping it instead, as the
-//! `csproj` parser drops an MSBuild `$(…)` version, would report a POM that
-//! inherits half its versions as depending on only the other half. The
+//! never fetches, fixes, or claims a status for. Dropping it instead would report a POM
+//! that inherits half its versions as depending on only the other half. The
 //! [`unreadable_manifests`](crate::manifest::ManifestKind::unreadable_manifests)
 //! notice is the wrong surface for this: it is keyed on a file *name*, and a
 //! `pom.xml` is perfectly readable — it is individual entries within one that are
 //! not.
+//!
+//! # What is left out and recorded
+//!
+//! A `<profile>` applies in some builds only, and a plugin is code the build downloads and
+//! runs. Neither is one of this project's dependencies as written, so neither is an item.
+//! Neither is checked, so each one is a [`Gap`] of its own.
 
 use std::collections::HashMap;
 use std::ops::Range;
 
 use super::Parser;
 use super::position::{line_starts, offset_to_line_col};
+use crate::coverage::{Gap, GapKind};
 use crate::error::ParseError;
 use crate::item::{DependencyKind, Item, PackageSource};
 use crate::manifest::{ManifestKind, ParsedManifest};
@@ -90,6 +96,8 @@ use crate::manifest::{ManifestKind, ParsedManifest};
 /// for exactly that reason — the first read is not a hop.
 const MAX_PROPERTY_HOPS: usize = 8;
 
+type Node<'a> = roxmltree::Node<'a, 'a>;
+
 /// Parses `pom.xml`.
 pub struct PomXmlParser;
 
@@ -97,7 +105,7 @@ pub struct PomXmlParser;
 /// dependency that uses it may rewrite it.
 pub(super) struct Located {
     pub(super) value: String,
-    span: Option<Range<usize>>,
+    pub(super) span: Option<Range<usize>>,
 }
 
 /// Where one dependency's version comes from.
@@ -175,21 +183,27 @@ impl Parser for PomXmlParser {
             })
             .collect();
 
-        Ok(ParsedManifest {
-            kind: ManifestKind::PomXml,
-            items,
-            alternate_registries: Vec::new(),
-            notices: profile_notice(project)
-                .into_iter()
-                .chain(managed_notice(project))
-                .chain(plugin_notice(project))
-                .chain(unnameable_notice(&declared))
-                .collect(),
-            gaps: Vec::new(),
-            includes: Vec::new(),
-            constraints: Vec::new(),
-            requires_python: None,
-        })
+        let conditional = profile_gaps(project, &properties);
+        let plugins = plugin_gaps(project, &properties);
+        let mut parsed = ParsedManifest::new(ManifestKind::PomXml, items);
+        // Gaps may be printed grouped: a few by name, the rest as a count, and no reason.
+        // These name every one, which is what acknowledging them takes.
+        parsed.notices = listed(
+            &conditional,
+            "these dependencies are declared inside <profiles>, which apply to some builds only, \
+             and they are not checked",
+        )
+        .into_iter()
+        .chain(managed_notice(project))
+        .chain(listed(
+            &plugins,
+            "these are Maven plugins, and plugins are not checked",
+        ))
+        .chain(unnameable_notice(&declared))
+        .collect();
+        parsed.gaps = conditional;
+        parsed.gaps.extend(plugins);
+        Ok(parsed)
     }
 }
 
@@ -262,9 +276,8 @@ pub(super) fn own_field(project: roxmltree::Node<'_, '_>, tag: &str) -> Option<L
 /// Only that one: `<dependencyManagement>` states versions for dependencies
 /// declared elsewhere, `<build><plugins>` describes the build rather than the
 /// artifact, and `<profiles>` applies conditionally. None of the three is a
-/// dependency of this project as written, and each one this file holds is
-/// announced by a notice of its own ([`profile_notice`], [`managed_notice`],
-/// [`plugin_notice`]) rather than skipped in silence.
+/// dependency of this project as written, and none is skipped in silence: see
+/// [`profile_gaps`], [`managed_notice`] and [`plugin_gaps`].
 fn read_dependencies<'a>(
     project: roxmltree::Node<'a, 'a>,
     properties: &HashMap<String, Located>,
@@ -490,46 +503,90 @@ fn references(value: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// Say that a `<profiles>` block was seen and its dependencies were not read.
+/// One gap per dependency declared inside a `<profile>`.
 ///
-/// A profile applies conditionally — on a JDK version, an activated property, an
-/// operating system — so its dependencies are not this project's as written, and
-/// parsing them would state as fact something that holds only under a condition
-/// this file does not evaluate. Staying out is the decision; staying *silent*
-/// about it is not, because a POM that declares every one of its dependencies
-/// inside a profile then lists as `(0 dependencies)`, which reads as complete and
-/// is not.
-fn profile_notice(project: roxmltree::Node<'_, '_>) -> Option<String> {
-    let profiles = child(project, "profiles")?;
-    let count = profiles
-        .descendants()
-        .filter(|node| {
-            node.is_element()
-                && node.tag_name().name() == "dependency"
-                && node
-                    .parent()
-                    .is_some_and(|list| list.tag_name().name() == "dependencies")
+/// A profile applies on a condition this file does not settle (a JDK version, a property,
+/// an operating system), so listing its dependencies would state as fact what holds only
+/// sometimes. One gap for each, so that accepting one does not accept the next. A
+/// `<dependencyManagement>` in a profile installs nothing, as outside of one.
+fn profile_gaps(project: Node<'_>, properties: &HashMap<String, Located>) -> Vec<Gap> {
+    profiles(project)
+        .filter_map(|profile| child(profile, "dependencies"))
+        .flat_map(|list| elements(list, "dependency"))
+        .map(|node| {
+            unchecked(
+                node,
+                properties,
+                "",
+                "is declared inside a <profile>, which applies to some builds only, so it is \
+                 not checked",
+            )
         })
-        .count();
-    if count == 0 {
-        return None;
-    }
-    Some(format!(
-        "{count} {} declared inside <profiles> {} not listed: a profile applies conditionally, so its dependencies are not this project's as written",
-        if count == 1 {
-            "dependency"
-        } else {
-            "dependencies"
-        },
-        if count == 1 { "is" } else { "are" },
-    ))
+        .collect()
+}
+
+/// One gap per plugin, in the `<build>` or `<reporting>` of the project or of a profile.
+///
+/// The rule Gradle's `[plugins]` have: a plugin runs in the build, and nothing here looks
+/// it up. `<pluginManagement>` only configures plugins that are declared elsewhere.
+fn plugin_gaps(project: Node<'_>, properties: &HashMap<String, Located>) -> Vec<Gap> {
+    std::iter::once(project)
+        .chain(profiles(project))
+        .flat_map(|scope| [child(scope, "build"), child(scope, "reporting")])
+        .flatten()
+        .filter_map(|section| child(section, "plugins"))
+        .flat_map(|list| elements(list, "plugin"))
+        .map(|node| {
+            unchecked(
+                node,
+                properties,
+                // What Maven takes for a plugin that names no group.
+                "org.apache.maven.plugins",
+                "is a Maven plugin, and neither plugins nor what they depend on are checked",
+            )
+        })
+        .collect()
+}
+
+/// The gap for a dependency or plugin that is recorded and not checked. `group` is the
+/// `<groupId>` it has when it names none.
+fn unchecked(node: Node<'_>, properties: &HashMap<String, Located>, group: &str, why: &str) -> Gap {
+    let half = |tag| coordinate(node, tag, properties).map(|half| half.text);
+    let name = format!(
+        "{}:{}",
+        half("groupId").unwrap_or_else(|| group.to_owned()),
+        half("artifactId").unwrap_or_default(),
+    );
+    let version = match version_source(node, properties) {
+        Source::Literal(version) => Some(version.value),
+        Source::Property(property) => Some(properties[property.as_str()].value.clone()),
+        Source::Unknown => None,
+    };
+    Gap::new(GapKind::UnidentifiedSource, "", why).for_package(name, version)
+}
+
+/// `lead`, then the packages `gaps` are about. `None` when there are none.
+fn listed(gaps: &[Gap], lead: &str) -> Option<String> {
+    let mut names: Vec<&str> = gaps
+        .iter()
+        .filter_map(|gap| Some(gap.package.as_ref()?.name.as_str()))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    (!names.is_empty()).then(|| format!("{lead}: {}", names.join(", ")))
+}
+
+/// Each `<profile>` of the project.
+fn profiles<'a>(project: Node<'a>) -> impl Iterator<Item = Node<'a>> {
+    child(project, "profiles")
+        .into_iter()
+        .flat_map(|list| elements(list, "profile"))
 }
 
 /// Say that a `<dependencyManagement>` block was seen and its entries were not
 /// listed.
 ///
-/// The `<profiles>` notice's reasoning holds here unchanged, for a different
-/// reason to have looked away: `<dependencyManagement>` states versions for
+/// `<dependencyManagement>` states versions for
 /// dependencies declared elsewhere — in this file's own `<dependencies>`, or in
 /// a child module — and declares none itself. An aggregator or BOM-style POM
 /// keeps all of its versions there and nothing under `<project><dependencies>`,
@@ -537,7 +594,7 @@ fn profile_notice(project: roxmltree::Node<'_, '_>) -> Option<String> {
 fn managed_notice(project: roxmltree::Node<'_, '_>) -> Option<String> {
     let entries = child(project, "dependencyManagement")
         .and_then(|managed| child(managed, "dependencies"))?;
-    let count = element_children(entries, "dependency");
+    let count = elements(entries, "dependency").count();
     if count == 0 {
         return None;
     }
@@ -548,36 +605,16 @@ fn managed_notice(project: roxmltree::Node<'_, '_>) -> Option<String> {
     ))
 }
 
-/// Say that a `<build><plugins>` block was seen and its plugins were not listed.
-///
-/// A plugin describes the build rather than the artifact, so it is not a
-/// dependency of this project — but it carries its own `<version>` and can carry
-/// its own advisories, and a reader is owed the fact that the run declined to
-/// look at it.
-fn plugin_notice(project: roxmltree::Node<'_, '_>) -> Option<String> {
-    let plugins = child(project, "build").and_then(|build| child(build, "plugins"))?;
-    let count = element_children(plugins, "plugin");
-    if count == 0 {
-        return None;
-    }
-    Some(format!(
-        "{count} build {} under <build><plugins> {} not listed: a plugin describes the build, not the artifact, so it is not one of this project's dependencies",
-        if count == 1 { "plugin" } else { "plugins" },
-        if count == 1 { "is" } else { "are" },
-    ))
-}
-
-/// How many direct child elements of `node` are named `tag`.
-fn element_children(node: roxmltree::Node<'_, '_>, tag: &str) -> usize {
+/// The direct child elements of `node` named `tag`.
+fn elements<'a>(node: Node<'a>, tag: &'static str) -> impl Iterator<Item = Node<'a>> {
     node.children()
-        .filter(|child| child.is_element() && child.tag_name().name() == tag)
-        .count()
+        .filter(move |child| child.is_element() && child.tag_name().name() == tag)
 }
 
 /// Say that some entries name a coordinate this file cannot state, so nothing was
 /// fetched for them however clearly they state a version.
 ///
-/// The sibling of the `<profiles>` notice above, and for the same reason: an entry
+/// An entry
 /// that reports no status reads as an oversight unless the run says why. It is kept
 /// apart from the check's own "this version comes from a `<parent>`" notice because
 /// the two are different failures — here the *name* went unread, and the version may
@@ -743,6 +780,20 @@ mod tests {
             .iter()
             .find(|item| item.name == name)
             .unwrap_or_else(|| panic!("no item {name}"))
+    }
+
+    /// Each gap's package and version, all of them about a package nothing looked up.
+    fn gaps(manifest: &ParsedManifest) -> Vec<String> {
+        manifest
+            .gaps
+            .iter()
+            .map(|gap| {
+                assert_eq!(gap.kind, GapKind::UnidentifiedSource);
+                let package = gap.package.as_ref().expect("a package");
+                let version = package.version.as_deref().unwrap_or("-");
+                format!("{} {version}", package.name)
+            })
+            .collect()
     }
 
     fn pom(body: &str) -> String {
@@ -915,6 +966,8 @@ mod tests {
             "each skipped element is announced: {:?}",
             m.notices
         );
+        // The plugin's gap stands for what it depends on.
+        assert_eq!(gaps(&m), ["org.apache.maven.plugins: -"]);
     }
 
     /// `<scope>` and `<optional>` are stated in the manifest, so they are read
@@ -1521,7 +1574,7 @@ mod tests {
     /// Not parsing conditional dependencies is the decision; not *saying so* would
     /// leave a POM that declares all of them in a profile listing as empty.
     #[test]
-    fn a_profiles_block_holding_dependencies_is_announced() {
+    fn each_dependency_in_a_profile_is_a_gap() {
         let content = pom("  <profiles>\n\
              \x20   <profile>\n\
              \x20     <id>native</id>\n\
@@ -1543,10 +1596,12 @@ mod tests {
         assert!(m.items.is_empty(), "a profile dependency is conditional");
         assert_eq!(m.notices.len(), 1, "{:?}", m.notices);
         assert!(
-            m.notices[0].contains("2 dependencies declared inside <profiles>"),
+            m.notices[0].contains("declared inside <profiles>")
+                && m.notices[0].ends_with("not checked: g:a, g:b"),
             "{:?}",
             m.notices
         );
+        assert_eq!(gaps(&m), ["g:a 1.0.0", "g:b 2.0.0"]);
     }
 
     /// A profile that declares no dependency of its own has nothing to announce.
@@ -1610,10 +1665,45 @@ mod tests {
         assert!(m.items.is_empty(), "a plugin is not a dependency");
         assert_eq!(m.notices.len(), 1, "{:?}", m.notices);
         assert!(
-            m.notices[0].contains("1 build plugin under <build><plugins> is not listed")
-                && m.notices[0].contains("describes the build"),
+            m.notices[0].contains("Maven plugins")
+                && m.notices[0].ends_with(": org.apache.maven.plugins:maven-surefire-plugin"),
             "{:?}",
             m.notices
+        );
+        assert_eq!(
+            gaps(&m),
+            ["org.apache.maven.plugins:maven-surefire-plugin 3.2.5"]
+        );
+    }
+
+    /// Everywhere Maven runs a plugin from, with its name and version read as a
+    /// dependency's are.
+    #[test]
+    fn plugins_of_a_profile_and_of_reporting_are_gaps_too() {
+        let content = pom(
+            "<groupId>org.example</groupId><version>1.0.0</version>
+             <properties><jacoco>0.8.12</jacoco></properties>
+             <reporting><plugins><plugin><artifactId>site</artifactId></plugin></plugins></reporting>
+             <profiles><profile>
+               <build><plugins><plugin>
+                 <groupId>${project.groupId}</groupId><artifactId>own</artifactId>
+                 <version>${jacoco}</version>
+               </plugin></plugins></build>
+               <dependencies><dependency>
+                 <groupId>${elsewhere}</groupId><artifactId>a</artifactId>
+               </dependency></dependencies>
+               <dependencyManagement><dependencies><dependency>
+                 <groupId>g</groupId><artifactId>managed</artifactId><version>1</version>
+               </dependency></dependencies></dependencyManagement>
+             </profile></profiles>",
+        );
+        assert_eq!(
+            gaps(&parse(&content)),
+            [
+                "${elsewhere}:a -",
+                "org.apache.maven.plugins:site -",
+                "org.example:own 0.8.12",
+            ]
         );
     }
 
@@ -1652,9 +1742,9 @@ mod tests {
              \x20 </profiles>\n");
         let m = parse(&content);
         assert_eq!(m.notices.len(), 3, "{:?}", m.notices);
-        assert!(m.notices[0].contains("1 dependency declared inside <profiles> is not listed"));
+        assert!(m.notices[0].contains("declared inside <profiles>"));
         assert!(m.notices[1].contains("1 version stated in <dependencyManagement> is not listed"));
-        assert!(m.notices[2].contains("2 build plugins under <build><plugins> are not listed"));
+        assert!(m.notices[2].contains("Maven plugins"));
     }
 
     /// An excluded element with nothing in it has nothing to announce, and a
@@ -1674,6 +1764,7 @@ mod tests {
              \x20     </plugins>\n\
              \x20   </pluginManagement>\n\
              \x20 </build>\n");
-        assert!(parse(&content).notices.is_empty());
+        let m = parse(&content);
+        assert!(m.notices.is_empty() && m.gaps.is_empty());
     }
 }

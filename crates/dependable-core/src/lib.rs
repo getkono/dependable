@@ -36,7 +36,7 @@ pub use lockfiles::{
 };
 pub use manifest::{
     AlternateRegistryDecl, LockfileKind, ManifestKind, ParsedManifest, UNREADABLE_MANIFESTS,
-    UnreadableLockfile, UnreadableManifest, WorkspaceRoots,
+    UnreadableLockfile, UnreadableManifest, WorkspaceRoots, is_dotnet_project,
 };
 pub use npmrc::{NpmrcConfig, parse_npmrc};
 pub use parsers::{
@@ -47,7 +47,8 @@ pub use parsers::{
     PubspecYamlParser, PyprojectTomlParser, RequirementsTxtParser, WorkspaceDecl,
     package_swift_declares_nothing, package_swift_remote_binary_targets, parse, parse_cargo_config,
     parse_package_manifest, parse_package_name, parse_project, parse_workspace,
-    resolve_workspace_inheritance, setup_declares_nothing, workspace_pointer,
+    resolve_central_versions, resolve_workspace_inheritance, setup_declares_nothing,
+    workspace_pointer,
 };
 pub use result::{CheckResult, DependencyStatus, ErrorOrigin};
 pub use semver::{

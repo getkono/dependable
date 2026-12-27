@@ -428,15 +428,19 @@ pub(crate) fn label(path: &Path) -> String {
 /// The ecosystem of a lockfile in a format nothing here reads, and why it is not read.
 fn unreadable_lockfile(path: &Path) -> Option<(Ecosystem, &'static str)> {
     let name = path.file_name()?.to_str()?;
-    [ManifestKind::PackageJson, ManifestKind::PyprojectToml]
-        .into_iter()
-        .find_map(|kind| {
-            let format = kind
-                .unreadable_lockfiles()
-                .iter()
-                .find(|format| format.file_name == name)?;
-            Some((kind.ecosystem(), format.reason))
-        })
+    [
+        ManifestKind::PackageJson,
+        ManifestKind::PyprojectToml,
+        ManifestKind::Csproj,
+    ]
+    .into_iter()
+    .find_map(|kind| {
+        let format = kind
+            .unreadable_lockfiles()
+            .iter()
+            .find(|format| format.file_name == name)?;
+        Some((kind.ecosystem(), format.reason))
+    })
 }
 
 /// Whether `path` is a `setup.py` or `setup.cfg` that leaves no dependency unread. One

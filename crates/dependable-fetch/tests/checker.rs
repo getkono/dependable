@@ -9,8 +9,8 @@ use std::sync::Arc;
 use dependable_fetch::core::GapKind;
 use dependable_fetch::{
     Checker, DependencyStatus, Ecosystem, ErrorOrigin, GoProxyFetcher, HexFetcher, JsrFetcher,
-    ManifestKind, NpmFetcher, PackageSource, PackagistFetcher, PubDevFetcher, PyPiFetcher,
-    ScopedRegistry, build_client,
+    ManifestKind, NpmFetcher, NuGetFetcher, PackageSource, PackagistFetcher, PubDevFetcher,
+    PyPiFetcher, ScopedRegistry, build_client,
 };
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -1750,4 +1750,117 @@ async fn a_jsr_package_is_not_compared_with_npm_advisories() {
     assert_eq!(unidentified(&check), ["@acme/pkg"]);
     assert!(!sent(&osv).await.contains("acme"));
     assert!(!sent(&npm).await.contains("acme"));
+}
+
+/// Check `manifest`, one of `files`, against a NuGet that has 1.0.0 and 2.0.0 of anything.
+/// Returns each result as `name version`, and each gap as `kind package`, or the file's
+/// name for a gap about a whole file.
+async fn check_dotnet(files: &[(&str, &str)], manifest: &str) -> (Vec<String>, Vec<String>) {
+    let server = MockServer::start().await;
+    support::mount(&server, &[]).await;
+    let entry = |version| serde_json::json!({"catalogEntry": {"version": version, "listed": true}});
+    let index = serde_json::json!({"items": [{"items": [entry("1.0.0"), entry("2.0.0")]}]});
+    Mock::given(method("GET"))
+        .and(path_regex("^/v3/registration5-gz-semver2/.+/index.json$"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(index))
+        .mount(&server)
+        .await;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    for (name, content) in files {
+        let file = dir.path().join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    let client = build_client().unwrap();
+    let nuget = NuGetFetcher::with_registry(client.clone(), server.uri());
+    let check = Checker::builder()
+        .http_client(client)
+        .registry(Ecosystem::CSharp, Arc::new(nuget))
+        .osv_url(format!("{}/v1/querybatch", server.uri()))
+        .disk_cache(false)
+        .build()
+        .unwrap()
+        .check_path(dir.path().join(manifest))
+        .await
+        .unwrap();
+    let results = check.results.iter().map(|result| {
+        let item = &result.item;
+        format!("{} {}", item.name, item.version_constraint)
+    });
+    let gaps = check.coverage.gaps().iter().map(|gap| {
+        let file = gap.path.rsplit('/').next().unwrap_or_default();
+        let about = gap.package.as_ref().map_or(file, |p| p.name.as_str());
+        format!("{} {about}", gap.kind.token())
+    });
+    (results.collect(), gaps.collect())
+}
+
+const CENTRAL: (&str, &str) = (
+    "Directory.Packages.props",
+    r#"<Project>
+      <PackageVersion Include="Central" Version="1.0.0" />
+      <PackageVersion Include="Split" Version="1.0.0" />
+      <PackageVersion Include="Split" Version="2.0.0" />
+    </Project>"#,
+);
+
+/// A reference without a version is covered by the central one, and is a gap where there
+/// is none.
+#[tokio::test]
+async fn a_central_nuget_version_covers_a_reference_without_one() {
+    let project = r#"<Project>
+      <PackageReference Include="central" />
+      <PackageReference Include="Split" />
+      <PackageReference Include="Missing" />
+      <PackageReference Include="Elsewhere" Version="$(Unset)" />
+    </Project>"#;
+    for name in ["src/App.csproj", "src/App.fsproj", "src/App.vbproj"] {
+        let (results, gaps) = check_dotnet(&[CENTRAL, (name, project)], name).await;
+        assert_eq!(
+            results,
+            [
+                "central 1.0.0",
+                "Split 1.0.0",
+                "Split 2.0.0",
+                "Missing ",
+                "Elsewhere $(Unset)"
+            ]
+        );
+        let whole = format!("partial-tree {}", name.trim_start_matches("src/"));
+        assert_eq!(
+            gaps,
+            [
+                whole.as_str(),
+                "no-exact-version Missing",
+                "no-exact-version Elsewhere"
+            ]
+        );
+    }
+}
+
+/// NuGet writes one lockfile for each project, so one above says nothing about this one.
+#[tokio::test]
+async fn a_nuget_lockfile_is_named_only_beside_its_project() {
+    let project = r#"<Project><PackageReference Include="A" Version="1.0.0" /></Project>"#;
+    let own = [
+        ("app/App.csproj", project),
+        ("app/packages.lock.json", "{}"),
+    ];
+    let (_, gaps) = check_dotnet(&own, "app/App.csproj").await;
+    assert_eq!(gaps, ["unsupported-format packages.lock.json"]);
+    let above = [("app/App.csproj", project), ("packages.lock.json", "{}")];
+    let (_, gaps) = check_dotnet(&above, "app/App.csproj").await;
+    assert_eq!(gaps, ["partial-tree App.csproj"]);
+}
+
+/// Packages a shared file adds to every project are checked where they are written.
+#[tokio::test]
+async fn packages_in_a_shared_build_file_are_checked() {
+    let shared = r#"<Project><PackageReference Include="Analyzer" Version="2.0.0" /></Project>"#;
+    for name in ["Directory.Build.props", "Directory.Build.targets"] {
+        let (results, gaps) = check_dotnet(&[(name, shared)], name).await;
+        assert_eq!(results, ["Analyzer 2.0.0"]);
+        assert_eq!(gaps, [format!("partial-tree {name}")]);
+    }
 }

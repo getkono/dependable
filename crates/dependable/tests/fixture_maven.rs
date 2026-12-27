@@ -106,9 +106,8 @@ fn parses_a_maven_pom() {
 
 /// The required behaviour. A version supplied by a `<parent>` and one written as a
 /// Maven built-in are both out of a parser's reach, and both are **reported** with no
-/// constraint rather than dropped. Dropping them, the way the `csproj` parser drops an
-/// MSBuild `$(…)` version, would present a POM that inherits some of its versions as
-/// depending on only the rest — a short list that looks complete.
+/// constraint rather than dropped. Dropping them would present a POM that inherits some of
+/// its versions as depending on only the rest — a short list that looks complete.
 #[test]
 fn a_version_this_file_cannot_resolve_is_reported_rather_than_dropped() {
     let path = fixture("sample-maven/pom.xml");
@@ -478,7 +477,7 @@ fn a_pom_whose_dependencies_are_all_in_profiles_says_so() {
         "a profile dependency is still not listed: {stdout}"
     );
     assert!(
-        stderr.contains("1 dependency declared inside <profiles>"),
+        stderr.contains("declared inside <profiles>") && stderr.contains("com.google.guava:guava"),
         "but the reader is told why the list is empty: {stderr}"
     );
 

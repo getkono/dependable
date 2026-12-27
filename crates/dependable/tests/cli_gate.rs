@@ -185,6 +185,7 @@ fn write_config(dir: &Path, base: &str) -> PathBuf {
             "[npm]\nregistry = \"{base}\"\n\n[python]\nregistry = \"{base}/pypi\"\n\n\
              [go]\nregistry = \"{base}\"\n\n[jvm]\nregistry = \"{base}\"\n\n\
              [dart]\nregistry = \"{base}\"\n\n\
+             [csharp]\nregistry = \"{base}\"\n\n\
              [vulnerability]\nenabled = true\nosv_batch_url = \"{base}{OSV_BATCH_PATH}\"\n"
         ),
     )
@@ -601,8 +602,8 @@ const UNCHECKED_ENTRIES: &str = "managed = { module = \"com.acme:managed\" }\n\
 fn a_catalog_entry_that_was_not_checked_is_a_gap() {
     let (stdout, stderr, code) = check_catalog("gate_catalog_gaps", UNCHECKED_ENTRIES, &[]);
     assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
-    // Three entries, each reported once.
-    assert!(stderr.contains("NOT VERIFIED (3):"), "stderr: {stderr}");
+    // Three entries, each reported once, and what the libraries bring in.
+    assert!(stderr.contains("NOT VERIFIED (4):"), "stderr: {stderr}");
     for (name, why) in [
         ("com.acme:managed", "platform (BOM)"),
         ("com.acme:typo", "`nope`"),
@@ -642,11 +643,12 @@ const NAMELESS_LIBRARY: &str = "nameless = { version = \"1.0\" }\n";
 /// not the scan runs.
 #[test]
 fn a_catalog_library_that_names_no_package_is_a_gap_with_or_without_the_scan() {
-    for args in [&[][..], &["--no-vuln", "--fail-on", "outdated"]] {
+    // The scan adds what the catalog's libraries bring in.
+    for (args, count) in [(&[][..], 2), (&["--no-vuln", "--fail-on", "outdated"], 1)] {
         let (stdout, stderr, code) = check_catalog("gate_catalog_nameless", NAMELESS_LIBRARY, args);
         assert_eq!(code, 2, "{args:?} stdout: {stdout}\nstderr: {stderr}");
         assert!(
-            stderr.contains("NOT VERIFIED (1):")
+            stderr.contains(&format!("NOT VERIFIED ({count}):"))
                 && stderr.contains("nameless: is a library entry that does not name"),
             "{args:?} stderr: {stderr}"
         );
@@ -665,11 +667,136 @@ fn fix_names_the_catalog_library_it_could_not_read() {
     );
 }
 
+/// Check `files`, then again with every gap of `path`, or of one `package` in it,
+/// acknowledged. Each registry has version 1.0.0 of `thing`, and no advisory.
+fn check_and_acknowledge(
+    files: &[(&str, &str)],
+    path: &str,
+    package: Option<&str>,
+) -> [(String, String, i32); 2] {
+    let (_tmp, dir) = workdir("gate_unlisted");
+    let maven = "<metadata><versioning><versions><version>1.0.0</version></versions>\
+                 </versioning></metadata>";
+    let nuget = r#"{"items":[{"items":[{"catalogEntry":{"version":"1.0.0","listed":true}}]}]}"#;
+    let base = registry(vec![
+        (
+            "/v3/registration5-gz-semver2/thing/index.json".to_owned(),
+            json(nuget),
+        ),
+        ("/com/acme/thing/maven-metadata.xml".to_owned(), xml(maven)),
+        ("/thing".to_owned(), packument("thing", &["1.0.0"], "1.0.0")),
+        (
+            "/pypi/thing/json".to_owned(),
+            json(r#"{"releases":{"1.0.0":[{"yanked":false}]}}"#),
+        ),
+    ]);
+    let config = write_config(&dir, &base);
+    fs::create_dir(dir.join(".git")).unwrap();
+    for (name, content) in files {
+        let file = dir.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, content).unwrap();
+    }
+    let before = outcome(&check(&dir, &config, &[]));
+    let mut settings = fs::read_to_string(&config).unwrap();
+    settings.push_str(&format!(
+        "\n[[acknowledge]]\npath = \"{path}\"\nreason = \"known\"\n"
+    ));
+    if let Some(package) = package {
+        settings.push_str(&format!("package = \"{package}\"\n"));
+    }
+    fs::write(&config, settings).unwrap();
+    [before, outcome(&check(&dir, &config, &[]))]
+}
+
+const POM: &str = "<project><dependencies><dependency><groupId>com.acme</groupId>\
+                   <artifactId>thing</artifactId><version>1.0.0</version></dependency>\
+                   </dependencies></project>";
+
+/// Every version is exact and verified, and what the packages bring in never was. These
+/// runs exited 0.
 #[test]
-fn a_catalog_that_states_every_version_passes() {
+fn an_exact_manifest_without_a_transitive_list_has_one_gap() {
+    for (path, content) in [
+        (
+            "App.csproj",
+            r#"<Project><PackageReference Include="thing" Version="1.0.0" /></Project>"#,
+        ),
+        ("pom.xml", POM),
+        (
+            "gradle/libs.versions.toml",
+            "[libraries]\nthing = \"com.acme:thing:1.0.0\"\n",
+        ),
+        ("deno.json", r#"{"imports":{"thing":"npm:thing@1.0.0"}}"#),
+        ("requirements.txt", "thing==1.0.0\n"),
+    ] {
+        let [(stdout, stderr, code), after] = check_and_acknowledge(&[(path, content)], path, None);
+        assert_eq!(code, 2, "{path} {stdout}{stderr}");
+        assert!(stdout.contains("Verified 1 package"), "{path} {stdout}");
+        assert!(stderr.contains("NOT VERIFIED (1):"), "{path} {stderr}");
+        assert!(stderr.contains("bring in"), "{path} {stderr}");
+        assert_eq!(after.2, 0, "{path} {}{}", after.0, after.1);
+    }
+}
+
+/// Nothing is installed by a manifest that declares nothing, or only versions.
+#[test]
+fn a_manifest_that_installs_nothing_has_no_gap() {
+    for (path, content) in [
+        ("App.csproj", "<Project />"),
+        (
+            "Directory.Packages.props",
+            r#"<Project><PackageVersion Include="thing" Version="1.0.0" /></Project>"#,
+        ),
+        ("Directory.Build.props", "<Project />"),
+        ("pom.xml", "<project />"),
+        ("deno.json", r#"{"imports":{"a":"./a.ts","fs":"node:fs"}}"#),
+        ("requirements.txt", "# none\n"),
+    ] {
+        let [(stdout, stderr, code), _] = check_and_acknowledge(&[(path, content)], path, None);
+        assert_eq!(code, 0, "{path} {stdout}{stderr}");
+        assert!(!stderr.contains("NOT VERIFIED"), "{path} {stderr}");
+    }
+}
+
+/// What each parser used to drop, with the name its gap has to be acknowledged by.
+#[test]
+fn an_entry_that_is_not_checked_is_a_gap_naming_it() {
+    let profile = format!(
+        "<project><profiles><profile>{}</profile></profiles></project>",
+        POM.trim_start_matches("<project>")
+            .trim_end_matches("</project>")
+    );
+    let plugin = "<project><build><plugins><plugin><artifactId>shade</artifactId></plugin>\
+                  </plugins></build></project>";
+    for (path, content, package) in [
+        ("pom.xml", profile.as_str(), Some("com.acme:thing")),
+        ("pom.xml", plugin, Some("org.apache.maven.plugins:shade")),
+        ("deno.json", r#"{"importMap":"./map.json"}"#, None),
+        ("packages.config", "<packages />", None),
+        ("packages.lock.json", "{}", None),
+    ] {
+        let [(stdout, stderr, code), after] =
+            check_and_acknowledge(&[(path, content)], path, package);
+        assert_eq!(code, 2, "{content} {stdout}{stderr}");
+        assert!(stderr.contains("NOT VERIFIED (1):"), "{content} {stderr}");
+        assert!(
+            stderr.contains(package.unwrap_or(path)),
+            "{content} {stderr}"
+        );
+        assert_eq!(after.2, 0, "{content} {}{}", after.0, after.1);
+    }
+    let url = r#"{"imports":{"lodash":"https://esm.sh/lodash@4.17.15"}}"#;
+    let [(_, stderr, code), _] = check_and_acknowledge(&[("deno.json", url)], "deno.json", None);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("lodash"), "{stderr}");
+}
+
+#[test]
+fn a_catalog_that_states_every_version_leaves_only_what_it_cannot_list() {
     let (stdout, stderr, code) = check_catalog("gate_catalog_complete", "", &[]);
-    assert_eq!(code, 0, "stdout: {stdout}\nstderr: {stderr}");
-    assert!(!stderr.contains("NOT VERIFIED"), "stderr: {stderr}");
+    assert_eq!(code, 2, "stdout: {stdout}\nstderr: {stderr}");
+    assert!(stderr.contains("NOT VERIFIED (1):"), "stderr: {stderr}");
 }
 
 /// Without the scan there is nothing these entries were left out of.
@@ -1140,8 +1267,13 @@ fn an_included_requirements_file_is_checked_whatever_it_is_called() {
     fs::write(dir.join("requirements.txt"), "-r base.pip\n").unwrap();
     fs::write(dir.join("base.pip"), "tool==1.0\n-r requirements.txt\n").unwrap();
     let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));
-    assert_eq!(code, 0, "{stdout}{stderr}");
+    assert_eq!(code, 2, "{stdout}{stderr}");
     assert!(stdout.contains("Verified 1 package"), "{stdout}");
+    // Of the two files, the one that installs something.
+    assert!(
+        stderr.contains("NOT VERIFIED (1):") && stderr.contains("base.pip"),
+        "{stderr}"
+    );
 
     fs::remove_file(dir.join("base.pip")).unwrap();
     let (stdout, stderr, code) = outcome(&check(&dir, &config, &[]));

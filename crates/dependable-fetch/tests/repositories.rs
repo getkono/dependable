@@ -121,11 +121,13 @@ async fn asked(server: &MockServer, root: &str) -> usize {
     all.iter().filter(under).count()
 }
 
+/// Every gap but the one a catalog always has: nothing lists what its libraries bring in.
 fn gaps(check: &ManifestCheck) -> Vec<(GapKind, Option<&str>, &str)> {
     check
         .coverage
         .gaps()
         .iter()
+        .filter(|gap| gap.kind != GapKind::PartialTree)
         .map(|gap| {
             let package = gap.package.as_ref().map(|p| p.name.as_str());
             (gap.kind, package, gap.detail.as_str())

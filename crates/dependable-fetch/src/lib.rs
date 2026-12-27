@@ -90,7 +90,7 @@ pub use dependable_core::{
     ErrorOrigin, Evaluation, Item, LockfileKind, ManifestKind, Node, NodeKind, PackageSource,
     ParseError, ParsedManifest, PathPredicate, Placement, Tree, TreeNode, TreeOptions,
     UnstableFilter, Visit, Visitor, WalkOptions, WalkStats, WorkspaceDecl,
-    resolve_workspace_inheritance,
+    resolve_central_versions, resolve_workspace_inheritance,
 };
 
 /// One-import convenience for consumers: `use dependable_fetch::prelude::*;`.
