@@ -36,7 +36,7 @@ const SEVERITY_TOKENS: &str = "none, low, medium (moderate), high, critical";
 const ECOSYSTEM_TOKENS: &str = "rust (cargo, crates.io), go (golang), \
 npm (node, js, javascript), python (pypi, pip), php (composer, packagist), \
 dart (pub, flutter), csharp (c#, dotnet, nuget), elixir (hex, mix), \
-jvm (maven, kotlin, java)";
+jvm (maven, kotlin, java), swift (swiftpm, spm)";
 
 /// The CI gating rules read from the `[policy]` block of `.dependable.toml`.
 ///
@@ -1406,7 +1406,10 @@ reason = "CVE-2023-xxxx fix"
     fn an_unknown_ecosystem_names_the_accepted_values() {
         let error = policy_error("denied_packages = [{ ecosystem = \"cobol\", name = \"x\" }]\n");
         assert!(error.contains("cobol"), "{error}");
-        assert!(error.contains("crates.io"), "{error}");
+        for ecosystem in Ecosystem::ALL {
+            let name = ecosystem.display_name().to_ascii_lowercase();
+            assert!(error.contains(&name), "expected `{name}` in: {error}");
+        }
     }
 
     #[test]

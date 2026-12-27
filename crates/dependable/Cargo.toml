@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords = ["dependencies", "vulnerabilities", "osv", "security", "cli"]
+categories = ["command-line-utilities", "development-tools", "security"]
 readme = "../../README.md"
 default-run = "dependable"
 

@@ -46,6 +46,8 @@ jobs:
         run: mise run fmt:check
       - name: Lint
         run: mise run lint
+      - name: Check that the crates contain their licenses
+        run: mise run package:check
       # One step runs both legs: `test:color` depends on `test`, so mise runs the
       # plain suite first and then the suite again with color forced on. A
       # separate `mise run test` step before it would run the plain suite twice.

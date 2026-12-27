@@ -11,21 +11,53 @@ lock_file = true
 # Pre-releases: "exclude" | "include-always" | "include-if-current".
 unstable = "exclude"
 
-# Each ecosystem can be switched off, or pointed at another registry:
-# [rust] [go] [npm] [python] [php] [dart] [csharp] [elixir] [jvm] [swift]
+# Each ecosystem can be switched off, or pointed at another registry.
 [rust]
 enabled = true
 registry = "https://index.crates.io"
 
-# `[jvm]` also takes a list of Maven repositories. Each package comes from the first that lists
-# the version in use. Android needs Google's as well as Maven Central. Any other repository in
-# a list counts as private: what it serves is not looked up in advisory data. A single one is
-# assumed to be a mirror of Maven Central. docs/DESIGN.md has the whole rule.
-#
-# [jvm]
-# enabled = true
-# registry = "https://repo1.maven.org/maven2"
+[go]
+enabled = true
+registry = "https://proxy.golang.org"
+
+[npm]
+enabled = true
+registry = "https://registry.npmjs.org"
+# For Deno's `jsr:` dependencies.
+jsr_registry = "https://jsr.io"
+
+[python]
+enabled = true
+registry = "https://pypi.org/pypi"
+
+[php]
+enabled = true
+registry = "https://repo.packagist.org"
+
+[dart]
+enabled = true
+registry = "https://pub.dev"
+
+[csharp]
+enabled = true
+registry = "https://api.nuget.org"
+
+[elixir]
+enabled = true
+registry = "https://hex.pm"
+
+# `registry` may also be a list of Maven repositories. Each package comes from the first that
+# lists the version in use. Android needs Google's as well as Maven Central. Any other
+# repository in a list counts as private: what it serves is not looked up in advisory data. A
+# single one is assumed to be a mirror of Maven Central. docs/DESIGN.md has the whole rule.
+[jvm]
+enabled = true
+registry = "https://repo1.maven.org/maven2"
 # registry = ["https://dl.google.com/dl/android/maven2", "https://repo1.maven.org/maven2"]
+
+# Swift has no registry to name.
+[swift]
+enabled = true
 
 [vulnerability]
 enabled = true

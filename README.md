@@ -177,9 +177,22 @@ read, and neither can those of private registries or git repositories, so all of
 unknown. Hex states only the licence of the release published last. crates.io allows one
 request a second, so expect about a second for each crate.
 
-`DEPENDABLE_CONCURRENCY`, `DEPENDABLE_NO_VULN` and `DEPENDABLE_NO_CACHE` override the file in
-every command that looks something up, and `DEPENDABLE_FAIL_ON` does in `check`. Flags override
-both.
+Environment variables override the file, and flags override both:
+
+| Variable | Effect |
+| --- | --- |
+| `DEPENDABLE_CONCURRENCY` | `[global] concurrency` |
+| `DEPENDABLE_NO_VULN` | Switches vulnerability scanning off |
+| `DEPENDABLE_NO_CACHE` | Ignores cached registry answers |
+| `DEPENDABLE_FAIL_ON` | `[global] fail_on` |
+| `DEPENDABLE_NO_POLICY` | Switches `[policy]` off, the three below included |
+| `DEPENDABLE_MAX_CVSS` | `[policy] max_cvss` |
+| `DEPENDABLE_FAIL_ON_SEVERITY` | `[policy] fail_on_severity` |
+| `DEPENDABLE_MAX_MAJOR_BEHIND` | `[policy] max_major_behind` |
+
+The first three apply to every command that looks something up, the others to `check`. The last
+three work without a `[policy]` in the file. A `NO_` variable does nothing when it is empty,
+`0`, `false`, `no` or `off`. A value that cannot be read is an error.
 
 Switching vulnerability scanning off does not fail a run, and every format says it was off: in
 JSON, `coverage.complete` is then `false`.
@@ -261,14 +274,9 @@ dependable-fetch = "0.2"
 
 ## Contribute
 
-Needs [rustup](https://rustup.rs) and [mise](https://mise.jdx.dev).
+[How to build, test and send a change](CONTRIBUTING.md), and
+[how a release is made, and finished when it stops halfway](docs/RELEASING.md).
 
-```sh
-mise install && mise run hooks   # once
-mise run ci                      # format, lint and every offline test
-mise run test:live               # against the real registries and OSV
-```
-
-[How a release is made, and finished when it stops halfway](docs/RELEASING.md).
+Report a vulnerability in `dependable` itself [in private](SECURITY.md), not in an issue.
 
 Licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
