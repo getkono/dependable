@@ -1991,14 +1991,19 @@ impl Checker {
             }
             lockfile_path = Some(project.path);
         }
+        let unlisted = if lock_unusable || lock_ignored {
+            None
+        } else if lockfile_path.is_some() {
+            unlisted_build_tree(kind, manifest, &parsed.items, &standing.lockfile)
+        } else {
+            unlisted_tree(kind)
+                .filter(|_| installs_something(kind, &parsed.items))
+                .map(str::to_owned)
+        };
         // With scanning and licenses both off, nothing misses a package a manifest leaves
         // out.
         if (self.osv.is_some() || self.licenses)
-            && lockfile_path.is_none()
-            && !lock_unusable
-            && !lock_ignored
-            && let Some(why) = unlisted_tree(kind)
-            && installs_something(kind, &parsed.items)
+            && let Some(why) = unlisted
         {
             coverage.record(
                 Gap::new(GapKind::PartialTree, &manifest_label, why).in_ecosystem(ecosystem),
@@ -2830,6 +2835,83 @@ fn unlisted_tree(kind: ManifestKind) -> Option<&'static str> {
         ),
         _ => None,
     }
+}
+
+/// Why `lockfile`, which was read for this manifest, does not show everything a build of it
+/// installs. `None` when it does. `items` have their locked versions.
+fn unlisted_build_tree(
+    kind: ManifestKind,
+    manifest: &str,
+    items: &[Item],
+    lockfile: &str,
+) -> Option<String> {
+    if kind != ManifestKind::PyprojectToml {
+        return None;
+    }
+    let mut named = HashSet::new();
+    let unlisted: Vec<String> = items
+        .iter()
+        .filter(|item| item.kind == DependencyKind::Build && item.source != PackageSource::Local)
+        .filter(|item| !locked_for_the_project(manifest, items, item))
+        .filter(|item| named.insert(python_name(&item.name)))
+        .map(|item| format!("`{}`", item.name))
+        .collect();
+    (!unlisted.is_empty()).then(|| {
+        format!(
+            "{lockfile} does not record what these build requirements bring in, so those \
+             packages were not checked: {}",
+            unlisted.join(", ")
+        )
+    })
+}
+
+/// Whether the lockfile describes the Python build requirement `item`, because the project
+/// depends on the same package and the locked version is one a build may use.
+fn locked_for_the_project(manifest: &str, items: &[Item], item: &Item) -> bool {
+    let Some(wanted) = extras(manifest, item) else {
+        return false;
+    };
+    // `poetry.lock` does not say which packages the project itself asks for.
+    let declared = items.iter().any(|other| {
+        !matches!(
+            other.kind,
+            DependencyKind::Build | DependencyKind::Workspace | DependencyKind::Override
+        ) && python_name(&other.name) == python_name(&item.name)
+            && other.source == item.source
+            && other.registry == item.registry
+            && (wanted.is_empty() || extras(manifest, other) == Some(wanted))
+    });
+    let fits = || {
+        let locked = Constraint::parse(&format!("=={}", item.locked_version.as_deref()?))?;
+        let wanted = Constraint::parse(&item.version_constraint)?;
+        Some(wanted.contains(locked.minimum()?))
+    };
+    declared && fits() == Some(true)
+}
+
+/// The extras in a requirement such as `coverage[toml]>=7`, which an [`Item`] leaves out.
+/// Empty when it has none. `None` when the file does not spell the requirement as it reads,
+/// as in a multi-line string or one with an escape.
+fn extras<'a>(manifest: &'a str, item: &Item) -> Option<&'a str> {
+    let line = manifest.lines().nth(item.version_line)?;
+    let (before, after) = line.split_at_checked(item.version_col_start)?;
+    let start = if item.version_constraint.is_empty() {
+        // Without a version, the position is where the string ends.
+        let quote = after.chars().next().filter(|c| ['"', '\''].contains(c))?;
+        before.rfind(quote)?
+    } else if item.version_col_end - item.version_col_start == item.version_constraint.len() {
+        before.rfind(['"', '\''])?
+    } else {
+        return None;
+    };
+    let rest = before[start + 1..].trim_start();
+    let rest = rest.strip_prefix(item.name.as_str())?.trim_start();
+    let (extras, rest) = match rest.strip_prefix('[') {
+        Some(rest) => rest.split_once(']')?,
+        None => ("", rest),
+    };
+    let rest = rest.trim_start();
+    (rest.is_empty() || rest.starts_with(['(', ';', '@'])).then(|| extras.trim())
 }
 
 /// Whether any of `items` is a package from elsewhere that this manifest installs, and not
@@ -3995,6 +4077,16 @@ impl CheckerBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_build_requirement_is_named_once() {
+        let kind = ManifestKind::PyprojectToml;
+        let manifest =
+            "[build-system]\nrequires = [\"numpy<2\", \"cython\", \"NumPy>=2\", \"numpy\"]\n";
+        let items = parse(kind, manifest).unwrap().items;
+        let why = unlisted_build_tree(kind, manifest, &items, "uv.lock").unwrap();
+        assert!(why.ends_with(": `numpy`, `cython`"), "{why}");
+    }
 
     /// Every ecosystem's default fetcher has to scope its cache key when it is pointed
     /// somewhere other than the public registry.

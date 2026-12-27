@@ -252,6 +252,198 @@ async fn a_lockfile_that_is_switched_off_is_the_one_gap() {
     }
 }
 
+const UV: &str = "version = 1\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n";
+const UV_TOOL: &str = "dependencies = [{ name = \"tool\" }]\n\n[[package]]\nname = \"tool\"\nversion = \"1.5\"\nsource = { registry = \"https://pypi.org/simple\" }\n";
+const UV_SIBLING: &str = "dependencies = [{ name = \"tool\" }]\n\n[[package]]\nname = \"tool\"\nversion = \"1.5\"\nsource = { editable = \"tool\" }\n";
+const POETRY: &str = "[[package]]\nname = \"flask\"\nversion = \"3.0.0\"\n[package.dependencies]\ntool = \"*\"\n\n[[package]]\nname = \"tool\"\nversion = \"1.5\"\n\n[metadata]\nlock-version = \"2.1\"\n";
+
+/// A lockfile that was read lists what the project installs, not what building it does.
+#[tokio::test]
+async fn a_build_requirement_the_lockfile_leaves_out_is_a_partial_tree() {
+    let app = |more: &str| format!("[project]\nname = \"app\"\n{more}");
+    let builds = |deps: &str, requires: &str| {
+        app(&format!(
+            "dependencies = [{deps}]\n[build-system]\nrequires = [{requires}]\n"
+        ))
+    };
+    let locked = format!("{UV}{UV_TOOL}");
+    let sibling = format!("{UV}{UV_SIBLING}");
+    let overridden = "[tool.uv]\noverride-dependencies = [\"tool\"]\n";
+    let constrained = "[tool.uv]\nconstraint-dependencies = [\"tool\"]\n";
+    let from_git = "[tool.poetry.dependencies]\ntool = { git = \"https://example.invalid/t\" }\n";
+    let from_index = "[tool.poetry.dependencies]\ntool = { version = \"*\", source = \"own\" }\n[[tool.poetry.source]]\nname = \"own\"\nurl = \"https://example.invalid/simple\"\npriority = \"explicit\"\n";
+    let group = "[dependency-groups]\ndev = [\"tool\"]\n";
+    let cases = [
+        // Not in the lockfile at all, however many there are and however exact.
+        (builds("", r#""tool==1.5""#), "uv.lock", UV, true),
+        (builds("", r#""tool", "other>=2""#), "uv.lock", UV, true),
+        (
+            builds("", r#""tool @ git+https://example.invalid/t""#),
+            "uv.lock",
+            UV,
+            true,
+        ),
+        // A dependency of the project, at a version the build may use.
+        (
+            builds(r#""Tool>=1""#, r#""tool""#),
+            "uv.lock",
+            &locked,
+            false,
+        ),
+        (
+            builds(r#""tool""#, r#""tool>=1,<2""#),
+            "uv.lock",
+            &locked,
+            false,
+        ),
+        (builds("", r#""tool""#) + group, "uv.lock", &locked, false),
+        (
+            builds(r#""flask", "tool""#, r#""tool==1.5""#),
+            "poetry.lock",
+            POETRY,
+            false,
+        ),
+        // Another requirement is still left out.
+        (
+            builds(r#""tool""#, r#""tool", "other""#),
+            "uv.lock",
+            &locked,
+            true,
+        ),
+        // The build installs another version than the locked one.
+        (
+            builds(r#""tool""#, r#""tool>=2""#),
+            "uv.lock",
+            &locked,
+            true,
+        ),
+        // Something else brings it in, or a setting only names it.
+        (
+            builds(r#""flask""#, r#""tool""#),
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
+        (
+            builds("", r#""tool""#) + overridden,
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
+        (
+            builds("", r#""tool""#) + constrained,
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
+        // The project takes it from somewhere else.
+        (
+            builds("", r#""tool""#) + from_git,
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
+        (
+            builds("", r#""tool""#) + from_index,
+            "poetry.lock",
+            POETRY,
+            true,
+        ),
+        // An extra brings in more than the package does.
+        (
+            builds(r#""tool""#, r#""tool[x]>=1""#),
+            "uv.lock",
+            &locked,
+            true,
+        ),
+        (
+            builds(r#""tool""#, r#""tool[x]""#),
+            "uv.lock",
+            &locked,
+            true,
+        ),
+        (
+            builds(r#""tool[x]""#, r#""tool[x]>=1""#),
+            "uv.lock",
+            &locked,
+            false,
+        ),
+        (
+            builds(r#""tool[x]""#, r#""tool""#),
+            "uv.lock",
+            &locked,
+            false,
+        ),
+        // A project beside this one is checked where it is.
+        (builds(r#""tool""#, r#""tool""#), "uv.lock", &sibling, false),
+        (
+            builds("", r#""tool @ file:///x/tool""#),
+            "uv.lock",
+            UV,
+            false,
+        ),
+        (builds("", ""), "uv.lock", UV, false),
+        (app(""), "uv.lock", UV, false),
+    ];
+    for (manifest, lockfile, content, expected) in cases {
+        let files = [("pyproject.toml", manifest.as_str()), (lockfile, content)];
+        let expected: &[&str] = if expected { &["pyproject.toml"] } else { &[] };
+        let found = partial(&files, "pyproject.toml", true).await;
+        assert_eq!(found, expected, "{manifest}");
+    }
+}
+
+/// However TOML spells a requirement on a package the project locks, its extras count.
+#[tokio::test]
+async fn an_extra_of_a_build_requirement_is_never_missed() {
+    let locked = format!("{UV}{UV_TOOL}");
+    let cases = [
+        (r#""tool[tool-x]>=1""#, true),
+        (r#""""tool[x]>=1""""#, true),
+        (r#""""tool[x]""""#, true),
+        ("\"\"\"\ntool[x]>=1\"\"\"", true),
+        (r#""tool\u005bx]>=1""#, true),
+        (r#""tool\u005bx]""#, true),
+        (r#""tool[x] (>=1)""#, true),
+        (r#""tool[x]; python_version > '3'""#, true),
+        // No extra to miss.
+        (r#""tool; python_version > '3'""#, false),
+        (r#""tool (>=1)""#, false),
+        ("'tool'", false),
+    ];
+    for (requirement, expected) in cases {
+        let manifest = format!(
+            "[project]\nname = \"app\"\ndependencies = [\"tool\"]\n[build-system]\nrequires = [{requirement}]\n"
+        );
+        let files = [("pyproject.toml", manifest.as_str()), ("uv.lock", &locked)];
+        let expected: &[&str] = if expected { &["pyproject.toml"] } else { &[] };
+        let found = partial(&files, "pyproject.toml", true).await;
+        assert_eq!(found, expected, "{requirement}");
+    }
+}
+
+/// Whatever became of the lockfile, there is one gap for what was not seen.
+#[tokio::test]
+async fn a_build_requirement_adds_nothing_to_a_lockfile_that_was_not_read() {
+    let manifest = "[build-system]\nrequires = [\"tool\"]\n";
+    let alone = [("pyproject.toml", manifest)];
+    let ignored = [("pyproject.toml", manifest), ("uv.lock", UV)];
+    let broken = [("pyproject.toml", manifest), ("uv.lock", "<<<<<<< HEAD")];
+    let name = "pyproject.toml";
+    assert_eq!(partial(&alone, name, true).await, [name]);
+    assert_eq!(partial(&ignored, name, false).await, ["uv.lock"]);
+    // That it is malformed is the gap.
+    assert!(partial(&broken, name, true).await.is_empty());
+}
+
+/// Only Python builds from packages its lockfile leaves out.
+#[tokio::test]
+async fn a_locked_cargo_build_dependency_is_no_partial_tree() {
+    let manifest = "[package]\nname = \"app\"\n[build-dependencies]\ntime = \"0.1\"\n";
+    let files = [("Cargo.toml", manifest), ("Cargo.lock", TIME_LOCK)];
+    assert!(partial(&files, "Cargo.toml", true).await.is_empty());
+}
+
 #[tokio::test]
 async fn an_exact_pin_is_verified_without_a_lockfile() {
     let server = clean_server().await;
