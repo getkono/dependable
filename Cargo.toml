@@ -62,10 +62,10 @@ jiff = "0.2"
 url = "2"
 # --- dependable: the `report` feature (HTML, SARIF, policy) ---
 time = { version = "0.3", features = ["formatting"] }
-# Default features only. `loader` is deliberately NOT enabled: it is the feature
-# that would give templates filesystem access, and every template this workspace
-# renders is either compiled in with `include_str!` or handed over in memory.
-minijinja = "2"
+# `serde` renders the report's view model. No template loader is ever set: every
+# template this workspace renders is either compiled in with `include_str!` or
+# handed over in memory, so templates have no filesystem access.
+minijinja = { version = "3", features = ["serde"] }
 # dev
 wiremock = "0.6"
 tempfile = "3"
