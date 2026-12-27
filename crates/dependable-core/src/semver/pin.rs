@@ -27,8 +27,8 @@
 use ::semver::{Op, Version, VersionReq};
 
 use crate::ecosystem::Ecosystem;
-use crate::semver::normalize::to_semver_constraint;
-use crate::semver::{maven, nuget};
+use crate::semver::normalize::{strip_stability_flag, to_semver_constraint};
+use crate::semver::{composer, maven, nuget};
 
 /// Characters that cannot appear inside a single published version, and whose
 /// presence means the extracted literal is still part of a range, a union, or a
@@ -44,9 +44,10 @@ const NOT_IN_A_VERSION: &[char] = &[
 /// names anything else.
 ///
 /// Unlike [`exact_pin`], this does not ask for semver: a Maven `1.87` or `4.2.22.Final`
-/// and a NuGet `4.8` or `1.2.3.4` each name one release, and come back **as declared**,
-/// never padded. That is the spelling to ask an advisory source about. It is not one to
-/// hand to a semver comparison, which cannot read it.
+/// a NuGet `4.8` or `1.2.3.4`, and a Composer `1.0` each name one release, and come back
+/// **as declared**, never padded. That is the spelling to ask an advisory source about,
+/// except for Composer, whose [`full_version`](composer::full_version) is. It is not one
+/// to hand to a semver comparison, which cannot read it.
 ///
 /// `None` for every range, union, wildcard and floating selector, as for [`exact_pin`],
 /// and for what is neither semver nor a version in its own ecosystem. `None` as well for
@@ -80,6 +81,7 @@ pub fn exact_declared_version(constraint: &str, ecosystem: Ecosystem) -> Option<
                 && (Version::parse(literal).is_ok() || maven::is_version(literal))
         }
         Ecosystem::CSharp => Version::parse(literal).is_ok() || nuget::is_version(literal),
+        Ecosystem::Php => composer::full_version(literal).is_some(),
         _ => Version::parse(literal).is_ok(),
     };
     exact.then_some(literal)
@@ -115,10 +117,17 @@ fn single_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
     if ecosystem == Ecosystem::Python {
         return crate::semver::python::pinned(constraint);
     }
-    let mut literal = pin_literal(constraint)?;
-    if ecosystem == Ecosystem::Npm {
-        literal = literal.strip_prefix('v').unwrap_or(literal);
-    }
+    let literal = match ecosystem {
+        Ecosystem::Npm => {
+            let literal = pin_literal(constraint)?;
+            literal.strip_prefix('v').unwrap_or(literal)
+        }
+        Ecosystem::Php => {
+            let literal = pin_literal(strip_stability_flag(constraint.trim()))?;
+            literal.strip_prefix(['v', 'V']).unwrap_or(literal)
+        }
+        _ => pin_literal(constraint)?,
+    };
 
     // The ecosystem's own translation decides. One comparator, `=`, at full
     // precision: anything else names a set, however exact it looks.
@@ -175,8 +184,8 @@ fn single_version(constraint: &str, ecosystem: Ecosystem) -> Option<&str> {
 /// is whether *that* string parses.
 ///
 /// Note that "exact" is the translator's reading, not the string's shape. A bare
-/// `1.2.3` translates to an exact version for Maven, Hex, NuGet, Dart, and npm, and
-/// a caret range for Cargo — this reports a pin only where that
+/// `1.2.3` translates to an exact version for Maven, Hex, NuGet, Dart, Composer, and
+/// npm, and a caret range for Cargo — this reports a pin only where that
 /// ecosystem's translator already says so.
 ///
 /// Pure: consults no registry, filesystem, or network.
@@ -337,6 +346,13 @@ mod tests {
             // -- Go, PHP ----------------------------------------------------
             ("v1.6.0", Ecosystem::Go, None),
             ("^2.0", Ecosystem::Php, None),
+            // Composer reads a bare version as exact and spells the caret range `^`.
+            ("1.0.0", Ecosystem::Php, Some("1.0.0")),
+            ("v1.0.0", Ecosystem::Php, Some("1.0.0")),
+            ("=1.0.0", Ecosystem::Php, Some("1.0.0")),
+            ("1.0.0@dev", Ecosystem::Php, Some("1.0.0")),
+            ("1.0", Ecosystem::Php, None),
+            ("1.0.0 || 2.0.0", Ecosystem::Php, None),
             // -- Nothing at all ---------------------------------------------
             ("", Ecosystem::Rust, None),
             ("   ", Ecosystem::Jvm, None),
@@ -369,6 +385,10 @@ mod tests {
             ("4", Ecosystem::CSharp, "4"),
             ("4.8-beta.1", Ecosystem::CSharp, "4.8-beta.1"),
             ("1.2.3.4", Ecosystem::CSharp, "1.2.3.4"),
+            ("1.0", Ecosystem::Php, "1.0"),
+            ("v1", Ecosystem::Php, "1"),
+            ("=1.0", Ecosystem::Php, "1.0"),
+            ("1.0.0.0", Ecosystem::Php, "1.0.0.0"),
         ] {
             let about = format!("{constraint:?} ({ecosystem:?})");
             assert_eq!(
@@ -469,6 +489,13 @@ mod tests {
             // A partial version is a range in these.
             ("1.2", Ecosystem::Npm),
             ("=1.2", Ecosystem::Rust),
+            ("1.0.*", Ecosystem::Php),
+            // A branch moves, so naming one is not naming a release.
+            ("1.0-dev", Ecosystem::Php),
+            ("1.0.0-dev", Ecosystem::Php),
+            ("=1.0.0-dev", Ecosystem::Php),
+            ("1.0.x-dev", Ecosystem::Php),
+            ("1.0 || 2.0", Ecosystem::Php),
             ("==1.0.*", Ecosystem::Python),
             ("", Ecosystem::Jvm),
         ] {

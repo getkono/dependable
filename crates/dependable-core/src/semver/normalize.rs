@@ -139,7 +139,7 @@ pub fn normalize_constraint(constraint: &str) -> String {
 const STABILITY_FLAGS: &[&str] = &["dev", "alpha", "beta", "rc", "stable"];
 
 /// Strip a trailing Composer stability flag, returning the range that carries it.
-fn strip_stability_flag(constraint: &str) -> &str {
+pub(crate) fn strip_stability_flag(constraint: &str) -> &str {
     match constraint.rsplit_once('@') {
         Some((range, flag))
             if STABILITY_FLAGS
@@ -355,10 +355,10 @@ fn is_plain_version(c: &str) -> bool {
 }
 
 /// Convert a constraint into a `semver::VersionReq`-compatible string for the
-/// given ecosystem. NuGet, Hex, Maven and Dart translate in dedicated
+/// given ecosystem. NuGet, Hex, Maven, Dart and Composer translate in dedicated
 /// modules; every other ecosystem writes a dialect close enough to Cargo's that
-/// [`normalize_range_constraint`] covers it. Dart's module and npm's arm read only
-/// the bare version themselves (exact to pub and to npm, a caret range to Cargo)
+/// [`normalize_range_constraint`] covers it. Dart's and Composer's modules and npm's arm read
+/// only the bare version themselves (exact to all three, a caret range to Cargo)
 /// and hand every other spelling to [`normalize_range_constraint`].
 #[must_use]
 pub fn to_semver_constraint(constraint: &str, ecosystem: Ecosystem) -> String {
@@ -367,6 +367,7 @@ pub fn to_semver_constraint(constraint: &str, ecosystem: Ecosystem) -> String {
         Ecosystem::Elixir => crate::semver::elixir::hex_constraint_to_semver(constraint),
         Ecosystem::Jvm => crate::semver::maven::maven_constraint_to_semver(constraint),
         Ecosystem::Dart => crate::semver::dart::dart_constraint_to_semver(constraint),
+        Ecosystem::Php => crate::semver::composer::composer_constraint_to_semver(constraint),
         Ecosystem::Npm => npm_constraint_to_semver(constraint),
         _ => normalize_range_constraint(constraint),
     }
@@ -420,7 +421,7 @@ fn npm_constraint_to_semver(constraint: &str) -> String {
 /// their input verbatim instead, which is a failure this guard cannot see and which
 /// produces exactly the confident `up to date` it exists to prevent.
 ///
-/// The remaining ecosystems have no dedicated translator, and Dart's and npm's read
+/// The remaining ecosystems have no dedicated translator, and Dart's, Composer's and npm's read
 /// only a bare version themselves; none of them signals failure here:
 /// [`normalize_range_constraint`] hands an untranslatable range back unchanged, and
 /// [`check_version`](crate::semver::check_version) classifies it.
