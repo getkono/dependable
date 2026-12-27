@@ -4,6 +4,7 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dependable_fetch::core::GapKind;
 use dependable_fetch::osv::{AdvisoryCategory, CvssVersion, Severity};
@@ -67,6 +68,30 @@ async fn one(client: &OsvClient, query: OsvQuery) -> Answer {
 
 fn ids(answer: &Answer) -> Vec<&str> {
     answer.advisories.iter().map(|a| a.id.as_str()).collect()
+}
+
+/// Both kinds of request wait: the backoff alone would come back after a quarter of a second.
+#[tokio::test]
+async fn a_rate_limited_osv_is_asked_again_no_sooner_than_it_says() {
+    let server = MockServer::start().await;
+    for (verb, at) in [
+        ("POST", "/v1/querybatch"),
+        ("GET", "/v1/vulns/RUSTSEC-2020-0071"),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "1"))
+            .up_to_n_times(1)
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    }
+    mount(&server, &[advisory(RUSTSEC, &["0.2.7"])]).await;
+    let started = Instant::now();
+    let answer = one(&client(&server), time()).await;
+    assert_eq!(ids(&answer), ["RUSTSEC-2020-0071"]);
+    assert!(started.elapsed() >= Duration::from_secs(2));
 }
 
 #[tokio::test]
