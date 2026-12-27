@@ -670,6 +670,12 @@ async fn a_version_that_may_be_a_private_repositorys_is_not_sent() {
         let answer = answer.await.unwrap().unwrap();
         assert_eq!(answer.problem.unwrap().0, GapKind::NotInRegistry);
         assert!(answer.advisories.is_empty(), "{version}");
+
+        let versions = checker.fetch_versions_for(Ecosystem::Jvm, "g:fork", version);
+        let versions = versions.await.unwrap();
+        assert!(versions.versions.is_empty(), "{version}");
+        let public = checker.has_public_page(Ecosystem::Jvm, "g:fork", None, Some(&versions));
+        assert!(!public, "{version}");
     }
     assert_eq!(names_sent_to_osv(&net).await, Vec::<String>::new());
 }
@@ -689,6 +695,11 @@ async fn a_version_no_public_repository_has_is_still_looked_up() {
     let answer = answer.unwrap().unwrap();
     assert_eq!(answer.advisories.len(), 1);
     assert_eq!(answer.problem.unwrap().0, GapKind::NotInRegistry);
+
+    let versions = checker.fetch_versions_for(Ecosystem::Jvm, "g:fork", "5.0");
+    let versions = versions.await.unwrap();
+    assert!(versions.versions.is_empty());
+    assert!(checker.has_public_page(Ecosystem::Jvm, "g:fork", None, Some(&versions)));
 }
 
 /// A snapshot is not exact, and is compared as it is with one repository.
