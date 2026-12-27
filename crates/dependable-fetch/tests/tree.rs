@@ -1150,3 +1150,22 @@ fn a_dotnet_project_is_named_by_its_file() {
         assert_eq!(roots, ["App"], "{file}");
     }
 }
+
+/// It is there, so saying that none was found would send the reader looking for it.
+#[test]
+fn a_lockfile_that_cannot_be_read_is_not_reported_as_missing() {
+    let dir = TempDir::new().unwrap();
+    write_workspace(dir.path());
+    let lockfile = dir.path().join("Cargo.lock");
+    let source = || {
+        build_workspace_graph(dir.path(), &WorkspaceGraphOptions::default())
+            .unwrap()
+            .source
+    };
+    assert_eq!(source(), GraphSource::Manifests);
+    fs::write(&lockfile, [0xff, 0xfe, 0x00]).unwrap();
+    assert_eq!(source(), GraphSource::UnreadableLockfile);
+    fs::remove_file(&lockfile).unwrap();
+    fs::create_dir(&lockfile).unwrap();
+    assert_eq!(source(), GraphSource::UnreadableLockfile);
+}

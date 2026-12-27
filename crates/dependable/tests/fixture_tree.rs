@@ -129,3 +129,25 @@ fn json_format_emits_graph() {
     assert!(stdout.contains("\"kind\": \"git\""), "{stdout}");
     assert!(stdout.contains("\"edges\""), "{stdout}");
 }
+
+/// A shallow tree says why it is shallow, and the two reasons call for different fixes.
+#[test]
+fn an_unreadable_lockfile_is_told_apart_from_a_missing_one() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"a\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let warning = || {
+        let out = run(&["tree", dir.path().to_str().unwrap()]);
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let missing = warning();
+    assert!(missing.contains("no Cargo.lock found"), "{missing}");
+    std::fs::write(dir.path().join("Cargo.lock"), [0xff, 0xfe, 0x00]).unwrap();
+    let unreadable = warning();
+    assert!(unreadable.contains("could not be read"), "{unreadable}");
+    assert!(!unreadable.contains("no Cargo.lock found"), "{unreadable}");
+}
