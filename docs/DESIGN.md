@@ -81,11 +81,13 @@ experimental.
 **Withdrawn releases** are reported as each registry words it: yanked (crates.io, PyPI, JSR),
 deprecated (npm, NuGet, Go), unlisted (NuGet), retracted (Go, pub.dev), discontinued
 (pub.dev), retired (Hex) or abandoned (Packagist). Every package a lockfile holds is looked up
-for this, not only the declared ones, so its registry must answer.
+for this, not only the declared ones, so its registry must answer. A Composer package whose
+tagged releases are all abandoned is reported where a branch of it is installed too.
 
 **An empty version list is an error**, never an answer, and is not cached. A proxy whose
 upstream is down serves one for a package that exists. A Go module without tags is asked for
-its latest commit instead, and a Composer package without tags for its branches.
+its latest commit instead, and a Composer package without tags for its branches. An npm
+package that lists nothing because it was unpublished is not in the registry.
 
 **Retries.** A rate limit, a server error, and a connection or answer that breaks off are
 tried up to four times. An answer that arrives whole and cannot be read is not. A server that

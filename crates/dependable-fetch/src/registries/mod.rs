@@ -198,6 +198,10 @@ pub struct FetchedVersions {
     /// Versions their publisher withdrew or no longer maintains, and why: `yanked`,
     /// `retracted: …`, `deprecated: …`, `abandoned: …`.
     pub withdrawn: BTreeMap<String, String>,
+    /// Why the package as a whole was withdrawn, where that holds for versions that are not
+    /// listed too, such as the branches of a Composer package.
+    #[serde(default)]
+    pub package_withdrawn: Option<String>,
     /// The Python versions each release says it needs, where it says so.
     pub requires_python: BTreeMap<String, String>,
     /// Available feature-flag names for the newest version, where the registry
@@ -279,9 +283,15 @@ impl FetchedVersions {
         fetched
     }
 
-    /// Why `version` was withdrawn, if it was.
+    /// Why `version` was withdrawn, if it was, by itself or with its whole package.
     #[must_use]
     pub fn withdrawal(&self, ecosystem: Ecosystem, version: &str) -> Option<&str> {
+        self.listed_withdrawal(ecosystem, version)
+            .or(self.package_withdrawn.as_deref())
+    }
+
+    /// Why `version` was withdrawn, where the registry says so of that version.
+    fn listed_withdrawal(&self, ecosystem: Ecosystem, version: &str) -> Option<&str> {
         self.withdrawn.get(version).map(String::as_str).or_else(|| {
             self.withdrawn
                 .iter()
@@ -293,7 +303,7 @@ impl FetchedVersions {
     /// Whether the registry lists `version`, withdrawn or not.
     #[must_use]
     pub fn lists(&self, ecosystem: Ecosystem, version: &str) -> bool {
-        self.withdrawal(ecosystem, version).is_some()
+        self.listed_withdrawal(ecosystem, version).is_some()
             || self
                 .versions
                 .iter()

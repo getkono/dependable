@@ -6,6 +6,7 @@ use ::semver::Version;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use super::{
     FetchedVersions, Owner, OwnerKind, PackageMetadata, RegistryFetcher, document, not_found,
@@ -45,6 +46,23 @@ struct Packument {
     versions: HashMap<String, PublishedVersion>,
     #[serde(default, rename = "dist-tags")]
     dist_tags: BTreeMap<String, String>,
+}
+
+/// The full packument of a package that lists no versions, narrowed to why.
+#[derive(Deserialize)]
+struct Emptied {
+    #[serde(default)]
+    time: Times,
+}
+
+/// When each version was published, and whether the whole package was unpublished since.
+#[derive(Deserialize, Default)]
+struct Times {
+    #[serde(default)]
+    unpublished: Option<IgnoredAny>,
+    /// By version, with `created` and `modified` among them.
+    #[serde(flatten)]
+    at: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -159,7 +177,7 @@ struct FullPackument {
     #[serde(default)]
     maintainers: Vec<Maintainer>,
     #[serde(default)]
-    time: HashMap<String, String>,
+    time: Times,
     #[serde(default, rename = "dist-tags")]
     dist_tags: DistTags,
 }
@@ -242,6 +260,13 @@ impl RegistryFetcher for NpmFetcher {
             }
             let resp = req.send().await?;
             let packument: Packument = document(resp, name, not_found).await?;
+            if packument.versions.is_empty() {
+                // The abbreviated document does not say that a package was unpublished.
+                let emptied: Emptied = self.document(name, &encode_name(name)).await?;
+                if emptied.time.unpublished.is_some() {
+                    return Err(FetchError::NotFound(name.to_owned()));
+                }
+            }
 
             let withdrawn = packument
                 .versions
@@ -264,6 +289,9 @@ impl RegistryFetcher for NpmFetcher {
         async move {
             // No abbreviated `Accept` header: that form carries none of this.
             let body: FullPackument = self.document(name, &encode_name(name)).await?;
+            if body.versions.is_empty() && body.time.unpublished.is_some() {
+                return Err(FetchError::NotFound(name.to_owned()));
+            }
 
             // `time` is keyed by version, plus `created`/`modified` entries; the
             // publish date we want is the one for the version tagged `latest`.
@@ -271,8 +299,8 @@ impl RegistryFetcher for NpmFetcher {
                 .dist_tags
                 .latest
                 .as_deref()
-                .and_then(|v| body.time.get(v).cloned())
-                .or_else(|| body.time.get("modified").cloned());
+                .and_then(|v| body.time.at.get(v).cloned())
+                .or_else(|| body.time.at.get("modified").cloned());
 
             Ok(Some(PackageMetadata {
                 description: body.description,
@@ -297,6 +325,7 @@ impl RegistryFetcher for NpmFetcher {
                 // which are not versions and must not be offered as one.
                 published: body
                     .time
+                    .at
                     .into_iter()
                     .filter(|(k, _)| k != "created" && k != "modified")
                     .collect(),

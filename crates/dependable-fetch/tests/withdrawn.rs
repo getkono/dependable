@@ -11,7 +11,7 @@ use dependable_fetch::{
     RegistryFetcher, build_client,
 };
 use serde_json::json;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 /// A server holding `pages`, and an advisory source with nothing to say.
@@ -498,6 +498,68 @@ async fn an_abandoned_composer_package_is_named_with_its_replacement() {
     assert_eq!(why, Some("abandoned: use b/new"));
     assert_eq!(found.results.len(), 1);
     assert_eq!(gaps(&found), []);
+}
+
+/// Packagist lists the branches of a package that has tags in a document of their own.
+#[tokio::test]
+async fn an_abandoned_composer_package_is_named_where_a_branch_is_installed() {
+    let page = |name: &str, releases: serde_json::Value| {
+        json!({"minified": "composer/2.0", "packages": {name: releases}}).to_string()
+    };
+    let server = server(&[
+        (
+            "/p2/a/moved.json",
+            page(
+                "a/moved",
+                json!([{"version": "v1.1.0", "abandoned": "b/new"}, {"version": "v1.0.0"}]),
+            ),
+        ),
+        // One release that is, beside one that is not, says nothing about a branch.
+        (
+            "/p2/a/partly.json",
+            page(
+                "a/partly",
+                json!([{"version": "v1.1.0"}, {"version": "v1.0.0", "abandoned": true}]),
+            ),
+        ),
+    ])
+    .await;
+    let package = |name: &str| {
+        json!({"name": name, "version": "dev-master", "notification-url": "https://packagist.org/downloads/",
+            "dist": {"type": "zip", "url": format!("https://api.github.com/repos/{name}/zipball/x")}})
+    };
+    let lock = json!({"packages": [package("a/moved"), package("a/partly")], "packages-dev": []});
+    let found = check_locked(&server, "composer.lock", &lock.to_string()).await;
+    let why = find(&found, "a/moved").withdrawn.as_deref();
+    assert_eq!(why, Some("abandoned: use b/new"));
+    assert_eq!(found.results.len(), 1);
+}
+
+/// npm goes on answering for such a package, and only the full document says what happened.
+#[tokio::test]
+async fn an_unpublished_npm_package_is_not_in_the_registry() {
+    let server = server(&[]).await;
+    let abbreviated = json!({"name": "gone", "modified": "2021-11-15T10:05:30.231Z"});
+    Mock::given(path("/gone"))
+        .and(header("accept", "application/vnd.npm.install-v1+json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(abbreviated))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let full = json!({"name": "gone", "time": {
+        "created": "2021-11-13T16:55:21.664Z", "1.0.0": "2021-11-13T16:55:21.847Z",
+        "unpublished": {"time": "2021-11-15T10:05:30.231Z", "versions": ["1.0.0"]}}});
+    Mock::given(path("/gone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(full))
+        .mount(&server)
+        .await;
+    let manifest = r#"{"name":"a","dependencies":{"gone":"1.0.0"}}"#;
+    let found = check(&server, &[("package.json", manifest)]).await;
+    assert_eq!(gaps(&found), [(GapKind::NotInRegistry, "gone")]);
+
+    let fetcher = NpmFetcher::with_registry(build_client().unwrap(), server.uri());
+    let error = fetcher.fetch_metadata("gone").await.unwrap_err();
+    assert!(error.is_permanent_absence(), "{error}");
 }
 
 #[tokio::test]

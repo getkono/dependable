@@ -68,9 +68,16 @@ impl PackagistFetcher {
             }
             withdrawn.extend(by_version(releases, minified, "abandoned", abandonment));
         }
+        // Packagist abandons a package, not a release, and says so on each one. The branches
+        // are in another document, which need not be asked for to know that.
+        let whole = versions.iter().all(|v| withdrawn.contains_key(v));
+        let newest = versions.first().filter(|_| whole);
+        let package_withdrawn = newest.and_then(|v| withdrawn.get(v)).cloned();
         drop_unreadable(&mut versions);
         sort_desc(&mut versions);
-        Ok(FetchedVersions::new(versions).withdrawing(withdrawn))
+        let mut fetched = FetchedVersions::new(versions).withdrawing(withdrawn);
+        fetched.package_withdrawn = package_withdrawn;
+        Ok(fetched)
     }
 
     /// A fetcher against an alternate Composer repository.
