@@ -387,6 +387,19 @@ mod tests {
         assert_eq!(sliced(content, it), "1.35");
     }
 
+    /// TOML 1.1, which Cargo reads too.
+    #[test]
+    fn an_inline_table_over_several_lines_records_its_position() {
+        let content = "[dependencies]\ntokio = {\n  version = \"1.35\",\n  features = [\"full\"],\n}\nserde = \"1.0\"\n";
+        let m = parse(content);
+        for (name, version) in [("tokio", "1.35"), ("serde", "1.0")] {
+            let it = find(&m, name);
+            assert_eq!(it.version_constraint, version);
+            assert_eq!(sliced(content, it), version);
+        }
+        assert_eq!(find(&m, "tokio").version_line, 2);
+    }
+
     #[test]
     fn expanded_table_form() {
         let content = "[dependencies.reqwest]\nversion = \"0.12\"\nfeatures = [\"json\"]\n";

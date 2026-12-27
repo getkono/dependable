@@ -2874,6 +2874,22 @@ okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
         assert!(declined.is_empty());
     }
 
+    /// TOML 1.1 allows both: a table over several lines, and `\x31` for `1`.
+    #[test]
+    fn toml_1_1_is_rewritten_in_place_or_refused() {
+        let content = "[dependencies]\nserde = {\n  version = \"1.0.1\", # pinned\n}\n";
+        let results = results_for(ManifestKind::CargoToml, content, &[("serde", "1.0.219")]);
+        let ecosystem = Some(ManifestKind::CargoToml.ecosystem());
+        let (updated, records, _) =
+            plan_fixes(content, &results, true, false, ecosystem).expect("the plan applies");
+        assert_eq!(updated, content.replace("1.0.1", "1.0.219"));
+        assert_eq!(records.len(), 1);
+
+        let escaped = content.replace("1.0.1", r"\x31.0.1");
+        let results = results_for(ManifestKind::CargoToml, &escaped, &[("serde", "1.0.219")]);
+        assert!(plan_fixes(&escaped, &results, true, false, ecosystem).is_err());
+    }
+
     #[test]
     fn apply_edits_replaces_recorded_span() {
         // `serde = "^1.0"` — replace the `^1.0` span (bytes 9..13) on line 1.
