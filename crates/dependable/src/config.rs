@@ -539,6 +539,7 @@ mod schema_tests {
 
 #[cfg(all(test, feature = "report"))]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::PathBuf;
 
@@ -711,5 +712,102 @@ mod tests {
         };
         assert_eq!(load_config(&path).expect("a valid config").policy, policy);
         assert_eq!(policy.fail_on_severity, Some(Severity::High));
+    }
+
+    /// Read by nothing any more, so not worth a reader's time.
+    const DEPRECATED: &str = "global.include_ghsa";
+
+    /// The repository's own config, which README says lists every setting.
+    fn documented() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.dependable.toml")
+    }
+
+    /// Every setting [`Config`] accepts below `table`, asked of the schema itself: a table
+    /// that denies unknown keys answers one with the keys it does know.
+    fn accepted(table: &str, keys: &mut BTreeSet<String>) {
+        let probes = if table.is_empty() {
+            vec!["unknown = 1".to_owned()]
+        } else {
+            vec![
+                format!("[{table}]\nunknown = 1"),
+                format!("[[{table}]]\nunknown = 1"),
+            ]
+        };
+        let known = probes.iter().find_map(|toml| {
+            let probed: Result<Config, _> = Figment::from(Toml::string(toml)).extract();
+            probed.err()?.into_iter().find_map(|e| match e.kind {
+                figment::error::Kind::UnknownField(_, known) => Some(known),
+                _ => None,
+            })
+        });
+        let Some(known) = known else {
+            keys.insert(table.to_owned());
+            return;
+        };
+        for key in known {
+            accepted(format!("{table}.{key}").trim_start_matches('.'), keys);
+        }
+    }
+
+    /// The keys `value` sets at `at`, those of inline tables and of the tables in a list included.
+    fn set_keys(at: &str, value: &toml_edit::Value, keys: &mut BTreeSet<String>) {
+        let tables: Vec<_> = match value {
+            toml_edit::Value::InlineTable(table) => vec![table],
+            toml_edit::Value::Array(list) => {
+                list.iter().filter_map(|v| v.as_inline_table()).collect()
+            }
+            _ => Vec::new(),
+        };
+        if tables.is_empty() {
+            keys.insert(at.to_owned());
+        }
+        for (key, value) in tables.into_iter().flat_map(|table| table.iter()) {
+            set_keys(&format!("{at}.{key}"), value, keys);
+        }
+    }
+
+    #[test]
+    fn the_documented_settings_are_the_ones_the_schema_accepts() {
+        let mut known = BTreeSet::new();
+        accepted("", &mut known);
+        // The probe reached a nested table, a list of tables and a list inside a table.
+        for key in [
+            DEPRECATED,
+            "accept.expires",
+            "policy.denied_packages.name",
+            "policy.minimum_versions.reason",
+        ] {
+            assert!(known.contains(key), "{key} is not in {known:?}");
+        }
+        known.remove(DEPRECATED);
+
+        // Most of the file is commented out, so each line is read alone. Prose is not TOML.
+        let mut shown = BTreeSet::new();
+        let mut table = String::new();
+        let text = fs::read_to_string(documented()).expect("read .dependable.toml");
+        for line in text.lines() {
+            let line = line.trim_start_matches(['#', ' ']);
+            let Ok(parsed) = line.parse::<toml_edit::DocumentMut>() else {
+                continue;
+            };
+            if line.starts_with('[') {
+                table = line.trim_matches(['[', ']']).to_owned();
+                continue;
+            }
+            for (key, item) in parsed.iter() {
+                let value = item.as_value().expect("one line sets a value");
+                set_keys(&format!("{table}.{key}"), value, &mut shown);
+            }
+        }
+        assert_eq!(shown, known);
+    }
+
+    #[test]
+    fn the_documented_values_are_the_defaults() {
+        let shown = load_config(&documented()).expect("the documented config loads");
+        assert_eq!(
+            serde_json::to_value(shown).expect("serializes"),
+            serde_json::to_value(Config::default()).expect("serializes")
+        );
     }
 }
