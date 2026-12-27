@@ -1,0 +1,5 @@
+# A compromised release is usually found within days, so Cargo resolves to nothing newer.
+# Versions already in Cargo.lock are exempt from this, which is why CI also runs
+# `mise run deps:age`. For an urgent fix, see CONTRIBUTING.md.
+[registry]
+global-min-publish-age = "7 days"
