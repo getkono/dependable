@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/dependable/compare/v0.2.0...v0.3.0) - 2026-12-27
+
+### Added
+
+- *(fetch)* report deprecated and unlisted NuGet releases ([#235](https://github.com/getkono/dependable/pull/235))
+- *(jvm)* ask more than one Maven repository
+
+### Fixed
+
+- *(fetch)* refuse a requirement quote that does not open its TOML string ([#275](https://github.com/getkono/dependable/pull/275))
+- *(fetch)* report what a locked Python build requirement brings in as unchecked ([#273](https://github.com/getkono/dependable/pull/273))
+- *(fetch)* report a manifest without a lockfile as a partial tree ([#271](https://github.com/getkono/dependable/pull/271))
+- *(core)* read a bare Composer version as exact ([#267](https://github.com/getkono/dependable/pull/267))
+- *(fetch)* report a transitive crate replaced by local code as unverified ([#265](https://github.com/getkono/dependable/pull/265))
+- *(core)* read quoted option keys of a mix.exs dependency ([#258](https://github.com/getkono/dependable/pull/258))
+- *(fetch)* deny a public page for a version that may be private ([#257](https://github.com/getkono/dependable/pull/257))
+- *(fetch)* report withdrawn releases, outages and rate limits as what they are ([#255](https://github.com/getkono/dependable/pull/255))
+- *(cli)* make every output format complete, honest and safe to print ([#253](https://github.com/getkono/dependable/pull/253))
+- judge licenses by source and version in use, transitive packages included ([#246](https://github.com/getkono/dependable/pull/246))
+- report dropped Dart, Elixir and Python entries and malformed lockfiles ([#244](https://github.com/getkono/dependable/pull/244))
+- report dropped .NET, Maven and Deno dependencies and missing transitive lists ([#242](https://github.com/getkono/dependable/pull/242))
+- *(fetch)* withhold private and non-registry packages from public lookups ([#236](https://github.com/getkono/dependable/pull/236))
+- report files that were never read and stop following symlinks in tree ([#238](https://github.com/getkono/dependable/pull/238))
+- *(fetch)* withhold a snapshot a private repository may supply ([#234](https://github.com/getkono/dependable/pull/234))
+- *(tui)* keep names from private registries out of the package lookup ([#232](https://github.com/getkono/dependable/pull/232))
+- *(swift)* report a remote binary target beside a Package.resolved ([#231](https://github.com/getkono/dependable/pull/231))
+- *(core)* report Gradle libraries without a version and plugins as not verified ([#230](https://github.com/getkono/dependable/pull/230))
+- *(swift)* pass a package that cannot declare a dependency
+- treat exact Maven and NuGet versions that are not semver as exact
+
+### Other
+
+- add a security policy, ship licenses in the crates and correct help and settings docs ([#264](https://github.com/getkono/dependable/pull/264))
+- gate and repair releases, pin and attest the supply chain, and test the action ([#256](https://github.com/getkono/dependable/pull/256))
+
 ## [0.2.0](https://github.com/getkono/dependable/compare/v0.1.3...v0.2.0) - 2026-12-25
 
 ### Added

@@ -631,7 +631,7 @@ checksum = "5729f5117e208430e437df2f4843f5e5952997175992d1414f94c57d61e270b4"
 
 [[package]]
 name = "dependable"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "dependable-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "pep440_rs",
  "regex",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "dependable-fetch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dependable-core",
  "futures",
@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "dependable-tui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dependable-fetch",
  "globset",

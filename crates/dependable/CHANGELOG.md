@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/getkono/dependable/compare/v0.2.0...v0.3.0) - 2026-12-27
+
+### Added
+
+- *(jvm)* ask more than one Maven repository
+- color the headings, versions and unverified count of check and fix
+- *(list)* color the listing, and line up its columns on a terminal
+- show the commit, profile, compiler and build time in --version
+
+### Fixed
+
+- *(fetch)* report what a locked Python build requirement brings in as unchecked ([#273](https://github.com/getkono/dependable/pull/273))
+- *(fetch)* report a manifest without a lockfile as a partial tree ([#271](https://github.com/getkono/dependable/pull/271))
+- name the latest for Composer partial pins and read `~1.2` to 2.0 ([#272](https://github.com/getkono/dependable/pull/272))
+- *(core)* read a bare Composer version as exact ([#267](https://github.com/getkono/dependable/pull/267))
+- *(fetch)* report withdrawn releases, outages and rate limits as what they are ([#255](https://github.com/getkono/dependable/pull/255))
+- *(cli)* make every output format complete, honest and safe to print ([#253](https://github.com/getkono/dependable/pull/253))
+- judge licenses by source and version in use, transitive packages included ([#246](https://github.com/getkono/dependable/pull/246))
+- *(cli)* give each grouped package the reason its gap recorded ([#249](https://github.com/getkono/dependable/pull/249))
+- report dropped Dart, Elixir and Python entries and malformed lockfiles ([#244](https://github.com/getkono/dependable/pull/244))
+- report dropped .NET, Maven and Deno dependencies and missing transitive lists ([#242](https://github.com/getkono/dependable/pull/242))
+- *(tui)* harden links, show discovery gaps and always restore the terminal ([#239](https://github.com/getkono/dependable/pull/239))
+- *(fetch)* withhold private and non-registry packages from public lookups ([#236](https://github.com/getkono/dependable/pull/236))
+- report files that were never read and stop following symlinks in tree ([#238](https://github.com/getkono/dependable/pull/238))
+- *(swift)* report a remote binary target beside a Package.resolved ([#231](https://github.com/getkono/dependable/pull/231))
+- *(core)* report Gradle libraries without a version and plugins as not verified ([#230](https://github.com/getkono/dependable/pull/230))
+- *(swift)* pass a package that cannot declare a dependency
+
+### Other
+
+- add a security policy, ship licenses in the crates and correct help and settings docs ([#264](https://github.com/getkono/dependable/pull/264))
+- gate and repair releases, pin and attest the supply chain, and test the action ([#256](https://github.com/getkono/dependable/pull/256))
+- *(cli)* keep the stand-in proxy on Windows
+
 ## [0.2.0](https://github.com/getkono/dependable/compare/v0.1.3...v0.2.0) - 2026-12-25
 
 ### Added
