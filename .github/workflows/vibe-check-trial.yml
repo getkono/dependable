@@ -1,0 +1,23 @@
+# Non-required, side-by-side trial of vibe-check v0.2.0-rc.3. It runs next to
+# ci.yml and gates nothing; the "Replace existing CI with vibe-check" issue
+# tracks whether it eventually replaces ci.yml.
+name: vibe-check trial
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  vibe-check:
+    name: vibe-check (trial)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: getkono/vibe-check@40403e38b4d810c90c491ac21a7865d6d673ecba # v0.2.0-rc.3
